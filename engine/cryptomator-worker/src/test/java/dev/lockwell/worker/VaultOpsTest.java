@@ -180,15 +180,84 @@ class VaultOpsTest {
     }
 
     @Test
-    void abortWithBackupEqualToLiveAndNoStagedFileDoesNothing() throws Exception {
+    void abortWithBackupEqualToLiveDeletesTheBackup() throws Exception {
         // A crash after the backup was written and before the move, then the staged file was
-        // lost: the commit never happened, so abort has nothing to do and succeeds.
+        // lost: the commit never happened. The backup is a byte for byte copy of the live key
+        // file, so deleting it loses nothing, and keeping it would leave a second key file
+        // that opens with this password for good.
         String op = UUID.randomUUID().toString();
         byte[] live = Files.readAllBytes(vault.resolve("masterkey.cryptomator"));
         Files.write(VaultOps.backupFile(vault, op), live);
+        Path temp = vault.resolve(VaultOps.backupFile(vault, op).getFileName() + Fs.TEMP_SUFFIX);
+        Files.write(temp, new byte[] {1, 2});
         vaults.rewrapAbort(vault, op);
         assertArrayEquals(live, Files.readAllBytes(vault.resolve("masterkey.cryptomator")));
-        assertTrue(Files.exists(VaultOps.backupFile(vault, op)), "abort never deletes the backup");
+        assertFalse(Files.exists(VaultOps.backupFile(vault, op)), "the backup equal to the live file is gone");
+        assertFalse(Files.exists(temp), "a partly written backup is gone too");
+    }
+
+    @Test
+    void commitAfterAPartlyWrittenBackupStillWorks() throws Exception {
+        // A stop while the backup was being written leaves only its temporary file, never a
+        // partly written backup that would block both commit and abort.
+        String op = UUID.randomUUID().toString();
+        vaults.rewrapStage(vault, op, pw("old password here"), pw("new password here"));
+        Path temp = vault.resolve(VaultOps.backupFile(vault, op).getFileName() + Fs.TEMP_SUFFIX);
+        Files.write(temp, new byte[] {1, 2, 3});
+        vaults.rewrapCommit(vault, op, pw("new password here"));
+        assertFalse(Files.exists(temp));
+        assertTrue(vaults.rewrapFinish(vault, op, pw("new password here"), pw("old password here")));
+        assertFalse(Files.exists(VaultOps.backupFile(vault, op)));
+    }
+
+    @Test
+    void finishDeletesKeyFilesLeftByOtherChanges() throws Exception {
+        byte[] live = Files.readAllBytes(vault.resolve("masterkey.cryptomator"));
+        String earlier = UUID.randomUUID().toString();
+        Path[] leftovers = {
+                VaultOps.backupFile(vault, earlier),
+                VaultOps.stagedFile(vault, earlier),
+                vault.resolve(VaultOps.stagedFile(vault, earlier).getFileName() + Fs.TEMP_SUFFIX),
+        };
+        for (Path leftover : leftovers) {
+            Files.write(leftover, live);
+        }
+        Path unrelated = vault.resolve("masterkey.cryptomator.lockwell-old-not-an-id");
+        Files.writeString(unrelated, "kept");
+
+        String op = UUID.randomUUID().toString();
+        vaults.rewrapStage(vault, op, pw("old password here"), pw("new password here"));
+        vaults.rewrapCommit(vault, op, pw("new password here"));
+        assertTrue(vaults.rewrapFinish(vault, op, pw("new password here"), pw("old password here")));
+        for (Path leftover : leftovers) {
+            assertFalse(Files.exists(leftover), leftover.getFileName().toString());
+        }
+        assertTrue(Files.exists(unrelated), "only names Lockwell writes are deleted");
+        assertEquals(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID, authCode("old password here"));
+    }
+
+    @Test
+    void leftoverKeyFileNames() {
+        String prefix = "masterkey.cryptomator";
+        String id = "8c3e7ab9-5f94-4b76-a0a5-786cba9888bd";
+        assertTrue(VaultOps.isLeftoverKeyFile(prefix + ".lockwell-old-" + id, prefix));
+        assertTrue(VaultOps.isLeftoverKeyFile(prefix + ".lockwell-new-" + id, prefix));
+        assertTrue(VaultOps.isLeftoverKeyFile(prefix + ".lockwell-new-" + id + ".lockwell-tmp", prefix));
+        assertFalse(VaultOps.isLeftoverKeyFile(prefix, prefix));
+        assertFalse(VaultOps.isLeftoverKeyFile(prefix + ".lockwell-old-" + id + ".bak", prefix));
+        assertFalse(VaultOps.isLeftoverKeyFile(prefix + ".lockwell-old-", prefix));
+        assertFalse(VaultOps.isLeftoverKeyFile("vault.cryptomator", prefix));
+    }
+
+    @Test
+    void writeNewAtomicNeverReplacesAndNeverLeavesAPartFile() throws Exception {
+        Path file = tmp.resolve("atomic.bin");
+        Files.write(tmp.resolve("atomic.bin" + Fs.TEMP_SUFFIX), new byte[] {9});
+        Fs.writeNewAtomic(file, new byte[] {1, 2, 3});
+        assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(file));
+        assertFalse(Files.exists(tmp.resolve("atomic.bin" + Fs.TEMP_SUFFIX)));
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> Fs.writeNewAtomic(file, new byte[] {4}));
+        assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(file));
     }
 
     @Test

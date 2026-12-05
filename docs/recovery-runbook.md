@@ -301,17 +301,24 @@ A password change rewraps the same master key. Your files aren't touched. The st
    `vault\masterkey.cryptomator.lockwell-old-<operationId>`, then atomically replace the live
    file with the `lockwell-new-` file. After that the `lockwell-new-` file is gone.
 3. **Finish:** check the live file accepts the new password and rejects the old one, then
-   delete the `lockwell-old-` file.
+   delete the `lockwell-old-` file, and any `lockwell-old-` or `lockwell-new-` file that an
+   earlier interrupted change left.
+
+Each key file is written to `<name>.lockwell-tmp` first and then renamed, so a stop during a
+write leaves only a `.lockwell-tmp` file, never a partly written key file. A `.lockwell-tmp`
+file is never needed: Lockwell removes it the next time it writes that name, and you can
+delete it.
 
 All 3 files hold the same master key. Each file opens the whole vault with its own
 password.
 
 | Files in `vault\` | Where it stopped | Which password opens the live `masterkey.cryptomator` | Safe action |
 | --- | --- | --- | --- |
-| `lockwell-new-` only | After stage, before commit | The **old** password | Use the old password. The `lockwell-new-` file can be deleted after you've confirmed the old password opens the item. Then change the password again |
+| `lockwell-new-` only | After stage, before commit | The **old** password | `lockwell recover` rolls it back and deletes the `lockwell-new-` file. By hand: use the old password, and delete the `lockwell-new-` file after you've confirmed the old password opens the item. Then change the password again |
 | `lockwell-new-` and `lockwell-old-` | During commit | Unknown: old or new | Test both passwords on a **copy** of the vault (below). Keep every file until 1 password is confirmed to open the live file |
-| `lockwell-old-` only | After commit, before finish | The **new** password | Confirm the new password opens the live file. Then delete the `lockwell-old-` file: until you do, the old password still opens the vault through it |
+| `lockwell-old-` only | After commit, before finish | The **new** password | `lockwell recover-password-change` finishes it and deletes the file. It also works when the 2 passwords are entered the other way round. By hand: confirm the new password opens the live file, then delete the `lockwell-old-` file. Until it's gone, the old password still opens the vault through it |
 | Neither | Not started, or finished | Old if not started, new if finished | Try the new password first, then the old one |
+| `lockwell-old-` equal to the live file, after a rollback | Lockwell before 2026-12-05 kept the backup when it rolled a change back | The password the backup has too | Safe to delete: it's a byte for byte copy of the live file. The next successful password change deletes it anyway |
 
 **Testing a key file with Cryptomator.** Cryptomator only reads the file named
 `masterkey.cryptomator`. To test a `lockwell-old-` or `lockwell-new-` file, copy the whole vault
@@ -339,6 +346,15 @@ A `coordination\claim` folder makes every Lockwell device treat the item as in u
 item was unlocked (or being changed) leaves it behind. Lockwell never clears a claim by
 itself: no timeout, heartbeat or process check ever takes one over (plan section 7.2).
 
+A device with an item unlocked writes `claim\heartbeat.json` every 30 seconds. It's only a
+hint for people and for the refusal below. A device that finds its claim gone or replaced
+locks the item (as soon as its files are closed) and leaves the new claim alone.
+
+If Lockwell's engine stopped while the item was being locked, `lock` says so with
+`RECOVERY_REQUIRED`: the drive is gone, but whether every last write reached storage isn't
+known, so the claim stays. Check the item's files, then clear the claim with the guided
+recovery below.
+
 First find out what kind of leftover it is:
 
 - `lockwell pending` lists an operation for the item: follow sections 4 to 6 for it. Its
@@ -359,9 +375,10 @@ Guided recovery:
    10 seconds and exits by itself once it could.
 3. Make a backup copy of the whole package folder. It's optional, and recommended.
 4. Run `lockwell recover-claim <launcher>`. It shows the claim (purpose, when it was made,
-   the device label if there is one, the session or operation ID and the Lockwell
-   version), then asks `Clear the claim? [y/N]`. Answer `y` only after steps 1 and 2. In a
-   script, `--yes` answers it.
+   the device label, when that device was last seen, the session or operation ID and the
+   Lockwell version), then asks `Clear the claim? [y/N]`. Answer `y` only after steps 1
+   and 2. In a script, `--yes` answers it. The device label is the computer's name (claims
+   made before 2026-12-05 have none).
 
 `recover-claim` refuses, and changes nothing, when:
 
@@ -371,9 +388,18 @@ Guided recovery:
 | `ITEM_BUSY`: the item is unlocked on this computer | This controller has it unlocked, or is unlocking or locking it right now | `lockwell lock <launcher>` |
 | `ITEM_BUSY`: a Lockwell drive is still mounted on this computer (`V:\`, for example) | A Lockwell drive (on macOS and Linux a session folder under Lockwell's mount folder) that no session of this controller accounts for. Its worker may still write to a vault, and which one can't be told | Close the programs that use that drive and wait until it's gone, then run `recover-claim` again |
 | `ITEM_BUSY`: the claim changed since it was inspected | The claim on the share isn't the one you were shown. Another device may have just unlocked the item | Run `recover-claim` again and read what it shows now |
+| `ITEM_BUSY`: the device that has the item unlocked was running Lockwell N seconds ago | Its heartbeat is less than 3 minutes old (by that device's clock), so it's running with the item open | Lock the item on that device. If that device's clock is far off, wait and try again |
 | `INVALID_SELECTION`: make sure no other device has the item open, then run `recover-claim` again with `--yes` | There's no terminal to ask in, and `--yes` wasn't given | Do steps 1 and 2, then run it in a terminal or with `--yes` |
 
 A free item has nothing to clear: `recover-claim` says so and exits with `0`.
+
+A damaged operation marker (`coordination	xn.json` that can't be read at all, after a sync
+conflict or a disk error) blocks opening and every recovery, because no device can match
+it to its operation. `open` then says `RECOVERY_REQUIRED` and points here. `recover-claim`
+shows `Operation marker: damaged (...)`, and the same confirmed clear removes the marker
+before the claim, also when no claim is held. Do steps 1 to 3 first: if an operation was
+still running on another device, its own recovery there then stops with
+`RECOVERY_REQUIRED` and keeps every copy.
 
 What it does: it clears the claim only while it's still exactly the one you were shown (the
 same record and token, or the same unreadable content). The claim folder is renamed to

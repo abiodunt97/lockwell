@@ -83,6 +83,62 @@ fn platform_identity() -> LwResult<String> {
     Ok(sid)
 }
 
+/// True when this program runs with administrator rights it was given on top of a normal
+/// account: on Windows, elevated through User Account Control (a full token with a filtered
+/// one beside it), on Unix as root. Lockwell refuses to run like that (plan section 4.4, "no
+/// elevated controller"): the drives would land in the administrator's session, and a
+/// controller started that way would start the worker and take passwords for normal
+/// programs of the same user. A Windows account with User Account Control turned off has no
+/// filtered token, so every program runs with the same rights and this is false.
+pub fn started_as_administrator() -> bool {
+    platform_started_as_administrator()
+}
+
+#[cfg(unix)]
+fn platform_started_as_administrator() -> bool {
+    crate::unix::euid() == 0
+}
+
+#[cfg(windows)]
+fn platform_started_as_administrator() -> bool {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenElevationType};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// `TokenElevationTypeFull`: elevated, with a filtered token for the same logon.
+    const ELEVATION_TYPE_FULL: i32 = 2;
+
+    let mut raw: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing. `raw`
+    // receives a new token handle, closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
+        return false;
+    }
+    let mut kind: i32 = 0;
+    let mut written: u32 = 0;
+    // SAFETY: `raw` is a valid token handle and `kind` is a writable i32, the size of
+    // TOKEN_ELEVATION_TYPE.
+    let ok = unsafe {
+        GetTokenInformation(
+            raw,
+            TokenElevationType,
+            (&mut kind as *mut i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+            &mut written,
+        )
+    };
+    // SAFETY: the handle came from OpenProcessToken and is closed exactly once.
+    unsafe { CloseHandle(raw) };
+    ok != 0 && kind == ELEVATION_TYPE_FULL
+}
+
+/// What to tell a user who started Lockwell as administrator.
+pub const ADMINISTRATOR_REFUSAL: &str = "Lockwell doesn't run as administrator. Close this window and start \
+Lockwell from a normal window or from Explorer.";
+
 /// `S-1-` followed by decimal numbers separated by single hyphens.
 #[cfg(any(windows, test))]
 fn is_sid_string(s: &str) -> bool {
@@ -107,6 +163,13 @@ mod tests {
         assert!(is_sid_string(&a), "{a}");
         #[cfg(unix)]
         assert!(a.parse::<u32>().is_ok());
+    }
+
+    #[test]
+    fn tests_dont_run_as_administrator() {
+        // The test runs as a normal user, like Lockwell itself.
+        assert!(!started_as_administrator());
+        assert!(!ADMINISTRATOR_REFUSAL.contains(';'));
     }
 
     #[test]

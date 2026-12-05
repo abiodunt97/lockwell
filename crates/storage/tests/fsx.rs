@@ -258,6 +258,33 @@ mod windows {
     use lockwell_storage::remove::remove_app_owned_tree;
 
     #[test]
+    fn sync_tree_flushes_the_named_files_and_never_follows_a_junction() {
+        use lockwell_storage::fsx::{SyncScope, sync_tree};
+        let t = tempfile::tempdir().unwrap();
+        let vault = t.path().join("vault");
+        write(&vault.join("d").join("AB").join("CDEF").join("node.c9r").join("dir.c9r"), b"folder id");
+        write(&vault.join("d").join("AB").join("CDEF").join("content.c9r"), b"content");
+        // A read-only file can't be opened for writing, so it shows which files were flushed.
+        let readonly = vault.join("d").join("AB").join("CDEF").join("readonly.c9r");
+        write(&readonly, b"already flushed");
+        set_readonly(&readonly);
+        sync_tree(&vault, SyncScope::Named(&["dir.c9r"])).unwrap();
+        assert!(sync_tree(&vault, SyncScope::Everything).is_err(), "everything includes the read-only file");
+        sync_tree(&vault, SyncScope::FoldersOnly).unwrap();
+        sync_tree(&vault.join("d").join("AB").join("CDEF").join("content.c9r"), SyncScope::Everything).unwrap();
+
+        // A junction anywhere in the tree is refused, and nothing behind it is touched.
+        let outside = t.path().join("outside");
+        write(&outside.join("dir.c9r"), b"not part of the vault");
+        junction(&vault.join("d").join("link"), &outside);
+        let err = sync_tree(&vault, SyncScope::Named(&["dir.c9r"])).unwrap_err();
+        assert!(is_unsafe_path_error(&err), "{err:?}");
+        assert_eq!(fs::read(outside.join("dir.c9r")).unwrap(), b"not part of the vault");
+        fs::remove_dir(vault.join("d").join("link")).unwrap();
+        clear_readonly(&readonly).unwrap();
+    }
+
+    #[test]
     fn junctions_are_detected_and_never_followed() {
         let t = tempfile::tempdir().unwrap();
         let target = t.path().join("target");

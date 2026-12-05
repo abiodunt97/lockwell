@@ -119,6 +119,14 @@ class MountProvidersTest {
     }
 
     @Test
+    void withUmaskReplacesAnyMaskAndKeepsTheRest() {
+        assertEquals("-ouid=-1 -ogid=-1 -oumask=0077", MountProviders.withUmask("-ouid=-1 -ogid=-1", "0077"));
+        assertEquals("-ouid=-1,ro -oumask=0277", MountProviders.withUmask("-ouid=-1,umask=0000,ro", "0277"));
+        assertEquals("-oumask=0077", MountProviders.withUmask("-oUMASK=0 -oallow_other", "0077"));
+        assertEquals("-oumask=0077", MountProviders.withUmask(null, "0077"));
+    }
+
+    @Test
     void bundledProvidersAreTheExpectedOnes() {
         Set<String> bundled = ServiceLoader.load(MountService.class, MountProviders.class.getClassLoader()).stream()
                 .map(p -> p.type().getName()).collect(Collectors.toSet());

@@ -35,9 +35,11 @@ computes the payload path from the launcher's parent directory and the package I
         vault.cryptomator
         masterkey.cryptomator
         d/                                   encrypted file tree
+      reminder.json                          optional password reminder, not encrypted (5.3)
       coordination/                          non-secret coordination state
         claim/                               exists only while a claim is held
           claim.json
+          heartbeat.json                     written every 30 seconds while the item is unlocked
         txn.json                             exists only while an operation is incomplete
     .staging-<operationId>/                  package being built, same inner layout
   Personal.lockwell-retired-<operationId>    original plaintext during conversion
@@ -211,7 +213,10 @@ any file. While it runs, the vault directory can hold these extra files:
 | `masterkey.cryptomator.lockwell-old-<operationId>` | `rewrapCommit` | A copy of the key file as it was before the change (old password) |
 
 `rewrapFinish` deletes both after checking that the live key file accepts the new
-password and rejects the old one. Leftover files after an interruption are covered in
+password and rejects the old one, and any such file an earlier interrupted change left.
+`rewrapAbort` deletes the staged file and a backup that equals the live key file. Each key
+file is written to `<name>.lockwell-tmp` first and then renamed, so a stop never leaves a
+partly written key file under its real name. Leftover files after an interruption are covered in
 [recovery-runbook.md](recovery-runbook.md), section 6.
 
 Each of these files unlocks the whole vault with its password. Treat them as key files.
@@ -253,6 +258,30 @@ shared marker. The launcher's own name shows it until the user renames the launc
 A restore names the file after `primaryName`, unless the user picks another name. Any
 other file found in `content/` is restored next to it, in a new folder
 `<name>.lockwell-extra-files` (section 7).
+
+### 5.3 Password reminder
+
+`<packageId>/reminder.json` holds the optional password reminder the user chose when they
+locked the item, changed its password, or set it later (which needs the password). It sits
+next to `vault/` so it moves, and is deleted, with the package.
+
+```json
+{
+  "schemaVersion": 1,
+  "reminder": "the street I grew up on"
+}
+```
+
+- `reminder` is 1 to 200 characters, without control characters, and never holds the
+  password (compared without case after Unicode NFC normalisation). Lockwell refuses one
+  that does.
+- It isn't encrypted: it has to be readable before the password is typed. Anyone who can
+  read the share can read it. The dialogs say so.
+- The unlock, change password and remove protection dialogs show it only when the user
+  asks. `lockwell reminder <launcher>` prints it.
+- It's written with an atomic durable replace. A missing, damaged or oversized file (over
+  4 KiB) counts as no reminder. Nothing depends on it, and deleting it by hand is safe.
+- A password change replaces it with the reminder for the new password, or removes it.
 
 ## 6. Coordination state
 
@@ -425,7 +454,9 @@ Not encrypted, visible to anyone who can read the share:
 | Timestamps of the encrypted files, and which files change when | `vault/d/` |
 | Vault ID, vault format and cipher settings | `vault/vault.cryptomator` (signed, not encrypted) |
 | scrypt parameters and salt | `vault/masterkey.cryptomator` |
-| Claim token, device label, app version, creation time, session or operation ID | `coordination/claim/claim.json` |
+| The password reminder, if the user set one | `reminder.json` |
+| Claim token, device label (the computer's name), app version, creation time, session or operation ID | `coordination/claim/claim.json` |
+| When the device holding the claim last wrote its heartbeat | `coordination/claim/heartbeat.json` |
 | Operation ID and kind, phase, app version, package ID | `coordination/txn.json` |
 | The original plaintext, while a conversion or removal is in progress | `*.lockwell-retired-*`, `*.lockwell-restoring-*` |
 

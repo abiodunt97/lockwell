@@ -12,6 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use lockwell_core::{
     AccessMode, CancelToken, EngineVaultId, ErrorCode, LwError, LwResult, OperationId, ProgressSink, Secret,
@@ -144,6 +145,10 @@ pub struct EngineCapabilities {
     pub metadata: bool,
     /// `mount_with_root` with a root (protocol section 4.11).
     pub mount_root: bool,
+    /// `audit_vault` (protocol section 4.18).
+    pub audit_vault: bool,
+    /// `mount_activity` (protocol section 4.17).
+    pub mount_activity: bool,
     /// True only when at least one local, single-user mount provider is available.
     pub mount: bool,
     pub mount_providers: Vec<String>,
@@ -195,6 +200,27 @@ impl MountTarget {
 pub struct MountInfo {
     pub mount_point: PathBuf,
     pub provider: String,
+}
+
+/// What is happening on a mount, from [`VaultEngine::mount_activity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountActivity {
+    /// Files and folders open through the mount right now.
+    pub open_handles: u64,
+    /// Time since a file or folder was last opened or closed through the mount. Zero while
+    /// anything is open.
+    pub idle: Duration,
+}
+
+/// The result of [`VaultEngine::audit_vault`]: how many items the vault's storage holds and
+/// how many a listing shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VaultAudit {
+    pub listed_items: u64,
+    pub stored_items: u64,
+    /// Items in the storage that no listing shows (names that don't decrypt, damaged folder
+    /// records, folders no item points to). Only 0 means every item can be read and copied.
+    pub hidden_items: u64,
 }
 
 /// Outcome of a graceful unmount (plan section 12.1). Anything but `Clean` means the mount
@@ -448,6 +474,38 @@ pub trait VaultEngine: Send {
     fn read_metadata(&mut self, vault: &VaultHandle, path: &str) -> LwResult<Option<String>> {
         let _ = (vault, path);
         Err(not_implemented("reading metadata"))
+    }
+
+    /// Count the items the vault's storage holds against the items a listing shows (protocol
+    /// section 4.18). A listing silently leaves out items the engine can't read, so every check
+    /// built on listings agrees with a tree that lacks them. Before anything deletes a vault
+    /// whose contents were copied out, this must report no hidden items. Nothing is changed.
+    ///
+    /// Refusals: a mounted handle `ITEM_BUSY`, a missing content folder `PAYLOAD_MISSING`.
+    ///
+    /// The default implementation refuses with `INTERNAL`, so a caller that requires the
+    /// check fails closed. Wrappers must forward this method.
+    fn audit_vault(&mut self, vault: &VaultHandle, cancel: &CancelToken) -> LwResult<VaultAudit> {
+        let _ = (vault, cancel);
+        Err(not_implemented("auditing a vault"))
+    }
+
+    /// What is happening on the mount of `vault` (protocol section 4.17): open files and
+    /// folders, and the time since one was last opened or closed. `INVALID_SELECTION` when
+    /// the handle isn't mounted.
+    ///
+    /// The default implementation refuses with `INTERNAL`. Wrappers must forward this method.
+    fn mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {
+        let _ = vault;
+        Err(not_implemented("reporting mount activity"))
+    }
+
+    /// True when the engine's process has exited (it crashed or was killed). Every mount it
+    /// served is then gone with it on Windows (a WinFsp volume lives in the process that
+    /// serves it), and nothing it had open can be flushed any more. The default says false,
+    /// so a wrapper that doesn't forward it never makes a live engine look gone.
+    fn has_exited(&mut self) -> bool {
+        false
     }
 
     /// Close every vault (graceful unmounts only) and stop the engine. `OPEN_HANDLES` if a

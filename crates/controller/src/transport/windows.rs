@@ -15,8 +15,9 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetLengthSid, GetTokenInformation, IsValidSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TokenIntegrityLevel, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::Threading::{
@@ -68,29 +69,7 @@ impl OwnedSid {
 
     /// The token user of another process.
     pub fn of_process(pid: u32) -> LwResult<OwnedSid> {
-        let denied = |what: &str| {
-            LwError::new(
-                ErrorCode::PermissionDenied,
-                format!("{what} of the peer process: {:?}", io::Error::last_os_error().kind()),
-            )
-        };
-        if pid == 0 {
-            return Err(LwError::new(ErrorCode::PermissionDenied, "the peer process ID is 0"));
-        }
-        // SAFETY: a simple call with a process ID. A null result is handled below.
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if process.is_null() {
-            return Err(denied("couldn't open"));
-        }
-        let process = Handle(process);
-        let mut raw: HANDLE = ptr::null_mut();
-        // SAFETY: `process` is a valid process handle opened above. `raw` receives a new
-        // token handle, owned by the guard below.
-        if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
-            return Err(denied("couldn't open the token"));
-        }
-        let token = Handle(raw);
-        Self::from_token(&token)
+        Self::from_token(&process_token(pid)?)
     }
 
     fn from_token(token: &Handle) -> LwResult<OwnedSid> {
@@ -162,6 +141,88 @@ impl OwnedSid {
         // SAFETY: both buffers hold valid SIDs (checked when they were copied) and stay
         // alive for the call. EqualSid only reads through the pointers.
         unsafe { EqualSid(self.as_psid(), other.as_psid()) != 0 }
+    }
+}
+
+/// The token of process `pid`, opened for queries. `PERMISSION_DENIED` when it can't be.
+fn process_token(pid: u32) -> LwResult<Handle> {
+    let denied = |what: &str| {
+        LwError::new(
+            ErrorCode::PermissionDenied,
+            format!("{what} of the peer process: {:?}", io::Error::last_os_error().kind()),
+        )
+    };
+    if pid == 0 {
+        return Err(LwError::new(ErrorCode::PermissionDenied, "the peer process ID is 0"));
+    }
+    // SAFETY: a simple call with a process ID. A null result is handled below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(denied("couldn't open"));
+    }
+    let process = Handle(process);
+    let mut raw: HANDLE = ptr::null_mut();
+    // SAFETY: `process` is a valid process handle opened above. `raw` receives a new token
+    // handle, owned by the guard returned.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
+        return Err(denied("couldn't open the token"));
+    }
+    Ok(Handle(raw))
+}
+
+/// The integrity level of a token: the last sub-authority of its mandatory label, such as
+/// `0x2000` for medium and `0x3000` for high (an elevated program).
+fn token_integrity(token: &Handle) -> LwResult<u32> {
+    let mut needed: u32 = 0;
+    // SAFETY: a size query with a null buffer of length 0. Only `needed` is written.
+    let ok = unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, ptr::null_mut(), 0, &mut needed) };
+    // SAFETY: reads the calling thread's last error code.
+    if ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+        return Err(LwError::new(ErrorCode::PermissionDenied, "couldn't size the token integrity level"));
+    }
+    let mut info = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: `info` is writable and at least `needed` bytes long.
+    let ok =
+        unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, info.as_mut_ptr().cast(), needed, &mut needed) };
+    if ok == 0 {
+        return Err(LwError::new(ErrorCode::PermissionDenied, "couldn't read the token integrity level"));
+    }
+    // SAFETY: on success the buffer starts with an initialised, aligned TOKEN_MANDATORY_LABEL
+    // whose SID points into the same buffer, which stays alive for the reads below.
+    let sid = unsafe { (*(info.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid };
+    // SAFETY: `sid` points into `info` and IsValidSid only reads it.
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(LwError::new(ErrorCode::PermissionDenied, "the token has an invalid integrity label"));
+    }
+    // SAFETY: `sid` is a valid SID, so its sub-authority count can be read.
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if count == 0 {
+        return Err(LwError::new(ErrorCode::PermissionDenied, "the token has an empty integrity label"));
+    }
+    // SAFETY: the index is below the SID's own sub-authority count.
+    Ok(unsafe { *GetSidSubAuthority(sid, u32::from(count) - 1) })
+}
+
+/// The integrity level of this process ([`token_integrity`]).
+pub fn current_integrity() -> LwResult<u32> {
+    let mut raw: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing. `raw`
+    // receives a new token handle, owned by the guard below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
+        return Err(LwError::internal("couldn't open this process's token"));
+    }
+    token_integrity(&Handle(raw))
+}
+
+/// `Ok` when process `pid` runs at `minimum` integrity or higher. A program of the same
+/// user at a lower level (a normal window talking to a controller started as administrator,
+/// or a sandboxed one) is `PERMISSION_DENIED`: it must never steer a more privileged
+/// controller, which would start the worker and handle passwords on its behalf.
+pub fn process_integrity_at_least(pid: u32, minimum: u32) -> LwResult<()> {
+    if token_integrity(&process_token(pid)?)? >= minimum {
+        Ok(())
+    } else {
+        Err(LwError::new(ErrorCode::PermissionDenied, "the peer process runs at a lower integrity level"))
     }
 }
 
@@ -248,6 +309,8 @@ pub struct Listener {
     name: String,
     security: PipeSecurity,
     own_sid: OwnedSid,
+    /// This controller's integrity level. Clients must run at it or higher.
+    own_integrity: u32,
     pending: Option<NamedPipeServer>,
 }
 
@@ -264,7 +327,9 @@ impl Listener {
         let sid = lockwell_platform::user_identity()?;
         let security = PipeSecurity::for_user(&sid)?;
         let own_sid = OwnedSid::current_user()?;
-        let mut listener = Listener { name: endpoint.pipe_name().to_owned(), security, own_sid, pending: None };
+        let own_integrity = current_integrity()?;
+        let mut listener =
+            Listener { name: endpoint.pipe_name().to_owned(), security, own_sid, own_integrity, pending: None };
         let first = listener.create_instance(true).map_err(|e| match e.raw_os_error() {
             Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32 => LwError::new(
                 ErrorCode::ItemBusy,
@@ -312,9 +377,10 @@ impl Listener {
                 Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => continue,
                 Err(e) => return Err(LwError::from_io(ErrorCode::Internal, "waiting for a pipe client", &e)),
             }
-            match peer_pid(server.as_raw_handle() as HANDLE, Side::Client)
-                .and_then(|pid| process_user_matches(pid, &self.own_sid))
-            {
+            match peer_pid(server.as_raw_handle() as HANDLE, Side::Client).and_then(|pid| {
+                process_user_matches(pid, &self.own_sid)?;
+                process_integrity_at_least(pid, self.own_integrity)
+            }) {
                 Ok(()) => return Ok(Connection { inner: Inner::PipeServer(server) }),
                 Err(e) => {
                     tracing::warn!(code = %e.code, "refused a pipe client that failed the identity check");

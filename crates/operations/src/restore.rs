@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use lockwell_coordinator::{self as coordination, ClaimStatus, TxnMarker};
 use lockwell_core::layout::{TXN_MARKER_FILE, extra_files_name, is_reserved_name, restoring_name, temp_name};
 use lockwell_core::{
-    CancelToken, ErrorCode, ItemKind, ItemState, LwError, LwResult, OperationId, OperationKind, PackageLayout,
-    ProgressSink, Secret,
+    CancelToken, EngineVaultId, ErrorCode, ItemKind, ItemState, LwError, LwResult, OperationId, OperationKind,
+    PackageLayout, ProgressSink, Secret,
 };
 use lockwell_descriptor::{Descriptor, ResolvedPackage};
+use lockwell_engine_api::{VaultEngine, VaultHandle};
 use lockwell_storage::{
     fsx, names::check_portable_name, remove::remove_app_owned_tree, scan::scan_tree, space::available_bytes,
 };
@@ -25,12 +26,12 @@ use lockwell_storage::{
 use crate::context::OpContext;
 use crate::journal::JournalRecord;
 use crate::maintenance;
-use crate::protect::{authenticate, read_vault, rename, snapshot, tree_digest};
+use crate::protect::{authenticate, list_vault, read_vault, rename, snapshot, tree_digest};
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
 use crate::selection::{check_directory_chain, exists, holds_no_data, require_absent, write_error};
 use crate::session::resolve_item;
 use crate::tx::Tx;
-use crate::verify::{compare, expected_from_entries};
+use crate::verify::{compare, expected_from_entries, require_no_hidden_items};
 
 pub struct RemoveProtectionRequest {
     pub launcher: PathBuf,
@@ -109,6 +110,9 @@ pub fn remove_protection(
         let handle = authenticate(engine.as_mut(), dir, &request.password, id)?;
         let mut source = Vec::new();
         let summary = engine.list_tree(&handle, true, &mut |entry| source.push(entry), progress, cancel)?;
+        if request.delete_package {
+            require_whole_package(engine.as_mut(), &handle, cancel)?;
+        }
         let required = lockwell_storage::space::required_bytes_for_protect(summary.bytes, summary.files);
         let available = available_bytes(&item.launcher.parent)
             .map_err(|error| fsx::map_io_error(ErrorCode::UnsupportedFs, "checking restore space", &error))?;
@@ -132,7 +136,7 @@ pub fn remove_protection(
         engine.export_tree(&handle, &paths.stage_content, &mut |entry| exported.push(entry), progress, cancel)?;
         engine.close(handle)?;
         compare(&expected, &expected_from_entries(&exported)?)?;
-        let fresh = read_vault(engine.as_mut(), dir, &request.password, id, progress, cancel)?;
+        let fresh = list_vault(engine.as_mut(), dir, &request.password, id, progress, cancel)?;
         engine.shutdown()?;
         compare(&expected, &expected_from_entries(&fresh)?)?;
         let staged = scan_tree(&paths.stage_content, &ctx.scan_policy, cancel)?.into_inventory()?;
@@ -295,7 +299,7 @@ pub(crate) fn recover(
                     maintenance::recovery("enter the vault password to verify the encrypted original")
                 })?;
                 let mut engine = ctx.engines.spawn()?;
-                read_vault(
+                list_vault(
                     engine.as_mut(),
                     &item.layout.vault_dir,
                     password,
@@ -493,6 +497,46 @@ fn verify_restored(
     Ok(())
 }
 
+/// Refuse to delete a package whose storage holds items no listing shows. Restoring with the
+/// package kept still gets every readable file back and loses nothing, so the message says so.
+fn require_whole_package(engine: &mut dyn VaultEngine, handle: &VaultHandle, cancel: &CancelToken) -> LwResult<()> {
+    require_no_hidden_items(engine, handle, cancel).map_err(|mut error| {
+        if error.code == ErrorCode::VerificationFailed {
+            error.message.push_str(". Remove protection again and keep the package to get the readable files back");
+        }
+        error
+    })
+}
+
+/// Open the vault in `dir` and [`require_whole_package`]. Run right before the package is
+/// moved aside for deletion, so the check covers the vault as it is then.
+fn audit_package(ctx: &OpContext, dir: &Path, password: &Secret, id: EngineVaultId) -> LwResult<()> {
+    let mut engine = ctx.engines.spawn()?;
+    let handle = authenticate(engine.as_mut(), dir, password, id)?;
+    let audited = require_whole_package(engine.as_mut(), &handle, &CancelToken::new());
+    let closed = engine.close(handle);
+    audited?;
+    closed?;
+    engine.shutdown()
+}
+
+/// The restored files were flushed one by one as they were written. Their folders' names
+/// go to storage too, before the only other copy is deleted. A no-op on Windows, where
+/// renames are written through.
+fn flush_restored(paths: &RestorePaths) -> LwResult<()> {
+    let flush = |path: &Path| {
+        fsx::sync_tree(path, fsx::SyncScope::FoldersOnly)
+            .map_err(|error| write_error(ErrorCode::WriteOutcomeUnknown, "flushing the restored item", &error))
+    };
+    flush(&paths.destination)?;
+    if let Some(extras) = &paths.extras {
+        flush(extras)?;
+    }
+    let parent = paths.destination.parent().ok_or_else(|| LwError::internal("a restored item without a folder"))?;
+    fsx::sync_dir(parent)
+        .map_err(|error| write_error(ErrorCode::WriteOutcomeUnknown, "flushing the restored item", &error))
+}
+
 fn require_single_launcher(item: &ResolvedPackage) -> LwResult<()> {
     let aliases = lockwell_descriptor::find_aliases(&item.launcher.parent, item.descriptor.package_id)?;
     if aliases.as_slice() != [item.launcher.path.as_path()] {
@@ -516,6 +560,8 @@ fn delete_package(
     if !maintenance::check_claim(item, tx.record())? {
         return Err(maintenance::recovery("package deletion requires the restore claim"));
     }
+    flush_restored(paths)?;
+    audit_package(ctx, &item.layout.vault_dir, password, item.descriptor.engine_vault_id)?;
     tx.phase("quarantining")?;
     rename(&item.layout.package_dir, &paths.tombstone)?;
     finish_quarantine(ctx, paths, tx, password, progress)?;
@@ -565,7 +611,8 @@ fn finish_quarantine(
                 &cancel,
             )?)?),
             ItemKind::File => {
-                let (item, tree) = file::read_file_vault(engine.as_mut(), &vault, password, id, progress, &cancel)?;
+                let (item, tree) =
+                    file::read_file_vault(engine.as_mut(), &vault, password, id, true, progress, &cancel)?;
                 tree_digest(&file::FilePlan::new(&item, &tree)?.expected)
             }
         };
@@ -695,6 +742,7 @@ mod tests {
                     original: OriginalPolicy::Delete,
                     display_stem: None,
                     acknowledged_quiescence: true,
+                    reminder: None,
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -738,6 +786,10 @@ mod tests {
 
         fn data_root(&self) -> PathBuf {
             self.share.join(RESERVED_DATA_DIR)
+        }
+
+        fn pending_id(&self) -> OperationId {
+            crate::list_pending(&self.ctx).unwrap().operations[0].operation_id
         }
     }
 
@@ -830,6 +882,54 @@ mod tests {
         fx.restore(&launcher, "Restored folder", true).unwrap();
         assert_eq!(fs::read(fx.data_root().join("unrelated.txt")).unwrap(), b"synthetic");
         assert_eq!(fs::read(fx.data_root().join(".conversion").join("unrelated.txt")).unwrap(), b"synthetic");
+    }
+
+    #[test]
+    fn a_package_with_hidden_items_is_never_deleted() {
+        let fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        let package = lockwell_descriptor::load(&launcher).unwrap().layout;
+        MockEngine::hide_items(&package.vault_dir, 2);
+
+        let error = fx.restore(&launcher, "Restored folder", true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::VerificationFailed, "{error}");
+        assert!(error.message.contains("2 items that can't be read"), "{error}");
+        assert!(error.message.contains("keep the package"), "{error}");
+        assert!(fx.ctx.journal.list().unwrap().is_empty(), "rolled back before anything was exported");
+        assert!(!fx.share.join("Restored folder").exists());
+        let item = lockwell_descriptor::load(&launcher).unwrap();
+        assert_eq!(item.layout.package_dir, package.package_dir);
+        assert!(coordination::inspect(&item.layout.coordination_dir).unwrap().is_free());
+
+        // Keeping the package restores what can be read and deletes nothing.
+        let outcome = fx.restore(&launcher, "Restored folder", false).unwrap();
+        assert!(matches!(outcome.package, PackageDisposition::Retained { .. }));
+        assert_eq!(
+            fs::read(fx.share.join("Restored folder").join("nested").join("content.txt")).unwrap(),
+            b"synthetic sample bytes"
+        );
+        assert!(package.vault_dir.is_dir());
+    }
+
+    #[test]
+    fn hidden_items_found_at_recovery_keep_the_package() {
+        let fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        let package = lockwell_descriptor::load(&launcher).unwrap().layout;
+        fx.faults.inject("removeProtection:after-published", Fault::Crash);
+        assert!(crate::context::is_injected_crash(&fx.restore(&launcher, "Restored folder", true).unwrap_err()));
+        // Items became unreadable after the restore checked the vault, before the deletion.
+        MockEngine::hide_items(&package.vault_dir, 1);
+
+        let error = fx.recover(RecoveryDecision::RollForward).unwrap_err();
+        assert!(error.message.contains("1 item that can't be read"), "{error}");
+        assert!(package.vault_dir.is_dir(), "the package wasn't moved aside");
+        assert!(!fx.data_root().join(format!(".deleting-{}", fx.pending_id())).exists());
+
+        let outcome = fx.recover(RecoveryDecision::Automatic).unwrap();
+        assert!(outcome.message.contains("Encrypted package remains"), "{}", outcome.message);
+        assert!(lockwell_descriptor::load(&launcher).is_ok());
+        assert!(fx.share.join("Restored folder").join("nested").join("content.txt").is_file());
     }
 
     #[test]

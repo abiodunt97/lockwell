@@ -12,7 +12,10 @@
 //!    without it). Other devices can't be checked from here.
 //! 2. The package has no shared operation marker, and this computer's journal has no
 //!    unfinished operation for it (`RECOVERY_REQUIRED`). Those are finished with `pending`
-//!    and `recover`, whose recovery releases the claim the operation took itself.
+//!    and `recover`, whose recovery releases the claim the operation took itself. A marker
+//!    that can't be read at all (damaged on the share, so no device can match it to its
+//!    operation) is the exception: it's reported, and the same confirmed clear removes it
+//!    too, before the claim. Otherwise nothing could ever open the item again.
 //! 3. This controller isn't using the item: no unlocked session, and no unlock or lock
 //!    running (`ITEM_BUSY`). Locking it releases its claim.
 //! 4. No Lockwell drive (Windows) or mount folder (macOS, Linux) is left on this computer
@@ -22,12 +25,18 @@
 //! 5. The claim on the share is still exactly the one the user was shown
 //!    ([`coordination::clear_stale`], `ITEM_BUSY` otherwise), so a claim that changed in
 //!    between, such as a new unlock on another device, is never cleared.
+//! 6. The claim's heartbeat isn't recent (`ITEM_BUSY`). A device with the item unlocked
+//!    writes it every minute, so a heartbeat from the last [`RECENT_HEARTBEAT_SECS`] seconds
+//!    means that device is running with the item open right now. An old or missing heartbeat
+//!    proves nothing either way (the device may be asleep), so it never allows a clear by
+//!    itself: the confirmation still decides.
 //!
 //! Clearing is 1 step (the claim folder is renamed to a tombstone, checked and deleted), so
 //! there's nothing to resume after a crash and it isn't journaled. A leftover
 //! `claim.released-*` tombstone is harmless. Every clear is logged as a warning.
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lockwell_coordinator::{self as coordination, ClaimStatus};
 use lockwell_core::layout::path_tag;
@@ -36,6 +45,15 @@ use lockwell_descriptor::ResolvedPackage;
 
 use crate::context::OpContext;
 use crate::session::resolve_item;
+
+/// A claim heartbeat younger than this, in seconds, stops a clear: the device holding the
+/// claim was running Lockwell with the item unlocked moments ago. Devices write it every
+/// minute while an item is unlocked.
+pub const RECENT_HEARTBEAT_SECS: u64 = 180;
+
+/// A heartbeat time further in the future than this is a clock that's wrong, not a
+/// heartbeat. It's shown, but it doesn't stop a clear.
+const CLOCK_SKEW_SECS: u64 = 300;
 
 /// What this computer knows about its own use of Lockwell items. The controller fills it
 /// in from its session registry and the drives it can see.
@@ -63,6 +81,12 @@ pub struct ClaimReport {
     pub display_name: String,
     pub package_id: PackageId,
     pub claim: ClaimStatus,
+    /// When the device holding the claim last wrote its heartbeat (Unix time, that
+    /// device's clock). `None` when it never did or it can't be read.
+    pub last_seen_unix: Option<u64>,
+    /// Why the package's operation marker can't be read, when it's damaged. Clearing the
+    /// claim clears the damaged marker too.
+    pub damaged_marker: Option<String>,
 }
 
 /// A request to clear the claim of `launcher`.
@@ -90,8 +114,8 @@ pub struct ClearedClaim {
 /// Read-only.
 pub fn inspect_stale_claim(ctx: &OpContext, launcher: &Path, local: &LocalUse) -> LwResult<ClaimReport> {
     let item = resolve_item(launcher)?;
-    let claim = check_unused_here(ctx, &item, local)?;
-    Ok(report(&item, claim))
+    let (claim, damaged_marker) = check_unused_here(ctx, &item, local)?;
+    Ok(ClaimReport { damaged_marker, ..report(&item, claim) })
 }
 
 /// Clear a stale claim after the user confirmed that no device has the item open. Runs
@@ -106,10 +130,31 @@ pub fn clear_stale_claim(ctx: &OpContext, request: ClearClaimRequest, local: &Lo
         ));
     }
     let item = resolve_item(&request.launcher)?;
-    let current = check_unused_here(ctx, &item, local)?;
-    let report = report(&item, request.observed);
-    if current.is_free() {
+    let (current, damaged_marker) = check_unused_here(ctx, &item, local)?;
+    let report = ClaimReport { damaged_marker: damaged_marker.clone(), ..report(&item, request.observed) };
+    if current.is_free() && damaged_marker.is_none() {
         return Ok(ClearedClaim { report, cleared: false });
+    }
+    if let Some(age) = recent_heartbeat(&item, &current) {
+        return Err(LwError::new(
+            ErrorCode::ItemBusy,
+            format!(
+                "the device that has {} unlocked was running Lockwell {age} seconds ago. Lock it on that device. \
+                 Nothing was cleared",
+                item.launcher.display_name
+            ),
+        ));
+    }
+    if damaged_marker.is_some() {
+        // Refuses with ITEM_BUSY, changing nothing, if the marker became readable meanwhile.
+        coordination::clear_unreadable_txn_marker(&item.layout.coordination_dir)?;
+        tracing::warn!(
+            package = %path_tag(&item.layout.package_dir),
+            "a damaged operation marker was cleared by guided recovery after the user confirmed that no device uses the item"
+        );
+        if current.is_free() {
+            return Ok(ClearedClaim { report, cleared: true });
+        }
     }
     // Refuses with ITEM_BUSY, and changes nothing, unless the claim is still exactly the
     // one the user was shown.
@@ -132,12 +177,41 @@ fn report(item: &ResolvedPackage, claim: ClaimStatus) -> ClaimReport {
         launcher: item.launcher.path.clone(),
         display_name: item.launcher.display_name.clone(),
         package_id: item.descriptor.package_id,
+        last_seen_unix: heartbeat_of(item, &claim),
+        damaged_marker: None,
         claim,
     }
 }
 
-/// Checks 2 to 4 of the module docs. Returns the claim as it is now.
-fn check_unused_here(ctx: &OpContext, item: &ResolvedPackage, local: &LocalUse) -> LwResult<ClaimStatus> {
+/// The heartbeat time of `claim`, when the heartbeat on the share belongs to it.
+fn heartbeat_of(item: &ResolvedPackage, claim: &ClaimStatus) -> Option<u64> {
+    let ClaimStatus::Held(info) = claim else {
+        return None;
+    };
+    match coordination::read_heartbeat(&item.layout.coordination_dir) {
+        Ok(Some(beat)) if beat.token.ct_eq(&info.token) => Some(beat.updated_at_unix),
+        _ => None,
+    }
+}
+
+/// Seconds since the heartbeat of `claim`, when that's under [`RECENT_HEARTBEAT_SECS`].
+fn recent_heartbeat(item: &ResolvedPackage, claim: &ClaimStatus) -> Option<u64> {
+    let beat = heartbeat_of(item, claim)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if beat > now.saturating_add(CLOCK_SKEW_SECS) {
+        return None;
+    }
+    let age = now.saturating_sub(beat);
+    (age < RECENT_HEARTBEAT_SECS).then_some(age)
+}
+
+/// Checks 2 to 4 of the module docs. Returns the claim as it is now, and why the operation
+/// marker can't be read when it's damaged.
+fn check_unused_here(
+    ctx: &OpContext,
+    item: &ResolvedPackage,
+    local: &LocalUse,
+) -> LwResult<(ClaimStatus, Option<String>)> {
     let name = &item.launcher.display_name;
     let package_id = item.descriptor.package_id;
     let coordination_dir = &item.layout.coordination_dir;
@@ -151,9 +225,15 @@ fn check_unused_here(ctx: &OpContext, item: &ResolvedPackage, local: &LocalUse) 
             ),
         )
     };
-    if let Some(marker) = coordination::read_txn_marker(coordination_dir)? {
-        return Err(unfinished(marker.kind.as_str(), marker.operation_id.to_string(), &marker.phase, ""));
-    }
+    let damaged_marker = match coordination::read_txn_marker(coordination_dir) {
+        Ok(Some(marker)) => {
+            return Err(unfinished(marker.kind.as_str(), marker.operation_id.to_string(), &marker.phase, ""));
+        }
+        Ok(None) => None,
+        // Malformed, empty or too large: no device can match it to its operation.
+        Err(error) if error.code == ErrorCode::RecoveryRequired => Some(error.message),
+        Err(error) => return Err(error),
+    };
     // A journal file that can't be read can't be matched to a package. `pending` lists it.
     for record in ctx.journal.list()?.into_iter().flatten() {
         if record.package_id == Some(package_id) {
@@ -185,7 +265,7 @@ fn check_unused_here(ctx: &OpContext, item: &ResolvedPackage, local: &LocalUse) 
         return Err(LwError::new(ErrorCode::ItemBusy, format!("{what}. Nothing was cleared")));
     }
     if claim.is_free() {
-        return Ok(claim);
+        return Ok((claim, damaged_marker));
     }
     if !local.unexplained_mounts.is_empty() {
         let drives: Vec<String> = local.unexplained_mounts.iter().map(|path| path.display().to_string()).collect();
@@ -199,7 +279,7 @@ fn check_unused_here(ctx: &OpContext, item: &ResolvedPackage, local: &LocalUse) 
             ),
         ));
     }
-    Ok(claim)
+    Ok((claim, damaged_marker))
 }
 
 #[cfg(test)]
@@ -234,6 +314,7 @@ mod tests {
     struct Fixture {
         _tmp: tempfile::TempDir,
         ctx: OpContext,
+        engine: MockController,
         launcher: PathBuf,
         package_id: PackageId,
         layout: PackageLayout,
@@ -249,7 +330,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("a.txt"), b"synthetic sample bytes").unwrap();
         let ctx = OpContext {
-            engines: Arc::new(SharedMock(engine)),
+            engines: Arc::new(SharedMock(engine.clone())),
             journal: Journal::open(&root.join("app").join("journal")).unwrap(),
             platform: Arc::new(FakePlatform::new(&root.join("app").join("mounts"))),
             faults: Arc::new(NoFaults),
@@ -265,13 +346,14 @@ mod tests {
                 original: OriginalPolicy::Delete,
                 display_stem: None,
                 acknowledged_quiescence: true,
+                reminder: None,
             },
             &mut NoProgress,
             &CancelToken::new(),
         )
         .unwrap();
         let layout = PackageLayout::new(outcome.launcher.parent().unwrap(), outcome.package_id);
-        Fixture { _tmp: tmp, ctx, launcher: outcome.launcher, package_id: outcome.package_id, layout }
+        Fixture { _tmp: tmp, ctx, engine, launcher: outcome.launcher, package_id: outcome.package_id, layout }
     }
 
     impl Fixture {
@@ -356,6 +438,95 @@ mod tests {
         let session = f.unlock();
         assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
         assert!(f.claim().is_free());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_engine_that_stops_during_a_lock_ends_the_session_and_keeps_the_claim() {
+        let f = fixture();
+        let session = f.unlock();
+        let held = f.claim();
+        f.engine.set_exited(true);
+        let LockResult::EngineGone { error, .. } = lock(&f.ctx, session) else { panic!("the engine is gone") };
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains("recover-claim"), "{error}");
+        assert_eq!(f.claim(), held, "the claim stays for the guided recovery");
+        f.engine.set_exited(false);
+        // Nothing on this computer uses the item any more, so the guided recovery can clear it.
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(f.clear(&report.claim, &nothing_local()).unwrap().cleared);
+        let session = f.unlock();
+        assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+    }
+
+    #[test]
+    fn a_damaged_marker_is_reported_and_cleared_with_the_claim() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        let marker = f.layout.coordination_dir.join(lockwell_core::layout::TXN_MARKER_FILE);
+        fs::write(&marker, b"{ damaged by a sync conflict").unwrap();
+        // Opening says how to get out.
+        let error = crate::session::inspect_item(&f.ctx, &f.launcher).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains("recover-claim"), "{error}");
+
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(report.damaged_marker.is_some());
+        assert_eq!(report.claim, stale);
+        let cleared = f.clear(&report.claim, &nothing_local()).unwrap();
+        assert!(cleared.cleared);
+        assert!(!marker.exists());
+        assert!(f.claim().is_free());
+        let session = f.unlock();
+        assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+
+        // A damaged marker without a claim is cleared the same way.
+        fs::write(&marker, b"").unwrap();
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(report.damaged_marker.is_some() && report.claim.is_free());
+        assert!(f.clear(&report.claim, &nothing_local()).unwrap().cleared);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_claim_with_a_recent_heartbeat_is_never_cleared() {
+        let f = fixture();
+        // Another device has the item unlocked and its controller wrote a heartbeat just now.
+        let session = f.unlock();
+        session.heartbeat().unwrap();
+        let held = f.claim();
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        let seen = report.last_seen_unix.expect("the heartbeat is reported");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert!(now.abs_diff(seen) < 60, "{seen} vs {now}");
+
+        let error = f.clear(&report.claim, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains("seconds ago"), "{error}");
+        assert_eq!(f.claim(), held, "nothing was cleared");
+        assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+    }
+
+    #[test]
+    fn a_session_whose_claim_was_cleared_elsewhere_locks_and_leaves_the_new_claim() {
+        let f = fixture();
+        let session = f.unlock();
+        // Another device cleared the claim (the user thought this one was gone) and unlocked.
+        let observed = f.claim();
+        coordination::clear_stale(&f.layout.coordination_dir, &observed).unwrap();
+        let other = coordination::acquire(
+            &f.layout.coordination_dir,
+            ClaimPurpose::Session,
+            ClaimIds { session_id: Some(SessionId::new_random()), operation_id: None },
+            Some("Other laptop"),
+        )
+        .unwrap();
+        let theirs = f.claim();
+        assert_eq!(session.heartbeat().unwrap_err().code, ErrorCode::RecoveryRequired);
+        // Locking here unmounts and leaves the other device's claim alone.
+        assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+        assert_eq!(f.claim(), theirs);
+        coordination::release(other).unwrap();
     }
 
     #[test]

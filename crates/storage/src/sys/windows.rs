@@ -27,12 +27,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_GENERIC_READ, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
-    FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-    GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+    WIN32_FIND_STREAM_DATA,
 };
 
 use super::{ExtraData, FileCheck, RemoveFail};
@@ -390,6 +391,27 @@ pub(crate) fn rename_replace_file(from: &Path, to: &Path) -> io::Result<()> {
 /// Flush a file's data and metadata to storage (`FlushFileBuffers`).
 pub(crate) fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()
+}
+
+/// Flush the regular file at `path` to storage without following a link. `FlushFileBuffers`
+/// needs write access, so the file is opened for writing, but nothing is written. A link,
+/// reparse point, folder or special file at `path` is refused.
+pub(crate) fn sync_file_nofollow(path: &Path) -> io::Result<()> {
+    // A virus scanner may hold a file it was just told about without sharing writes. That
+    // passes quickly, so a sharing violation is tried again for about a second.
+    let mut tries = 0;
+    let h = loop {
+        match open_handle(path, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS) {
+            Err(e) if is_sharing_violation(&e) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => break other?,
+        }
+    };
+    let (_, info) = handle_info(&h)?;
+    check_kind(&info, EntryType::File)?;
+    File::from(h).sync_all()
 }
 
 pub(crate) fn sync_dir(_path: &Path) -> io::Result<()> {

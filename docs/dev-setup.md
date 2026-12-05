@@ -175,7 +175,7 @@ and tests don't either.
 | Variable | Meaning |
 | --- | --- |
 | `LOCKWELL_JAVA` | Full path to the `java` executable used to start the engine worker, for example `%USERPROFILE%\.jdks\jdk-25.0.5.1+2\bin\java.exe` |
-| `LOCKWELL_WORKER_JAR` | Full path to `lockwell-worker.jar`, for example the one built in section 5 |
+| `LOCKWELL_WORKER_JAR` | Full path to `lockwell-worker.jar`, for example the one built in section 5. Like `LOCKWELL_JAVA`, read by debug builds only: release builds ignore both and start the runtime and worker installed next to the program |
 | `LOCKWELL_HOME` | Replaces the per-user Lockwell data folder on every platform. Must be an absolute path. Meant for tests and portable setups |
 
 Without `LOCKWELL_HOME`, the per-user data folder is (`crates/platform-api/src/appdirs.rs`):

@@ -30,6 +30,10 @@ enum Route {
     ProtectFile(PathBuf),
     Open(PathBuf),
     Lock(PathBuf),
+    /// The warning before an automatic lock, started by the controller.
+    AutoLock(PathBuf),
+    /// Set, change or remove an item's password reminder.
+    Reminder(PathBuf),
     ChangePassword(PathBuf),
     Restore(PathBuf),
     Invalid,
@@ -62,6 +66,8 @@ impl Route {
         match verb {
             "open" => Self::Open(path),
             "lock" => Self::Lock(path),
+            "auto-lock" => Self::AutoLock(path),
+            "reminder" => Self::Reminder(path),
             "change-password" => Self::ChangePassword(path),
             "restore" => Self::Restore(path),
             _ => Self::Invalid,
@@ -80,6 +86,8 @@ impl Route {
             Self::ProtectFile(path) => ("protect-file", path),
             Self::Open(path) => ("open", path),
             Self::Lock(path) => ("lock", path),
+            Self::AutoLock(path) => ("auto-lock", path),
+            Self::Reminder(path) => ("reminder", path),
             Self::ChangePassword(path) => ("change-password", path),
             Self::Restore(path) => ("restore", path),
         };
@@ -215,6 +223,7 @@ fn password_target(command: &Command) -> Option<String> {
         Command::OpenProtectedItem(OpenArgs { path, password: Some(_), .. }) => Some(item_key(path)),
         Command::ChangePassword(args) => Some(item_key(&args.path)),
         Command::RemoveProtection(args) => Some(item_key(&args.path)),
+        Command::SetReminder(args) => Some(item_key(&args.path)),
         _ => None,
     }
 }
@@ -228,6 +237,7 @@ fn needs_busy_guard(command: &Command) -> bool {
             | Command::ProtectFile(_)
             | Command::ChangePassword(_)
             | Command::RemoveProtection(_)
+            | Command::SetReminder(_)
             | Command::Recover(_)
             | Command::Lock(_)
             | Command::LockAll {}
@@ -246,6 +256,9 @@ fn check_allowed(command: &Command) -> Result<(), ErrorReply> {
         | Command::InspectItem(_)
         | Command::OpenProtectedItem(_)
         | Command::Lock(_)
+        | Command::KeepUnlocked(_)
+        | Command::ShowReminder(_)
+        | Command::SetReminder(_)
         | Command::LockAll {}
         | Command::ListSessions {}
         | Command::ChangePassword(_)
@@ -295,6 +308,7 @@ fn show(app: &AppHandle, route: Route) -> tauri::Result<()> {
         Route::Manage | Route::Recovery => (1056., 690.),
         Route::Protect(_) | Route::ProtectFile(_) => (560., 710.),
         Route::ChangePassword(_) | Route::Restore(_) => (492., 545.),
+        Route::Reminder(_) => (492., 470.),
         _ => (468., 400.),
     };
     let result = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
@@ -511,6 +525,17 @@ async fn diagnostics() -> Result<Diagnostics, ErrorReply> {
 }
 
 pub fn run() {
+    // Plan section 4.4: no elevated controller. The desktop app starts the controller, which
+    // would inherit the administrator rights, so it stops here with a message instead.
+    if lockwell_platform::started_as_administrator() {
+        rfd::MessageDialog::new()
+            .set_title("Lockwell")
+            .set_description(lockwell_platform::ADMINISTRATOR_REFUSAL)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+        return;
+    }
     let result = tauri::Builder::default()
         .manage(Mutex::new(Windows::default()))
         .manage(Mutex::new(PasswordDelays::default()))
@@ -580,6 +605,7 @@ mod tests {
             password: Some(secret()),
             read_only: false,
             launch: true,
+            sync_edit: None,
         })
     }
 
@@ -719,6 +745,7 @@ mod tests {
             password: None,
             read_only: false,
             launch: true,
+            sync_edit: None,
         })));
         let protect_file = Command::ProtectFile(ProtectArgs {
             path: PathBuf::from(r"C:\Fixtures\Tax return.pdf"),
@@ -727,6 +754,7 @@ mod tests {
             keep_original: true,
             display_stem: None,
             acknowledged_quiescence: true,
+            reminder: None,
         });
         assert!(needs_busy_guard(&protect_file));
         assert!(!needs_busy_guard(&Command::PreflightProtectFile(PathArgs { path: path() })));
@@ -755,6 +783,7 @@ mod tests {
                 keep_original: false,
                 display_stem: None,
                 acknowledged_quiescence: true,
+                reminder: None,
             }),
         ] {
             assert!(check_allowed(&command).is_ok(), "{}", command.name());
@@ -811,6 +840,7 @@ mod tests {
             old: secret(),
             new: secret(),
             confirmation: secret(),
+            reminder: None,
         });
         let restore = Command::RemoveProtection(RemoveProtectionArgs {
             path: path(),
@@ -826,7 +856,8 @@ mod tests {
                 path: path(),
                 password: None,
                 read_only: false,
-                launch: true
+                launch: true,
+                sync_edit: None,
             })),
             None
         );
@@ -907,6 +938,7 @@ mod tests {
             password: None,
             read_only: false,
             launch: true,
+            sync_edit: None,
         });
         let error = forward(&Client::new(endpoint), request, &mut |_| panic!("unexpected progress")).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::DependencyMissing);

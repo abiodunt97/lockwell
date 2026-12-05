@@ -42,6 +42,15 @@ pub fn lockwell_mounts(skip: &[PathBuf]) -> Vec<PathBuf> {
     platform::scan(skip)
 }
 
+/// True when `mount_point` is still the drive of a Lockwell item: on Windows a folder whose
+/// volume has Lockwell's label and a FUSE file system, answered within [`ANSWER_WAIT`]. So a
+/// drive that took the letter after an item's drive went away (a USB stick, a network
+/// drive) is never opened as the item. Other platforms mount in private folders, where an
+/// existing folder is enough.
+pub fn is_lockwell_drive(mount_point: &Path) -> bool {
+    platform::is_lockwell_drive(mount_point)
+}
+
 /// `query(arg)` on a thread of its own. `None` when it doesn't answer within
 /// [`ANSWER_WAIT`]. A thread that never answers is left behind: it holds nothing.
 fn answered<A, T>(arg: A, query: fn(A) -> T) -> Option<T>
@@ -118,6 +127,20 @@ mod platform {
         label == VOLUME_NAME && file_system.starts_with("FUSE")
     }
 
+    pub(super) fn is_lockwell_drive(mount_point: &Path) -> bool {
+        use std::path::Component;
+        let drive_root =
+            matches!(mount_point.components().collect::<Vec<_>>()[..], [Component::Prefix(_), Component::RootDir]);
+        if !drive_root {
+            // A folder mount point (tests use them): it must still be there.
+            return std::fs::metadata(mount_point).is_ok_and(|meta| meta.is_dir());
+        }
+        matches!(
+            answered(mount_point.to_path_buf(), volume_info),
+            Some(Some((label, file_system))) if is_lockwell_volume(&label, &file_system)
+        )
+    }
+
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
@@ -169,6 +192,10 @@ mod platform {
     use lockwell_platform::AppDirs;
 
     use super::answered;
+
+    pub(super) fn is_lockwell_drive(mount_point: &std::path::Path) -> bool {
+        std::fs::metadata(mount_point).is_ok_and(|meta| meta.is_dir())
+    }
 
     pub(super) fn scan(skip: &[PathBuf]) -> Vec<PathBuf> {
         let Ok(dirs) = AppDirs::resolve() else { return Vec::new() };

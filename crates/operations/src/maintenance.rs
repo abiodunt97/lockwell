@@ -152,9 +152,14 @@ pub(crate) fn check_claim(item: &ResolvedPackage, record: &JournalRecord) -> LwR
     }
     // At `validated` nothing was changed yet. A free claim, or one of another operation
     // (ours was released or cleared and someone else took the package), isn't ours to touch.
+    // Nor is a claim folder without a readable record: this operation may have stopped
+    // while it was creating it, but nothing proves that. It's left for the guided stale
+    // claim recovery, which refuses while this journal record exists, so the record must
+    // be able to finish here.
     if marker.is_none()
         && record.phase == "validated"
         && (status.is_free()
+            || matches!(status, ClaimStatus::Incomplete | ClaimStatus::Unreadable(_))
             || matches!(status, ClaimStatus::Held(ref info) if info.operation_id != Some(record.operation_id)))
     {
         return Ok(false);

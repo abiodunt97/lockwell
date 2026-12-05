@@ -161,17 +161,23 @@ fn native(root: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(root.to_path_buf(), |path, name| path.join(name))
 }
 
-/// Authenticate, read the metadata and list the vault with hashes, then close it.
+/// Authenticate, read the metadata and list the vault with hashes, then close it. With
+/// `whole`, a vault whose storage holds items the listing doesn't show is refused
+/// ([`super::require_whole_package`]).
 pub(super) fn read_file_vault(
     engine: &mut dyn VaultEngine,
     dir: &Path,
     password: &Secret,
     id: EngineVaultId,
+    whole: bool,
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> LwResult<(FileItem, Vec<TreeEntry>)> {
     let handle = authenticate(engine, dir, password, id)?;
-    let read = list_file_vault(engine, &handle, progress, cancel);
+    let mut read = list_file_vault(engine, &handle, progress, cancel);
+    if whole && read.is_ok() {
+        read = super::require_whole_package(engine, &handle, cancel).and(read);
+    }
     let closed = engine.close(handle);
     let read = read?;
     closed?;
@@ -295,6 +301,9 @@ pub(super) fn remove_file_protection(
         let dir = &item.layout.vault_dir;
         let handle = authenticate(engine.as_mut(), dir, &request.password, id)?;
         let (file, listed) = list_file_vault(engine.as_mut(), &handle, progress, cancel)?;
+        if request.delete_package {
+            super::require_whole_package(engine.as_mut(), &handle, cancel)?;
+        }
         let plan = FilePlan::new(&file, &listed)?;
         let target = request.destination_name.clone().unwrap_or_else(|| file.primary_name.clone());
         validate_name(&target)?;
@@ -340,7 +349,8 @@ pub(super) fn remove_file_protection(
             .map(|(key, value)| (key.clone(), *value))
             .collect();
         compare(&files, &exported)?;
-        let (fresh_item, fresh) = read_file_vault(engine.as_mut(), dir, &request.password, id, progress, cancel)?;
+        let (fresh_item, fresh) =
+            read_file_vault(engine.as_mut(), dir, &request.password, id, false, progress, cancel)?;
         engine.shutdown()?;
         if fresh_item != file {
             return Err(LwError::new(ErrorCode::VerificationFailed, "the protected file's metadata changed"));

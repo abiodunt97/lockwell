@@ -12,6 +12,7 @@ use crate::journal::JournalRecord;
 use crate::maintenance;
 use crate::protect::authenticate;
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
+use crate::reminder::{check_reminder, write_reminder};
 use crate::session::resolve_item;
 use crate::tx::Tx;
 
@@ -20,6 +21,9 @@ pub struct ChangePasswordRequest {
     pub old: Secret,
     pub new: Secret,
     pub confirmation: Secret,
+    /// The password reminder for the new password ([`crate::reminder`]). It replaces the old
+    /// one, which describes the old password. `None` removes the old one.
+    pub reminder: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +32,9 @@ pub struct ChangePasswordOutcome {
     /// The old password no longer unlocks the live key file. Old backups and snapshots may
     /// still accept it (plan 4.2).
     pub old_password_rejected: bool,
+    /// Something the user should know, such as a reminder that couldn't be saved. `None`
+    /// when there's nothing to say.
+    pub notice: Option<String>,
 }
 
 /// Change password: validate the new password (policy plus confirmation), load the
@@ -44,6 +51,7 @@ pub fn change_password(
     cancel: &CancelToken,
 ) -> LwResult<ChangePasswordOutcome> {
     check_request(&request)?;
+    let reminder = check_reminder(request.reminder.as_deref(), &request.new)?;
     cancel.check()?;
     let _local_lock = ctx.journal.lock_conversion()?;
     let item = resolve_item(&request.launcher)?;
@@ -52,6 +60,7 @@ pub fn change_password(
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     let vault = &item.layout.vault_dir;
     let id = item.descriptor.engine_vault_id;
+    let mut notice = None;
     let result = (|| {
         let mut engine = ctx.engines.spawn()?;
         let handle = authenticate(engine.as_mut(), vault, &request.old, id)?;
@@ -70,6 +79,16 @@ pub fn change_password(
         require_old_rejected(engine.rewrap_finish(vault, op, &request.new, &request.old)?)?;
         engine.shutdown()?;
         report(progress, 1);
+        // The password changed. A reminder that can't be saved doesn't undo that: the user
+        // is told instead, and can set it again.
+        if let Err(error) = write_reminder(&item.layout.package_dir, reminder.as_deref(), op) {
+            tracing::warn!(code = %error.code, "the password reminder couldn't be saved after a password change");
+            notice = Some(format!(
+                "The password changed, but its reminder couldn't be saved ({}). Set it again from the item's \
+                 Password reminder action",
+                error.code
+            ));
+        }
         tx.phase("complete")?;
         maintenance::finish(ctx, &item, tx.record())
     })();
@@ -79,7 +98,7 @@ pub fn change_password(
         }
         return Err(maintenance::failure(&mut tx, error));
     }
-    Ok(ChangePasswordOutcome { operation_id: op, old_password_rejected: true })
+    Ok(ChangePasswordOutcome { operation_id: op, old_password_rejected: true, notice })
 }
 
 /// The checks that need no storage and no engine: the current password's shape, the new
@@ -90,7 +109,10 @@ pub fn check_request(request: &ChangePasswordRequest) -> LwResult<()> {
     validate_existing_password(&request.old).map_err(|e| LwError::new(ErrorCode::InvalidSelection, e.to_string()))?;
     validate_new_password(&request.new, &request.confirmation)
         .map_err(|e| LwError::new(ErrorCode::InvalidSelection, e.to_string()))?;
-    if request.old.ct_eq(&request.new) {
+    // The worker normalises both to NFC, so 2 passwords that differ only in how an accented
+    // letter is encoded are the same password to it. The change would commit and then fail
+    // its final check (the old password still works) and stay stuck.
+    if request.old.same_after_nfc(&request.new) {
         return Err(LwError::new(ErrorCode::InvalidSelection, "choose a password different from the current password"));
     }
     Ok(())
@@ -126,7 +148,7 @@ pub fn recover_password_change(
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> LwResult<RecoveryOutcome> {
-    if old.ct_eq(new) {
+    if old.same_after_nfc(new) {
         return Err(LwError::new(ErrorCode::InvalidSelection, "the current and replacement passwords must differ"));
     }
     resume(ctx, op, Some(old), Some(new), RecoveryDecision::Automatic, progress, cancel)
@@ -150,6 +172,7 @@ fn resume(
     let held = maintenance::check_claim(&item, &record)?;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     cancel.check()?;
+    let mut swapped = false;
     let changed = match tx.record().phase.as_str() {
         "complete" => true,
         "aborted" | "validated" | "claimed" => false,
@@ -187,7 +210,20 @@ fn resume(
                 }
                 let handle = authenticate(engine.as_mut(), vault, old, id)?;
                 engine.close(handle)?;
-                engine.rewrap_abort(vault, op)?;
+                match engine.rewrap_abort(vault, op) {
+                    Ok(()) => {}
+                    // The commit happened, yet the live key file opens with the password given
+                    // as the current one: the 2 passwords were entered the other way round.
+                    // Finishing with them swapped checks that the live file accepts the one it
+                    // opened with and rejects the other, then tidies up as a normal finish does.
+                    Err(error) if error.code == ErrorCode::RecoveryRequired && ambiguous && new.is_some() => {
+                        let new = new.ok_or(error)?;
+                        require_old_rejected(engine.rewrap_finish(vault, op, old, new)?)?;
+                        changed = true;
+                        swapped = true;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             engine.shutdown()?;
             report(progress, 1);
@@ -199,7 +235,10 @@ fn resume(
         tx.phase(if changed { "complete" } else { "aborted" })?;
     }
     maintenance::finish(ctx, &item, tx.record())?;
-    let message = if changed {
+    let message = if swapped {
+        "The password change had finished. The password you entered as the current one is the new password, and it \
+         opens the item now"
+    } else if changed {
         "The new password is active"
     } else {
         "The original password is still active"

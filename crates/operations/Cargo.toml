@@ -24,6 +24,8 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 lockwell-engine-api = { workspace = true, features = ["mock"] }

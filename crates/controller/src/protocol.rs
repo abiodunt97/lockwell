@@ -103,6 +103,9 @@ pub enum Command {
     /// item opens again from the existing mount, no second worker) or `needsPassword`.
     OpenProtectedItem(OpenArgs),
     Lock(LockArgs),
+    /// Keep an unlocked item unlocked: its idle time starts again and a pending automatic
+    /// lock is called off.
+    KeepUnlocked(LockArgs),
     LockAll {},
     ListSessions {},
     /// Long operation.
@@ -127,11 +130,15 @@ pub enum Command {
     /// Guided stale claim recovery, step 2: clear the claim the user was shown, after they
     /// confirmed that no device has the item open.
     ClearStaleClaim(ClearStaleClaimArgs),
+    /// The item's password reminder, for a password prompt that shows it on request.
+    ShowReminder(PathArgs),
+    /// Set, change or remove the item's password reminder. Needs the item's password.
+    SetReminder(SetReminderArgs),
 }
 
 impl Command {
     /// Wire names of every command, in declaration order.
-    pub const NAMES: [&'static str; 22] = [
+    pub const NAMES: [&'static str; 25] = [
         "ping",
         "preflightProtect",
         "protectFolder",
@@ -140,6 +147,7 @@ impl Command {
         "inspectItem",
         "openProtectedItem",
         "lock",
+        "keepUnlocked",
         "lockAll",
         "listSessions",
         "changePassword",
@@ -154,6 +162,8 @@ impl Command {
         "shutdown",
         "inspectClaim",
         "clearStaleClaim",
+        "showReminder",
+        "setReminder",
     ];
 
     /// Wire name of this command.
@@ -167,6 +177,7 @@ impl Command {
             Command::InspectItem(_) => "inspectItem",
             Command::OpenProtectedItem(_) => "openProtectedItem",
             Command::Lock(_) => "lock",
+            Command::KeepUnlocked(_) => "keepUnlocked",
             Command::LockAll {} => "lockAll",
             Command::ListSessions {} => "listSessions",
             Command::ChangePassword(_) => "changePassword",
@@ -181,6 +192,8 @@ impl Command {
             Command::Shutdown {} => "shutdown",
             Command::InspectClaim(_) => "inspectClaim",
             Command::ClearStaleClaim(_) => "clearStaleClaim",
+            Command::ShowReminder(_) => "showReminder",
+            Command::SetReminder(_) => "setReminder",
         }
     }
 
@@ -213,6 +226,10 @@ pub struct ProtectArgs {
     /// The user confirmed that programs writing to the folder or file are closed and that
     /// backups and snapshots may still hold plaintext.
     pub acknowledged_quiescence: bool,
+    /// A password reminder kept with the item. Not encrypted: anyone who can see the item's
+    /// folder can read it. Refused when it holds the password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -223,6 +240,11 @@ pub struct OpenArgs {
     pub password: Option<Secret>,
     #[serde(default)]
     pub read_only: bool,
+    /// For an item in a sync folder while `syncFolders` is `ask`: true allows editing,
+    /// false opens read-only, and the choice is remembered for the item. Absent uses the
+    /// item's last choice (read-only the first time). Ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_edit: Option<bool>,
     /// Once the item is open, show it: a folder in the file manager, a protected file with
     /// its default app (a program or script never starts, its folder is shown instead).
     /// False starts nothing, for the CLI's `--no-launch` and for tests. Defaults to true.
@@ -250,6 +272,20 @@ pub struct ChangePasswordArgs {
     pub new: Secret,
     #[serde(with = "secret_serde")]
     pub confirmation: Secret,
+    /// The password reminder for the new password. It replaces the old one. Absent removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetReminderArgs {
+    pub path: PathBuf,
+    #[serde(with = "secret_serde")]
+    pub password: Secret,
+    /// The new reminder. Absent removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -298,6 +334,52 @@ pub struct SettingsUpdate {
     /// Keep the unencrypted original after a lock by default (ADR-010).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_original: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_folders: Option<SyncFolderPolicy>,
+}
+
+/// How items in a folder that a sync service copies to other devices are unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncFolderPolicy {
+    /// Read-only, so 2 devices can never make conflicting changes. The default.
+    #[default]
+    ReadOnly,
+    /// The unlock dialog asks, starting on the item's last choice (read-only the first time).
+    Ask,
+    /// Editing allowed, with a warning on every unlock.
+    Allow,
+}
+
+impl SyncFolderPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncFolderPolicy::ReadOnly => "readOnly",
+            SyncFolderPolicy::Ask => "ask",
+            SyncFolderPolicy::Allow => "allow",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<SyncFolderPolicy> {
+        match text {
+            "readOnly" => Some(SyncFolderPolicy::ReadOnly),
+            "ask" => Some(SyncFolderPolicy::Ask),
+            "allow" => Some(SyncFolderPolicy::Allow),
+            _ => None,
+        }
+    }
+}
+
+/// An item in a sync folder, for the unlock dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SyncView {
+    /// The sync service, such as OneDrive.
+    pub service: String,
+    pub policy: SyncFolderPolicy,
+    /// Whether an unlock without a choice opens read-only: always under `readOnly`, the
+    /// item's last choice under `ask`, never under `allow`.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -493,6 +575,10 @@ pub enum Reply {
     Locked {
         session_id: SessionId,
     },
+    /// The item stays unlocked, with its idle time started again.
+    KeptUnlocked {
+        session: SessionView,
+    },
     LockAll(LockAllView),
     Sessions {
         sessions: Vec<SessionView>,
@@ -525,6 +611,16 @@ pub enum Reply {
     ClaimInspected(ClaimRecoveryView),
     /// Answer to `clearStaleClaim`.
     ClaimCleared(ClaimClearedView),
+    /// The item's password reminder, if it has one.
+    Reminder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reminder: Option<String>,
+    },
+    /// The reminder was saved (or removed, when absent).
+    ReminderSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reminder: Option<String>,
+    },
 }
 
 /// Why a well-formed request was refused before it ran.
@@ -717,6 +813,15 @@ pub struct ClaimRecoveryView {
     pub claim: ObservedClaim,
     /// Short description of the claim for people.
     pub description: String,
+    /// When the device holding the claim last wrote its heartbeat (Unix seconds, by that
+    /// device's clock). Devices with the item unlocked write it every 30 seconds. Absent
+    /// when there's none. A recent one makes `clearStaleClaim` refuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_unix: Option<u64>,
+    /// Why the package's operation marker can't be read, when it's damaged. `clearStaleClaim`
+    /// then clears it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged_marker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -751,6 +856,12 @@ pub struct ItemView {
     /// The session holding this package on this client, if it's unlocked here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlocked_session: Option<SessionId>,
+    /// The item has a password reminder. `showReminder` reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_reminder: bool,
+    /// The item is in a sync folder, and how it unlocks there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,9 +883,14 @@ pub struct SessionView {
     pub notice: Option<String>,
     pub read_only: bool,
     pub unlocked_at_unix: u64,
-    /// Seconds since the unlock or the last `openProtectedItem` on this session. See
+    /// Seconds since the item was last used: opened through Lockwell, or a file or folder
+    /// on its drive opened or closed (as of the last inactivity check). See
     /// [`IDLE_DEFINITION`].
     pub idle_secs: u64,
+    /// The item has been idle for its whole timeout and locks at this time (Unix seconds)
+    /// unless it's used or kept unlocked first. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_lock_at_unix: Option<u64>,
     /// A lock attempt is running right now.
     pub locking: bool,
     /// The last lock attempt left the item "Still unlocked / needs attention".
@@ -820,6 +936,9 @@ pub struct PasswordChangedView {
     /// The old password no longer opens the live key file. Old backups and snapshots may
     /// still accept it.
     pub old_password_rejected: bool,
+    /// Something to tell the user, such as a reminder that couldn't be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -897,11 +1016,12 @@ pub struct RecoveredView {
 
 /// What "idle" means for the inactivity lock. Sent with the settings so the UI shows the
 /// real behaviour (plan section 6.4).
-pub const IDLE_DEFINITION: &str = "Idle time counts from the unlock, or from the last time the item was opened \
-through Lockwell while it was unlocked. The engine doesn't report file activity yet, so reading or editing files \
-in the unlocked view doesn't reset the timer. Every 30 seconds the controller checks for idle items, also while \
-other operations run, and asks for a normal lock. If files are busy, the item stays unlocked for a later retry. \
-A lock is never forced.";
+pub const IDLE_DEFINITION: &str = "Idle time counts from the last time the item was used: a file or folder on \
+its drive opened or closed, or the item opened through Lockwell. A file that stays open counts as in use. A program \
+that keeps unsaved changes in memory without touching the drive isn't seen, so save your work. Every 30 seconds \
+Lockwell checks for idle items. An idle item first shows a warning and locks about a minute later, unless it's used \
+or kept unlocked first. If files are busy, it stays unlocked and Lockwell tries again later. A lock is never \
+forced. A timeout of 0 turns the automatic lock off.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -917,6 +1037,9 @@ pub struct SettingsView {
     /// once the encrypted copy is verified (ADR-010). The lock dialogs pre-select from it and
     /// the CLI follows it when neither --keep-original nor --delete-original is given.
     pub keep_original: bool,
+    /// How items in folders that a sync service copies to other devices are unlocked.
+    #[serde(default)]
+    pub sync_folders: SyncFolderPolicy,
 }
 
 impl Default for SettingsView {
@@ -927,6 +1050,7 @@ impl Default for SettingsView {
             idle_definition: IDLE_DEFINITION.to_owned(),
             session_events_supported: false,
             keep_original: false,
+            sync_folders: SyncFolderPolicy::ReadOnly,
         }
     }
 }
@@ -1105,6 +1229,7 @@ mod tests {
                 keep_original: false,
                 display_stem: Some("Neutral".into()),
                 acknowledged_quiescence: true,
+                reminder: None,
             }),
             Command::PreflightProtectFile(PathArgs { path: file_path() }),
             Command::ProtectFile(ProtectArgs {
@@ -1114,6 +1239,7 @@ mod tests {
                 keep_original: true,
                 display_stem: None,
                 acknowledged_quiescence: true,
+                reminder: None,
             }),
             Command::InspectItem(PathArgs { path: path() }),
             Command::OpenProtectedItem(OpenArgs {
@@ -1121,8 +1247,10 @@ mod tests {
                 password: Some(secret(PW)),
                 read_only: true,
                 launch: false,
+                sync_edit: None,
             }),
             Command::Lock(LockArgs { session_id: SessionId::new_random() }),
+            Command::KeepUnlocked(LockArgs { session_id: SessionId::new_random() }),
             Command::LockAll {},
             Command::ListSessions {},
             Command::ChangePassword(ChangePasswordArgs {
@@ -1130,6 +1258,7 @@ mod tests {
                 old: secret(PW),
                 new: secret("another long passphrase"),
                 confirmation: secret("another long passphrase"),
+                reminder: None,
             }),
             Command::RemoveProtection(RemoveProtectionArgs {
                 path: path(),
@@ -1151,6 +1280,7 @@ mod tests {
                 idle_timeout_secs: Some(600),
                 lock_on_session_lock: Some(false),
                 keep_original: Some(true),
+                sync_folders: None,
             }),
             Command::ClearCatalogue {},
             Command::Cancel(CancelArgs { operation_id: op }),
@@ -1160,6 +1290,12 @@ mod tests {
                 path: path(),
                 observed: ObservedClaim::Held { record: held_record() },
                 confirmed: true,
+            }),
+            Command::ShowReminder(PathArgs { path: path() }),
+            Command::SetReminder(SetReminderArgs {
+                path: path(),
+                password: Secret::from_string(PW.into()),
+                reminder: Some("synthetic reminder".into()),
             }),
         ]
     }
@@ -1207,6 +1343,8 @@ mod tests {
             package_id: PackageId::new_random(),
             claim: ObservedClaim::Incomplete {},
             description: "a claim exists but its record is missing".into(),
+            last_seen_unix: Some(1_700_000_000),
+            damaged_marker: None,
         });
         let back: Reply = serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert_eq!(back, reply);
@@ -1250,6 +1388,7 @@ mod tests {
             old: secret(PW),
             new: secret(tricky),
             confirmation: secret(tricky),
+            reminder: None,
         });
         let bytes = serde_json::to_vec(&Request::new(1, cmd)).unwrap();
         let Command::ChangePassword(args) = decode_request(&bytes).unwrap().command else { panic!() };
@@ -1270,6 +1409,7 @@ mod tests {
             password: Some(secret(PW)),
             read_only: false,
             launch: true,
+            sync_edit: None,
         });
         let text = format!("{:?}", Request::new(9, cmd));
         assert!(text.contains("REDACTED"), "{text}");
@@ -1416,7 +1556,8 @@ mod tests {
     fn idle_definition_follows_writing_rules() {
         assert!(!IDLE_DEFINITION.contains(';'));
         assert!(!IDLE_DEFINITION.contains('\u{2014}'));
-        assert!(IDLE_DEFINITION.contains("doesn't report file activity"));
+        assert!(IDLE_DEFINITION.contains("opened or closed"));
+        assert!(IDLE_DEFINITION.contains("save your work"));
     }
 
     #[test]
@@ -1537,6 +1678,7 @@ mod tests {
             read_only: false,
             unlocked_at_unix: 1,
             idle_secs: 0,
+            auto_lock_at_unix: None,
             locking: false,
             needs_attention: None,
         };

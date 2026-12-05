@@ -13,13 +13,18 @@ path = "src/main.rs"
 [dependencies]
 lockwell-core.workspace = true
 lockwell-controller.workspace = true
+lockwell-coordinator.workspace = true
 lockwell-engine-api.workspace = true
 lockwell-operations.workspace = true
 lockwell-platform.workspace = true
 clap.workspace = true
 rpassword.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }

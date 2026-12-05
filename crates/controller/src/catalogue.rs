@@ -19,12 +19,14 @@ use lockwell_core::layout::DEFAULT_IDLE_TIMEOUT_SECS;
 use lockwell_core::{EngineVaultId, ErrorCode, ItemKind, LwError, LwResult, OperationId, PackageId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::protocol::{KnownItem, LongOperation, SettingsUpdate};
+use crate::protocol::{KnownItem, LongOperation, SettingsUpdate, SyncFolderPolicy};
 
 /// Newest schema version this build knows.
 pub const CATALOGUE_SCHEMA_VERSION: u32 = 1;
-/// Shortest idle timeout a user can choose.
+/// Shortest idle timeout a user can choose, other than [`IDLE_TIMEOUT_OFF`].
 pub const MIN_IDLE_TIMEOUT_SECS: u64 = 60;
+/// The idle timeout that turns the inactivity lock off.
+pub const IDLE_TIMEOUT_OFF: u64 = 0;
 /// Longest idle timeout a user can choose (24 hours).
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
 /// Operation rows kept. Older ones are pruned.
@@ -33,6 +35,12 @@ pub const MAX_OPERATION_ROWS: i64 = 500;
 const KEY_IDLE_TIMEOUT: &str = "idle_timeout_secs";
 const KEY_LOCK_ON_SESSION_LOCK: &str = "lock_on_session_lock";
 const KEY_KEEP_ORIGINAL: &str = "keep_original";
+const KEY_SYNC_FOLDERS: &str = "sync_folders";
+/// Prefix of the keys that remember an item's last read-only or editing choice in a sync
+/// folder ([`Catalogue::sync_choice`]), followed by the package ID.
+const KEY_SYNC_CHOICE_PREFIX: &str = "sync_edit.";
+/// Prefix of the keys that record a one-time notice as shown ([`Catalogue::first_time`]).
+const KEY_SHOWN_PREFIX: &str = "shown.";
 
 /// Numbered migrations. Never edit one that shipped. Add a new one instead.
 const MIGRATIONS: &[(u32, &str)] = &[(
@@ -76,11 +84,18 @@ pub struct Settings {
     /// copy is verified. Off by default (ADR-010). The dialogs pre-select from it and the CLI
     /// follows it when no flag is given. The item isn't protected while a kept original exists.
     pub keep_original: bool,
+    /// How items in sync folders are unlocked. Read-only by default.
+    pub sync_folders: SyncFolderPolicy,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS, lock_on_session_lock: true, keep_original: false }
+        Self {
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            lock_on_session_lock: true,
+            keep_original: false,
+            sync_folders: SyncFolderPolicy::ReadOnly,
+        }
     }
 }
 
@@ -329,21 +344,28 @@ impl Catalogue {
         })
     }
 
-    /// Per-item idle timeouts. If copies of a package disagree, the shortest wins.
+    /// Per-item idle timeouts. If copies of a package disagree, the shortest wins, and off
+    /// ([`IDLE_TIMEOUT_OFF`]) only when every copy says off.
     pub fn idle_overrides(&self) -> LwResult<HashMap<PackageId, u64>> {
         let rows: Vec<(String, i64)> = self.with_conn("policy list", |c| {
-            let mut stmt = c.prepare(
-                "SELECT package_id, MIN(idle_timeout_secs) FROM known_items
-                 WHERE idle_timeout_secs IS NOT NULL GROUP BY package_id",
-            )?;
+            let mut stmt =
+                c.prepare("SELECT package_id, idle_timeout_secs FROM known_items WHERE idle_timeout_secs IS NOT NULL")?;
             let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             mapped.collect()
         })?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(p, s)| Some((PackageId::parse(&p).ok()?, u64::try_from(s).ok()?)))
-            .filter(|(_, s)| (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(s))
-            .collect())
+        let mut out: HashMap<PackageId, u64> = HashMap::new();
+        for (package, secs) in rows {
+            let (Ok(package), Ok(secs)) = (PackageId::parse(&package), u64::try_from(secs)) else { continue };
+            if check_idle_timeout(secs).is_err() {
+                continue;
+            }
+            let shorter = |a: u64, b: u64| match (a, b) {
+                (IDLE_TIMEOUT_OFF, other) | (other, IDLE_TIMEOUT_OFF) => other,
+                (a, b) => a.min(b),
+            };
+            out.entry(package).and_modify(|current| *current = shorter(*current, secs)).or_insert(secs);
+        }
+        Ok(out)
     }
 
     /// Record the start of a long operation and prune old rows.
@@ -481,6 +503,8 @@ impl Catalogue {
                     settings.lock_on_session_lock = switch(&value).unwrap_or(settings.lock_on_session_lock);
                 }
                 KEY_KEEP_ORIGINAL => settings.keep_original = switch(&value).unwrap_or(settings.keep_original),
+                // An unknown value keeps the safe default, read-only.
+                KEY_SYNC_FOLDERS => settings.sync_folders = SyncFolderPolicy::parse(&value).unwrap_or_default(),
                 _ => {}
             }
         }
@@ -509,9 +533,58 @@ impl Catalogue {
             if let Some(keep) = update.keep_original {
                 put(KEY_KEEP_ORIGINAL, keep.to_string())?;
             }
+            if let Some(policy) = update.sync_folders {
+                put(KEY_SYNC_FOLDERS, policy.as_str().to_string())?;
+            }
             Ok(())
         })?;
         self.read_settings()
+    }
+
+    /// The last choice made for the item `package_id` in a sync folder: true for editing,
+    /// false for read-only, `None` when there was none (or it can't be read).
+    pub fn sync_choice(&self, package_id: PackageId) -> Option<bool> {
+        let key = format!("{KEY_SYNC_CHOICE_PREFIX}{package_id}");
+        self.with_conn("sync choice read", |c| {
+            c.query_row("SELECT value FROM preferences WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+                .optional()
+        })
+        .ok()
+        .flatten()
+        .and_then(|value| match value.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        })
+    }
+
+    /// Remember the choice made for `package_id` in a sync folder. Best effort: a choice that
+    /// isn't remembered only means the next dialog starts on read-only.
+    pub fn set_sync_choice(&self, package_id: PackageId, edit: bool) {
+        let key = format!("{KEY_SYNC_CHOICE_PREFIX}{package_id}");
+        if let Err(error) = self.with_conn("sync choice write", |c| {
+            c.execute(
+                "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, edit.to_string()],
+            )
+        }) {
+            tracing::warn!(code = %error.code, "the choice for an item in a sync folder couldn't be remembered");
+        }
+    }
+
+    /// True the first time it's asked for `notice` on this computer, false after that. A
+    /// catalogue that can't be read or written answers false, so a notice is never repeated
+    /// on every use because the catalogue is broken.
+    pub fn first_time(&self, notice: &str) -> bool {
+        let key = format!("{KEY_SHOWN_PREFIX}{notice}");
+        self.with_conn("notice record", |c| {
+            c.execute(
+                "INSERT INTO preferences (key, value) VALUES (?1, 'true') ON CONFLICT (key) DO NOTHING",
+                params![key],
+            )
+        })
+        .is_ok_and(|inserted| inserted == 1)
     }
 
     /// Delete the catalogue's location rows (known items and operations). Preferences stay.
@@ -555,11 +628,11 @@ fn log_problem(problem: &OpenProblem) {
 
 /// `INTERNAL` for an out of range timeout: the UI must only offer valid values.
 pub fn check_idle_timeout(secs: u64) -> LwResult<()> {
-    if (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(&secs) {
+    if secs == IDLE_TIMEOUT_OFF || (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(&secs) {
         Ok(())
     } else {
         Err(LwError::internal(format!(
-            "the idle timeout must be between {MIN_IDLE_TIMEOUT_SECS} and {MAX_IDLE_TIMEOUT_SECS} seconds"
+            "the idle timeout must be 0 (off) or between {MIN_IDLE_TIMEOUT_SECS} and {MAX_IDLE_TIMEOUT_SECS} seconds"
         )))
     }
 }
@@ -715,7 +788,12 @@ mod tests {
         assert_eq!(cat.schema_version().unwrap(), CATALOGUE_SCHEMA_VERSION);
         assert_eq!(
             cat.settings(),
-            Settings { idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS, lock_on_session_lock: true, keep_original: false }
+            Settings {
+                idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+                lock_on_session_lock: true,
+                keep_original: false,
+                ..Settings::default()
+            }
         );
         // The original is deleted after verification unless the user turns this on.
         assert!(!cat.read_settings().unwrap().keep_original);
@@ -840,13 +918,30 @@ mod tests {
                 idle_timeout_secs: Some(900),
                 lock_on_session_lock: Some(false),
                 keep_original: None,
+                sync_folders: None,
             })
             .unwrap();
-        assert_eq!(s, Settings { idle_timeout_secs: 900, lock_on_session_lock: false, keep_original: false });
+        assert_eq!(
+            s,
+            Settings {
+                idle_timeout_secs: 900,
+                lock_on_session_lock: false,
+                keep_original: false,
+                ..Settings::default()
+            }
+        );
         let s =
             cat.update_settings(&SettingsUpdate { lock_on_session_lock: Some(true), ..Default::default() }).unwrap();
-        assert_eq!(s, Settings { idle_timeout_secs: 900, lock_on_session_lock: true, keep_original: false });
-        for bad in [0, 59, MAX_IDLE_TIMEOUT_SECS + 1] {
+        assert_eq!(
+            s,
+            Settings {
+                idle_timeout_secs: 900,
+                lock_on_session_lock: true,
+                keep_original: false,
+                ..Settings::default()
+            }
+        );
+        for bad in [1, 59, MAX_IDLE_TIMEOUT_SECS + 1] {
             let err = cat
                 .update_settings(&SettingsUpdate { idle_timeout_secs: Some(bad), ..Default::default() })
                 .unwrap_err();
@@ -854,6 +949,25 @@ mod tests {
         }
         drop(cat);
         assert_eq!(Catalogue::open(&path).settings().idle_timeout_secs, 900);
+        // 0 turns the automatic lock off, and stays off after a reopen.
+        let cat = Catalogue::open(&path);
+        let s = cat.update_settings(&SettingsUpdate { idle_timeout_secs: Some(0), ..Default::default() }).unwrap();
+        assert_eq!(s.idle_timeout_secs, IDLE_TIMEOUT_OFF);
+        drop(cat);
+        assert_eq!(Catalogue::open(&path).settings().idle_timeout_secs, IDLE_TIMEOUT_OFF);
+    }
+
+    #[test]
+    fn a_notice_is_shown_once_per_computer() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        assert!(cat.first_time("some-notice"));
+        assert!(!cat.first_time("some-notice"));
+        assert!(cat.first_time("another-notice"));
+        drop(cat);
+        assert!(!Catalogue::open(&path).first_time("some-notice"), "remembered after a reopen");
+        // Notices don't show up as settings.
+        assert_eq!(Catalogue::open(&path).read_settings().unwrap(), Settings::default());
     }
 
     #[test]

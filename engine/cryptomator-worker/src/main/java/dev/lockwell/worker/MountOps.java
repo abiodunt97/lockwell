@@ -115,18 +115,26 @@ final class MountOps {
         MountService service = selected.service();
         Set<MountCapability> caps = service.capabilities();
         checkMountPoint(mountPoint, caps, MountProviders.Os.current());
-        if (readOnly && !caps.contains(MountCapability.READ_ONLY)) {
-            throw new WorkerException(ErrorCode.MOUNT_FAILED, "read-only mounts aren't supported by the mount provider");
-        }
         Mount mount;
-        CountingFileSystem view = new CountingFileSystem(session.fs, rootPath);
+        // The view enforces read-only itself, also where the provider can't.
+        CountingFileSystem view = new CountingFileSystem(session.fs, rootPath, readOnly);
+        boolean windows = selected.allowed().os() == MountProviders.Os.WINDOWS;
+        if (windows && !caps.contains(MountCapability.MOUNT_FLAGS)) {
+            throw new WorkerException(ErrorCode.MOUNT_FAILED, "the mount provider can't make the drive private");
+        }
         try {
             MountBuilder builder = service.forFileSystem(view.getPath(rootPath == null ? "/" : rootPath.toString()));
             if (caps.contains(MountCapability.MOUNT_FLAGS)) {
-                builder.setMountFlags(MountProviders.sanitizeFlags(service.getDefaultMountFlags()));
+                String flags = MountProviders.sanitizeFlags(service.getDefaultMountFlags());
+                if (windows) {
+                    flags = MountProviders.withUmask(flags, readOnly ? MountPrivacy.READ_ONLY_UMASK : MountPrivacy.UMASK);
+                }
+                builder.setMountFlags(flags);
             }
             builder.setMountpoint(mountPoint);
-            if (readOnly) {
+            // WinFsp's own read-only switch replaces the mask with one that lets everyone
+            // read, so on Windows the private read-only mask above does the job instead.
+            if (readOnly && !windows && caps.contains(MountCapability.READ_ONLY)) {
                 builder.setReadOnly(true);
             }
             if (volumeName.isPresent() && caps.contains(MountCapability.VOLUME_NAME)) {
@@ -144,6 +152,16 @@ final class MountOps {
         session.provider = selected.allowed().protocolName();
         session.mountPoint = mountPoint;
         session.openHandles = view.handles();
+        if (windows) {
+            String problem = MountPrivacy.problem(mountPoint);
+            if (problem != null) {
+                LOG.warn("The mount isn't private ({}), removing it", problem);
+                UnmountStatus removed = unmount(session);
+                throw new WorkerException(ErrorCode.MOUNT_FAILED, removed == UnmountStatus.CLEAN
+                        ? "the unlocked drive wasn't private to this user (" + problem + "), so it was removed"
+                        : "the unlocked drive isn't private to this user (" + problem + ") and couldn't be removed yet");
+            }
+        }
         String reported = mountPoint.toString();
         try {
             if (mount.getMountpoint() instanceof Mountpoint.WithPath withPath) {
@@ -199,6 +217,22 @@ final class MountOps {
         } catch (IOException | UnsupportedOperationException e) {
             throw new WorkerException(ErrorCode.PATH_UNSAFE, "mountPoint can't be checked");
         }
+    }
+
+    /**
+     * {@code mountActivity} (protocol section 4.17): how many files and folders are open through
+     * the mount right now, and how long nothing was opened or closed through it (0 while
+     * something is open). {@link ErrorCode#INVALID_SELECTION} when the handle isn't mounted.
+     */
+    static Map<String, Object> activity(Session session) throws WorkerException {
+        OpenHandles handles = session.openHandles;
+        if (!session.isMounted() || handles == null) {
+            throw new WorkerException(ErrorCode.INVALID_SELECTION, "handle isn't mounted");
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("openHandles", (long) handles.count());
+        result.put("idleMillis", handles.idleMillis());
+        return result;
     }
 
     /** {@link #unmount(Session, long)} with the standard wait of {@link #OPEN_HANDLE_WAIT_MILLIS}. */

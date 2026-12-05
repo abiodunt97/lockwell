@@ -3,11 +3,13 @@ package dev.lockwell.worker;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Counts the file channels, streams and directory streams that are open on one mount
- * (protocol section 4.11). Thread safe: the mount provider calls in from many threads, and
- * {@code unmount} waits on the executor thread.
+ * (protocol section 4.11), and when one last opened or closed, which is what
+ * {@code mountActivity} reports (protocol section 4.17). Thread safe: the mount provider calls
+ * in from many threads, and {@code unmount} waits on the executor thread.
  *
  * <p>Each open handle holds one {@link Ticket}. A ticket gives its count back exactly once,
  * however often it's released.
@@ -15,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class OpenHandles {
 
     private final AtomicInteger count = new AtomicInteger();
+    private final AtomicLong lastChange = new AtomicLong(System.nanoTime());
     private final Object monitor = new Object();
 
     /** One counted handle. */
@@ -40,10 +43,12 @@ final class OpenHandles {
      */
     Ticket open() {
         count.incrementAndGet();
+        lastChange.set(System.nanoTime());
         return new Ticket(this);
     }
 
     private void closed() {
+        lastChange.set(System.nanoTime());
         if (count.decrementAndGet() == 0) {
             synchronized (monitor) {
                 monitor.notifyAll();
@@ -54,6 +59,18 @@ final class OpenHandles {
     /** Handles open right now. The value may change at any moment. */
     int count() {
         return count.get();
+    }
+
+    /**
+     * Milliseconds since a handle was last opened or closed, or since this counter was made if
+     * none ever was. 0 while anything is open: a program reading or writing through an open
+     * handle is activity too.
+     */
+    long idleMillis() {
+        if (count.get() > 0) {
+            return 0;
+        }
+        return Math.max(0, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastChange.get()));
     }
 
     /**

@@ -238,7 +238,11 @@ async fn run_idle_check(state: &State) {
     }
     let backend = Arc::clone(&state.backend);
     let catalogue = Arc::clone(&state.catalogue);
-    let _ = tokio::task::spawn_blocking(move || lock_idle(backend.as_ref(), &catalogue)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        backend.maintain_claims();
+        lock_idle(backend.as_ref(), &catalogue);
+    })
+    .await;
     state.idle_check_running.store(false, Ordering::Release);
 }
 
@@ -443,6 +447,11 @@ fn immediate(backend: &dyn Backend, catalogue: &Catalogue, command: Command) -> 
             backend.lock(args.session_id)?;
             Ok(Reply::Locked { session_id: args.session_id })
         }
+        Command::KeepUnlocked(args) => {
+            backend.keep_unlocked(args.session_id).map(|session| Reply::KeptUnlocked { session })
+        }
+        Command::ShowReminder(args) => backend.show_reminder(&args.path).map(|reminder| Reply::Reminder { reminder }),
+        Command::SetReminder(args) => backend.set_reminder(args).map(|reminder| Reply::ReminderSet { reminder }),
         Command::LockAll {} => Ok(Reply::LockAll(backend.lock_all())),
         Command::ListSessions {} => Ok(Reply::Sessions { sessions: backend.list_sessions() }),
         Command::ListKnownItems {} => {
@@ -480,21 +489,27 @@ fn settings(value: crate::catalogue::Settings) -> Reply {
         idle_timeout_secs: value.idle_timeout_secs,
         lock_on_session_lock: value.lock_on_session_lock,
         keep_original: value.keep_original,
+        sync_folders: value.sync_folders,
         ..SettingsView::default()
     })
 }
 
-/// Ask for a graceful lock of every session past its idle limit. A busy session stays
-/// unlocked and is tried again at the next check. Nothing is ever forced.
+/// One step of the inactivity lock for every session past its idle limit
+/// ([`Backend::auto_lock`]: count file activity, warn, then ask for a graceful lock). A busy
+/// session stays unlocked and is tried again at the next check. Nothing is ever forced. A
+/// limit of 0 turns the inactivity lock off.
 fn lock_idle(backend: &dyn Backend, catalogue: &Catalogue) {
     let global = catalogue.settings().idle_timeout_secs;
     let overrides = catalogue.idle_overrides().unwrap_or_default();
     for active in backend.session_activity() {
         let limit = overrides.get(&active.package_id).copied().unwrap_or(global);
-        if !active.locking
-            && active.last_activity.elapsed().as_secs() >= limit
-            && let Err(error) = backend.lock(active.session_id)
+        if limit == crate::catalogue::IDLE_TIMEOUT_OFF
+            || active.locking
+            || active.last_activity.elapsed().as_secs() < limit
         {
+            continue;
+        }
+        if let Err(error) = backend.auto_lock(active.session_id, Duration::from_secs(limit)) {
             tracing::info!(code = %error.code, "an idle item stays unlocked for now");
         }
     }
@@ -603,6 +618,7 @@ mod tests {
                     keep_original: false,
                     display_stem: None,
                     acknowledged_quiescence: true,
+                    reminder: None,
                 }),
                 &mut |event| events.push(event),
             )
@@ -621,6 +637,7 @@ mod tests {
                 password,
                 read_only: false,
                 launch: false,
+                sync_edit: None,
             })
         };
         assert!(matches!(client.call(open(None), &mut |_| {}).await.unwrap(), Reply::NeedsPassword { .. }));
@@ -683,6 +700,7 @@ mod tests {
             keep_original: false,
             display_stem: None,
             acknowledged_quiescence: true,
+            reminder: None,
         });
         let Reply::Protected(protected) = client.call(protect, &mut |event| events.push(event)).await.unwrap() else {
             panic!("expected a protected file");
@@ -698,6 +716,7 @@ mod tests {
                 password,
                 read_only: false,
                 launch: false,
+                sync_edit: None,
             })
         };
         let Reply::NeedsPassword { item } = client.call(open(None), &mut |_| {}).await.unwrap() else {
@@ -752,6 +771,7 @@ mod tests {
             keep_original: false,
             display_stem: None,
             acknowledged_quiescence: true,
+            reminder: None,
         });
         let Reply::Protected(protected) = client.call(protect, &mut |_| {}).await.unwrap() else {
             panic!("expected conversion reply");
@@ -930,6 +950,7 @@ mod tests {
                     read_only: false,
                     unlocked_at_unix: 0,
                     idle_secs: 600,
+                    auto_lock_at_unix: None,
                     locking: false,
                     needs_attention: None,
                 })
@@ -1061,6 +1082,7 @@ mod tests {
             keep_original: false,
             display_stem: None,
             acknowledged_quiescence: true,
+            reminder: None,
         })
     }
 
@@ -1470,5 +1492,12 @@ mod tests {
         let calls = recorder.calls();
         // Each run asks again for the busy items, and only for them.
         assert_eq!(calls, vec![old.session_id, policy.session_id, old.session_id, policy.session_id]);
+
+        // A timeout of 0 turns the automatic lock off: nothing is asked any more.
+        let off = crate::protocol::SettingsUpdate { idle_timeout_secs: Some(0), ..Default::default() };
+        catalogue.update_settings(&off).unwrap();
+        catalogue.set_item_idle_timeout(policy.package_id, Some(0)).unwrap();
+        lock_idle(&backend, &catalogue);
+        assert_eq!(recorder.calls().len(), 4);
     }
 }
