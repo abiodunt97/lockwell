@@ -1,0 +1,33 @@
+# Locked entries that check_dep_ages.py allows to be younger than --min-days (14).
+#
+# Add an entry only when no old enough version can be used, for example because every
+# older release has a known security or soundness bug, or because a requirement in a
+# Cargo.toml we don't want to loosen allows nothing older. Each entry names 1 exact
+# version, so a newer young release of the same package still fails the check.
+# The reason says why and when the version becomes old enough. The check prints every
+# excepted entry on every run, and a note once an entry is no longer needed. Remove the
+# entry then.
+
+[[allow]]
+ecosystem = "cargo"
+name = "windows-sys"
+version = "0.101.0"
+reason = "Published 2026-11-30, old enough on 2026-12-14. The root Cargo.toml asks for windows-sys = \"0.101\" and 0.101.0 is the only 0.101 release. The next older line is 0.61.2 (2025-10-06), which needs that requirement changed."
+
+[[allow]]
+ecosystem = "cargo"
+name = "windows-link"
+version = "0.101.0"
+reason = "Published 2026-11-30, old enough on 2026-12-14. windows-sys 0.101.0 requires ^0.101.0, and 0.101.0 is the only 0.101 release."
+
+[[allow]]
+ecosystem = "cargo"
+name = "pin-project-lite"
+version = "0.2.19"
+reason = "Published 2026-12-02, old enough on 2026-12-16. It fixes soundness bugs, 1 of which breaks the drop guarantee for pinned data. Upstream yanked every release from 0.2.7 to 0.2.18 the same day, and 0.2.6 (2021) is older than tokio's ^0.2.11."
+
+[[allow]]
+ecosystem = "cargo"
+name = "cookie"
+version = "0.18.3"
+reason = "Published 2026-11-23, old enough on 2026-12-07. It fixes RUSTSEC-2026-0594 (private cookie nonces can repeat after fork), which affects every older 0.18 release."

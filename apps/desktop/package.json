@@ -1,0 +1,28 @@
+{
+  "name": "lockwell-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run src",
+    "test:ui": "playwright test",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.12.4"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.60.0",
+    "typescript": "5.9.3",
+    "vite": "6.4.3",
+    "vitest": "3.2.6"
+  },
+  "overrides": {
+    "@types/estree": "1.0.10",
+    "postcss": "8.5.33",
+    "rollup": "4.68.7",
+    "source-map-js": "1.2.4"
+  }
+}

@@ -1,0 +1,927 @@
+//! Windows implementation on `windows-sys`.
+//!
+//! Rules followed everywhere in this file:
+//!
+//! * Every path handed to a raw Win32 call goes through [`verbatim`] first, so long paths
+//!   work and no Win32 path normalisation (trailing dot or space stripping) changes which
+//!   object is addressed.
+//! * Entries are opened with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, so
+//!   the handle refers to the link or reparse point itself, never to its target. Checks are
+//!   made on that handle, and deletions go through the same handle.
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs::{DirEntry, File, OpenOptions};
+use std::io;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_GENERIC_READ, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+    GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+};
+
+use super::{ExtraData, FileCheck, RemoveFail};
+use crate::fsx::{EntryInfo, EntryType, changed_error, unsafe_path_error};
+
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+/// Open the link or reparse point itself, and allow directories to be opened.
+const NOFOLLOW_FLAGS: u32 = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// `IO_REPARSE_TAG_CLOUD` and its 15 variants `IO_REPARSE_TAG_CLOUD_1` to `_F`.
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_VARIANT_MASK: u32 = 0x0000_F000;
+const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+const CLOUD_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
+
+/// `GetDriveTypeW` result for a remote (network) drive.
+const DRIVE_REMOTE: u32 = 4;
+
+const ERROR_INVALID_FUNCTION: i32 = 1;
+const ERROR_NOT_SUPPORTED: i32 = 50;
+const ERROR_INVALID_PARAMETER: i32 = 87;
+
+/// Windows error codes that mean another program holds the file open.
+pub(crate) fn is_sharing_violation(err: &io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33.
+    matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+// ---------------------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------------------
+
+/// Convert `path` to the `\\?\` verbatim form used for raw Win32 calls.
+///
+/// Absolute drive and UNC paths are converted by prefixing, keeping every component
+/// exactly as written (no trailing dot or space stripping). `..` is resolved lexically,
+/// as Win32 does, and never climbs above the drive or share root. Relative paths are
+/// joined to the working directory first. Only drive-relative (`C:x`) and root-relative
+/// (`\x`) paths go through `GetFullPathNameW` (`std::path::absolute`), because they
+/// depend on per-drive state. Paths that are already verbatim are returned unchanged.
+/// Device paths (`\\.\C:\x`) become `\\?\C:\x` the same way: both forms name the same
+/// object, but Win32 strips trailing dots and spaces from the `\\.\` form. A device path
+/// with no name below the device (`\\.\C:`, the volume itself) is returned unchanged.
+///
+/// `GetFullPathNameW` isn't used for `..` or relative paths because it strips trailing
+/// dots and spaces from every component, so `sub\..\x.` would address `x`.
+pub(crate) fn verbatim(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    if let Some(v) = try_verbatim(path) {
+        return Ok(v);
+    }
+    let relative = !matches!(path.components().next(), Some(Component::Prefix(_) | Component::RootDir));
+    if relative && let Some(v) = try_verbatim(&std::env::current_dir()?.join(path)) {
+        return Ok(v);
+    }
+    let abs = std::path::absolute(path)?;
+    Ok(try_verbatim(&abs).unwrap_or(abs))
+}
+
+fn try_verbatim(path: &Path) -> Option<PathBuf> {
+    let mut comps = path.components().peekable();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return None;
+    };
+    let mut out = match prefix.kind() {
+        Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_) => {
+            return Some(path.to_path_buf());
+        }
+        Prefix::DeviceNS(device) => {
+            // std reports a root after every `\\.\` prefix, so look for a name instead.
+            if !path.components().any(|c| matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+            {
+                return Some(path.to_path_buf());
+            }
+            let mut s = OsString::from(r"\\?\");
+            s.push(device);
+            s
+        }
+        Prefix::Disk(letter) => {
+            // A drive-relative path like `C:foo` depends on the per-drive current directory.
+            if !matches!(comps.peek(), Some(Component::RootDir)) {
+                return None;
+            }
+            let mut s = OsString::from(r"\\?\");
+            s.push(format!("{}:", char::from(letter)));
+            s
+        }
+        Prefix::UNC(server, share) => {
+            let mut s = OsString::from(r"\\?\UNC\");
+            s.push(server);
+            s.push(r"\");
+            s.push(share);
+            s
+        }
+    };
+    if matches!(comps.peek(), Some(Component::RootDir)) {
+        comps.next();
+    }
+    out.push(r"\");
+    let mut names: Vec<&OsStr> = Vec::new();
+    for c in comps {
+        match c {
+            Component::Normal(name) => names.push(name),
+            Component::CurDir => {}
+            // Lexical, like Win32: drop the previous name, stop at the root.
+            Component::ParentDir => {
+                names.pop();
+            }
+            // A second prefix or root can't happen here.
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(r"\");
+        }
+        out.push(name);
+    }
+    Some(PathBuf::from(out))
+}
+
+fn to_wide(s: &OsStr) -> io::Result<Vec<u16>> {
+    let mut v: Vec<u16> = s.encode_wide().collect();
+    if v.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL character"));
+    }
+    v.push(0);
+    Ok(v)
+}
+
+fn wide_verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    to_wide(verbatim(path)?.as_os_str())
+}
+
+// ---------------------------------------------------------------------------------------
+// Handles and metadata
+// ---------------------------------------------------------------------------------------
+
+fn open_handle(path: &Path, access: u32, share: u32, flags: u32) -> io::Result<OwnedHandle> {
+    let wide = wide_verbatim(path)?;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call. A null
+    // security attributes pointer and a null template handle are documented as valid.
+    let h = unsafe {
+        CreateFileW(wide.as_ptr(), access, share, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut())
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `h` is a valid handle that was just opened and isn't owned by anything else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+}
+
+fn raw(h: &OwnedHandle) -> HANDLE {
+    h.as_raw_handle()
+}
+
+fn filetime_to_system(ft: FILETIME) -> Option<SystemTime> {
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    if ticks == 0 {
+        return None;
+    }
+    let to_duration = |t: u64| {
+        let nanos = u32::try_from((t % 10_000_000) * 100).unwrap_or(0);
+        Duration::new(t / 10_000_000, nanos)
+    };
+    if ticks >= UNIX_EPOCH_TICKS {
+        UNIX_EPOCH.checked_add(to_duration(ticks - UNIX_EPOCH_TICKS))
+    } else {
+        UNIX_EPOCH.checked_sub(to_duration(UNIX_EPOCH_TICKS - ticks))
+    }
+}
+
+fn is_cloud_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_VARIANT_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
+fn reparse_tag(h: &OwnedHandle) -> io::Result<u32> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
+    // SAFETY: `h` is open, `info` is a writable FILE_ATTRIBUTE_TAG_INFO and the size passed
+    // matches it, as FileAttributeTagInfo requires.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            raw(h),
+            FileAttributeTagInfo,
+            (&raw mut info).cast::<c_void>(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ReparseTag)
+}
+
+fn file_id_128(h: &OwnedHandle) -> Option<(u64, u128)> {
+    // SAFETY: FILE_ID_INFO is a C struct for which all-zero bytes are valid.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `h` is open, `info` is a writable FILE_ID_INFO of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            raw(h),
+            FileIdInfo,
+            (&raw mut info).cast::<c_void>(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (ok != 0).then(|| (info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
+}
+
+/// Raw attributes plus the portable [`EntryInfo`] for an open handle.
+fn handle_info(h: &OwnedHandle) -> io::Result<(u32, EntryInfo)> {
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a C struct for which all-zero bytes are valid.
+    let mut bh: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `h` is open and `bh` is a writable BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(raw(h), &mut bh) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attrs = bh.dwFileAttributes;
+    let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    // A failed tag query leaves 0, which classifies as a generic reparse point (fails closed).
+    let tag = if is_reparse {
+        reparse_tag(h).unwrap_or(0)
+    } else {
+        0
+    };
+    // SAFETY: `h` is an open handle.
+    let file_type = unsafe { GetFileType(raw(h)) };
+
+    let entry_type = if is_reparse {
+        if tag == IO_REPARSE_TAG_SYMLINK {
+            EntryType::Symlink
+        } else {
+            EntryType::ReparsePoint
+        }
+    } else if file_type != FILE_TYPE_DISK || attrs & FILE_ATTRIBUTE_DEVICE != 0 {
+        EntryType::Other
+    } else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        EntryType::Dir
+    } else {
+        EntryType::File
+    };
+    let len = if entry_type == EntryType::File {
+        (u64::from(bh.nFileSizeHigh) << 32) | u64::from(bh.nFileSizeLow)
+    } else {
+        0
+    };
+    let fallback_id =
+        (u64::from(bh.dwVolumeSerialNumber), (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow));
+    let info = EntryInfo {
+        entry_type,
+        len,
+        modified: filetime_to_system(bh.ftLastWriteTime),
+        readonly: attrs & FILE_ATTRIBUTE_READONLY != 0,
+        hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
+        nlink: Some(u64::from(bh.nNumberOfLinks)),
+        file_id: Some(file_id_128(h).unwrap_or(fallback_id)),
+        cloud_placeholder: attrs & CLOUD_ATTRIBUTES != 0 || (is_reparse && is_cloud_tag(tag)),
+    };
+    Ok((attrs, info))
+}
+
+pub(crate) fn lstat(path: &Path) -> io::Result<EntryInfo> {
+    let h = open_handle(path, FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS)?;
+    handle_info(&h).map(|(_, info)| info)
+}
+
+/// True when the directory listing already says the entry is a cloud placeholder or
+/// offline file. Lets the scanner avoid opening it (opening can start a download).
+pub(crate) fn dir_entry_offline_hint(entry: &DirEntry) -> bool {
+    entry.metadata().map(|m| m.file_attributes() & CLOUD_ATTRIBUTES != 0).unwrap_or(false)
+}
+
+fn check_kind(info: &EntryInfo, want: EntryType) -> io::Result<()> {
+    match info.entry_type {
+        t if t == want => Ok(()),
+        EntryType::Symlink | EntryType::ReparsePoint => Err(unsafe_path_error("is a link or reparse point")),
+        EntryType::Other => Err(unsafe_path_error("is a special file")),
+        EntryType::Dir => Err(changed_error("is a directory, not a file")),
+        EntryType::File => Err(changed_error("is a file, not a directory")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Opening, creating and renaming
+// ---------------------------------------------------------------------------------------
+
+pub(crate) fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    // No FILE_SHARE_DELETE: the file can't be renamed or deleted while it is being read.
+    let h = open_handle(
+        path,
+        FILE_GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NOFOLLOW_FLAGS | FILE_FLAG_SEQUENTIAL_SCAN,
+    )?;
+    let (_, info) = handle_info(&h)?;
+    match info.entry_type {
+        EntryType::File => Ok(File::from(h)),
+        EntryType::Dir => Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory, not a file")),
+        EntryType::Symlink | EntryType::ReparsePoint => Err(unsafe_path_error("is a link or reparse point")),
+        EntryType::Other => Err(unsafe_path_error("isn't a regular file")),
+    }
+}
+
+/// Names used with a pinned directory must be a single component. A `:` would address
+/// an NTFS stream, a separator or `..` another directory.
+fn child_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':', '\0']) {
+        return Err(unsafe_path_error("name isn't a single path component"));
+    }
+    Ok(dir.join(name))
+}
+
+pub(crate) fn create_dir_exclusive(path: &Path) -> io::Result<()> {
+    let wide = wide_verbatim(path)?;
+    // SAFETY: `wide` is NUL-terminated and outlives the call. Null security attributes are valid.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn create_new_file(path: &Path) -> io::Result<File> {
+    // CREATE_NEW fails if any entry exists at `path`, including a dangling link.
+    OpenOptions::new().write(true).create_new(true).open(verbatim(path)?)
+}
+
+fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+    let wfrom = wide_verbatim(from)?;
+    let wto = wide_verbatim(to)?;
+    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
+    if unsafe { MoveFileExW(wfrom.as_ptr(), wto.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    // Without MOVEFILE_REPLACE_EXISTING the file system (or SMB server) refuses an existing
+    // target, for files and directories alike. Without MOVEFILE_COPY_ALLOWED it never
+    // degrades into a copy across volumes.
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
+pub(crate) fn rename_replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    let info = lstat(from)?;
+    check_kind(&info, EntryType::File)?;
+    move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+/// Flush a file's data and metadata to storage (`FlushFileBuffers`).
+pub(crate) fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+pub(crate) fn sync_dir(_path: &Path) -> io::Result<()> {
+    // Windows has no directory flush. MOVEFILE_WRITE_THROUGH and FlushFileBuffers on files
+    // are used instead.
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------------------
+
+fn basic_info(h: &OwnedHandle) -> io::Result<FILE_BASIC_INFO> {
+    let mut info =
+        FILE_BASIC_INFO { CreationTime: 0, LastAccessTime: 0, LastWriteTime: 0, ChangeTime: 0, FileAttributes: 0 };
+    // SAFETY: `h` is open and `info` is a writable FILE_BASIC_INFO of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            raw(h),
+            FileBasicInfo,
+            (&raw mut info).cast::<c_void>(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Replace the attributes of an open entry. Times are passed as 0, which means unchanged.
+fn set_attributes(h: &OwnedHandle, attrs: u32) -> io::Result<()> {
+    // FileAttributes 0 means "don't change", so an empty set must be sent as NORMAL.
+    let attrs = if attrs == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attrs
+    };
+    let info =
+        FILE_BASIC_INFO { CreationTime: 0, LastAccessTime: 0, LastWriteTime: 0, ChangeTime: 0, FileAttributes: attrs };
+    // SAFETY: `h` is open with FILE_WRITE_ATTRIBUTES and `info` is a FILE_BASIC_INFO of the size passed.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            raw(h),
+            FileBasicInfo,
+            (&raw const info).cast::<c_void>(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn update_attributes(path: &Path, change: impl Fn(u32) -> u32) -> io::Result<()> {
+    let h = open_handle(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS)?;
+    let (_, info) = handle_info(&h)?;
+    if matches!(info.entry_type, EntryType::Symlink | EntryType::ReparsePoint | EntryType::Other) {
+        return Err(unsafe_path_error("is a link, reparse point or special file"));
+    }
+    let current = basic_info(&h)?.FileAttributes;
+    let wanted = change(current);
+    if wanted == current {
+        return Ok(());
+    }
+    set_attributes(&h, wanted)
+}
+
+pub(crate) fn set_hidden(path: &Path) -> io::Result<()> {
+    update_attributes(path, |a| a | FILE_ATTRIBUTE_HIDDEN)
+}
+
+pub(crate) fn clear_readonly(path: &Path) -> io::Result<()> {
+    update_attributes(path, |a| a & !FILE_ATTRIBUTE_READONLY)
+}
+
+// ---------------------------------------------------------------------------------------
+// Volumes
+// ---------------------------------------------------------------------------------------
+
+fn drive_type(root: &OsStr) -> io::Result<u32> {
+    let wide = to_wide(root)?;
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    Ok(unsafe { GetDriveTypeW(wide.as_ptr()) })
+}
+
+pub(crate) fn is_network_path(path: &Path) -> io::Result<bool> {
+    let v = verbatim(path)?;
+    if let Some(Component::Prefix(p)) = v.components().next() {
+        match p.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Ok(true),
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                let root = OsString::from(format!("{}:\\", char::from(d)));
+                return Ok(drive_type(&root)? == DRIVE_REMOTE);
+            }
+            _ => {}
+        }
+    }
+    // Volume GUID paths and similar: ask for the volume root first.
+    let wide = to_wide(v.as_os_str())?;
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated, `buf` is writable for the length passed.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Keep a terminating NUL even if the API filled the whole buffer.
+    if let Some(last) = buf.last_mut() {
+        *last = 0;
+    }
+    // SAFETY: `buf` holds a NUL-terminated root path written by GetVolumePathNameW.
+    Ok(unsafe { GetDriveTypeW(buf.as_ptr()) } == DRIVE_REMOTE)
+}
+
+/// The label of the volume that holds `path`. A drive letter or a share is asked by its
+/// root in the usual form (`W:\`, `\\server\share\`): a WinFsp drive answers
+/// `ERROR_INVALID_NAME` (123) for the `\\?\W:\` form. Anything else (a volume GUID path)
+/// asks `GetVolumePathNameW` for its root first.
+pub(crate) fn volume_label(path: &Path) -> io::Result<Option<String>> {
+    let v = verbatim(path)?;
+    let root = match v.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => to_wide(OsStr::new(&format!("{}:\\", char::from(d))))?,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                let mut root = OsString::from(r"\\");
+                root.push(server);
+                root.push(r"\");
+                root.push(share);
+                root.push(r"\");
+                to_wide(&root)?
+            }
+            _ => volume_path_name(&v)?,
+        },
+        _ => volume_path_name(&v)?,
+    };
+    let mut label = [0u16; 261];
+    // SAFETY: `root` holds a NUL-terminated volume root, `label` is writable for the length
+    // passed, and every other output is optional and null.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+    Ok(Some(String::from_utf16_lossy(&label[..end])))
+}
+
+/// The NUL-terminated volume root `GetVolumePathNameW` gives for `path`.
+fn volume_path_name(path: &Path) -> io::Result<Vec<u16>> {
+    let wide = to_wide(path.as_os_str())?;
+    let mut root = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated, `root` is writable for the length passed.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Keep a terminating NUL even if the API filled the whole buffer.
+    if let Some(last) = root.last_mut() {
+        *last = 0;
+    }
+    Ok(root)
+}
+
+pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {
+    let info = lstat(path)?;
+    let dir = if info.entry_type == EntryType::File {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory"))?
+    } else {
+        path.to_path_buf()
+    };
+    // GetDiskFreeSpaceExW wants a trailing backslash on UNC and verbatim paths.
+    let mut s = verbatim(&dir)?.into_os_string();
+    if !s.encode_wide().last().is_some_and(|c| c == u16::from(b'\\')) {
+        s.push(r"\");
+    }
+    let wide = to_wide(&s)?;
+    let mut avail: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated, `avail` is a writable u64, the other outputs are
+    // optional and passed as null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(avail)
+}
+
+// ---------------------------------------------------------------------------------------
+// Alternate data streams
+// ---------------------------------------------------------------------------------------
+
+struct FindGuard(HANDLE);
+
+impl Drop for FindGuard {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful FindFirstStreamW and is closed once.
+        unsafe { FindClose(self.0) };
+    }
+}
+
+/// `":name:$DATA"` gives `Some("name")`. The default stream `"::$DATA"` gives `None`.
+fn stream_name(buf: &[u16]) -> Option<String> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let full = String::from_utf16_lossy(&buf[..len]);
+    let rest = full.strip_prefix(':')?;
+    let name = rest.rsplit_once(':').map_or(rest, |(n, _)| n);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Named alternate data streams of a file or directory. A file system without stream
+/// support reports none.
+pub(crate) fn extra_metadata(path: &Path) -> io::Result<Vec<ExtraData>> {
+    let wide = wide_verbatim(path)?;
+    // SAFETY: WIN32_FIND_STREAM_DATA is a C struct for which all-zero bytes are valid.
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated, `data` is the WIN32_FIND_STREAM_DATA that
+    // FindStreamInfoStandard requires, and flags must be 0.
+    let h = unsafe { FindFirstStreamW(wide.as_ptr(), FindStreamInfoStandard, (&raw mut data).cast::<c_void>(), 0) };
+    if h == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(c) if c == ERROR_HANDLE_EOF as i32 => Ok(Vec::new()),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) => Ok(Vec::new()),
+            _ => Err(err),
+        };
+    }
+    let guard = FindGuard(h);
+    let mut out = Vec::new();
+    loop {
+        if let Some(name) = stream_name(&data.cStreamName) {
+            out.push(ExtraData::Stream(name));
+        }
+        // SAFETY: `guard.0` is a live find handle and `data` is writable.
+        if unsafe { FindNextStreamW(guard.0, (&raw mut data).cast::<c_void>()) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                break;
+            }
+            return Err(err);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------
+// Removal
+// ---------------------------------------------------------------------------------------
+
+/// Mark an open entry for deletion. Tries POSIX semantics (the name goes away at once,
+/// read-only ignored) and falls back to the classic disposition after clearing the
+/// read-only attribute, for file systems and SMB servers without the extended class.
+fn mark_delete(h: &OwnedHandle, attrs: u32) -> io::Result<()> {
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `h` is open with DELETE access, `ex` is a FILE_DISPOSITION_INFO_EX of the size passed.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            raw(h),
+            FileDispositionInfoEx,
+            (&raw const ex).cast::<c_void>(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(err.raw_os_error(), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)) {
+        return Err(err);
+    }
+    let cleared_readonly = attrs & FILE_ATTRIBUTE_READONLY != 0;
+    if cleared_readonly {
+        set_attributes(h, attrs & !FILE_ATTRIBUTE_READONLY)?;
+    }
+    let classic = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `h` is open with DELETE access, `classic` is a FILE_DISPOSITION_INFO of the size passed.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            raw(h),
+            FileDispositionInfo,
+            (&raw const classic).cast::<c_void>(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        if cleared_readonly && is_refused_delete(&err) {
+            // Nothing was deleted, so put the attribute back. Best effort: the deletion
+            // error is what the caller needs.
+            let _ = set_attributes(h, attrs);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// True for Windows errors that mean the file system or SMB server refused a delete
+/// request, so nothing was deleted: access denied (also `STATUS_CANNOT_DELETE`, for example
+/// for a running program), write protection, sharing and lock violations, a directory that
+/// isn't empty, and a request the file system doesn't support.
+fn is_refused_delete(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_WRITE_PROTECT: i32 = 19;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_DIR_NOT_EMPTY: i32 = 145;
+    matches!(
+        err.raw_os_error(),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_ACCESS_DENIED
+                | ERROR_WRITE_PROTECT
+                | ERROR_SHARING_VIOLATION
+                | ERROR_LOCK_VIOLATION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+                | ERROR_DIR_NOT_EMPTY
+        )
+    )
+}
+
+/// A failed delete request. Only a refusal ([`is_refused_delete`]) counts as nothing
+/// deleted. Any other error, a lost network connection for example, may come after the
+/// file system or server acted on the request, so the entry may be gone: that counts as an
+/// issued delete (fail closed).
+fn delete_request_failed(err: io::Error) -> RemoveFail {
+    if is_refused_delete(&err) {
+        RemoveFail::before(err)
+    } else {
+        RemoveFail::during(err)
+    }
+}
+
+fn open_for_delete(path: &Path) -> Result<(OwnedHandle, u32, EntryInfo), RemoveFail> {
+    let h = open_handle(
+        path,
+        DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+        NOFOLLOW_FLAGS,
+    )
+    .map_err(RemoveFail::before)?;
+    let (attrs, info) = handle_info(&h).map_err(RemoveFail::before)?;
+    Ok((h, attrs, info))
+}
+
+/// Delete one regular file without following links. The checks and the deletion use the
+/// same handle, so nothing can be swapped in between.
+pub(crate) fn remove_file_nofollow(path: &Path, check: Option<&FileCheck>) -> Result<(), RemoveFail> {
+    let (h, attrs, info) = open_for_delete(path)?;
+    check_kind(&info, EntryType::File).map_err(RemoveFail::before)?;
+    if info.cloud_placeholder {
+        return Err(RemoveFail::before(unsafe_path_error("is a cloud placeholder")));
+    }
+    if let Some(check) = check {
+        // Same handle_info as the scan's lstat, so the values compare exactly.
+        check.verify(info.len, info.file_id, Some(info.modified)).map_err(RemoveFail::before)?;
+    }
+    mark_delete(&h, attrs).map_err(delete_request_failed)?;
+    drop(h);
+    Ok(())
+}
+
+/// Delete one empty, real directory without following links. With `expected_id`, the
+/// directory must still be the one that was emptied.
+pub(crate) fn remove_dir_nofollow(path: &Path, expected_id: Option<(u64, u128)>) -> Result<(), RemoveFail> {
+    let (h, attrs, info) = open_for_delete(path)?;
+    check_kind(&info, EntryType::Dir).map_err(RemoveFail::before)?;
+    if let (Some(want), Some(got)) = (expected_id, info.file_id)
+        && want != got
+    {
+        return Err(RemoveFail::before(changed_error("was replaced by another directory")));
+    }
+    mark_delete(&h, attrs).map_err(delete_request_failed)?;
+    drop(h);
+    Ok(())
+}
+
+/// An open directory that can't be renamed, moved or replaced while this value lives.
+///
+/// The handle has `FILE_LIST_DIRECTORY` access (so its share mode is enforced) and shares
+/// only read and write, never delete. Any attempt by another program to rename the
+/// directory, or to swap it for a junction, fails with a sharing violation. NTFS also
+/// refuses to rename an ancestor while a descendant is open, so a chain of pins from the
+/// root down makes the paths of everything below them stable.
+pub(crate) struct PinnedDir {
+    path: PathBuf,
+    id: Option<(u64, u128)>,
+    _handle: OwnedHandle,
+}
+
+impl PinnedDir {
+    pub(crate) fn open(path: &Path) -> io::Result<PinnedDir> {
+        let path = verbatim(path)?;
+        let h = open_handle(
+            &path,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NOFOLLOW_FLAGS,
+        )?;
+        let (_, info) = handle_info(&h)?;
+        check_kind(&info, EntryType::Dir)?;
+        Ok(PinnedDir { path, id: info.file_id, _handle: h })
+    }
+
+    pub(crate) fn open_child(&self, name: &str) -> io::Result<PinnedDir> {
+        PinnedDir::open(&child_path(&self.path, name)?)
+    }
+
+    pub(crate) fn id(&self) -> Option<(u64, u128)> {
+        self.id
+    }
+
+    /// No-op on Windows: read-only attributes are ignored or cleared per entry.
+    pub(crate) fn make_writable(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn remove_child_file(&self, name: &str, check: Option<&FileCheck>) -> Result<(), RemoveFail> {
+        remove_file_nofollow(&child_path(&self.path, name).map_err(RemoveFail::before)?, check)
+    }
+
+    pub(crate) fn remove_child_dir(&self, name: &str, expected_id: Option<(u64, u128)>) -> Result<(), RemoveFail> {
+        remove_dir_nofollow(&child_path(&self.path, name).map_err(RemoveFail::before)?, expected_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_forms() {
+        let cases = [
+            (r"C:\Users\a\file.txt", r"\\?\C:\Users\a\file.txt"),
+            (r"C:\Users\a\.\b", r"\\?\C:\Users\a\b"),
+            (r"C:/Users/a/b", r"\\?\C:\Users\a\b"),
+            (r"C:\", r"\\?\C:\"),
+            (r"\\server\share\dir\f", r"\\?\UNC\server\share\dir\f"),
+            (r"\\server\share", r"\\?\UNC\server\share\"),
+            (r"\\?\C:\x\y.", r"\\?\C:\x\y."),
+            (r"\\?\UNC\s\sh\x", r"\\?\UNC\s\sh\x"),
+            (r"C:\x\name. ", r"\\?\C:\x\name. "),
+            // Device paths keep trailing dots and spaces too. A bare device stays as it is.
+            (r"\\.\C:\x\y.", r"\\?\C:\x\y."),
+            (r"\\.\C:\x\sub\..\y. ", r"\\?\C:\x\y. "),
+            (r"\\.\UNC\srv\sh\d.", r"\\?\UNC\srv\sh\d."),
+            (r"\\.\C:\..", r"\\?\C:\"),
+            (r"\\.\C:\", r"\\.\C:\"),
+            (r"\\.\C:", r"\\.\C:"),
+            (r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(verbatim(Path::new(input)).unwrap(), PathBuf::from(want), "{input}");
+        }
+        // `..` is resolved, relative paths become absolute.
+        assert_eq!(verbatim(Path::new(r"C:\a\b\..\c")).unwrap(), PathBuf::from(r"\\?\C:\a\c"));
+        let rel = verbatim(Path::new("relative")).unwrap();
+        assert!(rel.to_string_lossy().starts_with(r"\\?\"), "{rel:?}");
+    }
+
+    #[test]
+    fn verbatim_resolves_dotdot_without_renaming_components() {
+        // Trailing dots and spaces survive `..` resolution.
+        assert_eq!(verbatim(Path::new(r"C:\a\b.\..\c. ")).unwrap(), PathBuf::from(r"\\?\C:\a\c. "));
+        assert_eq!(verbatim(Path::new(r"C:\a. \b\..\c")).unwrap(), PathBuf::from(r"\\?\C:\a. \c"));
+        // `..` can't climb above the root, as in Win32.
+        assert_eq!(verbatim(Path::new(r"C:\..\..\x")).unwrap(), PathBuf::from(r"\\?\C:\x"));
+        assert_eq!(verbatim(Path::new(r"\\srv\sh\..\x")).unwrap(), PathBuf::from(r"\\?\UNC\srv\sh\x"));
+        assert_eq!(verbatim(Path::new(r"C:\a\..")).unwrap(), PathBuf::from(r"\\?\C:\"));
+        // A relative path keeps its trailing dot or space too.
+        let cwd = verbatim(&std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(verbatim(Path::new("name. ")).unwrap(), cwd.join("name. "));
+        assert_eq!(verbatim(Path::new(r"sub\..\name.")).unwrap(), cwd.join("name."));
+    }
+
+    #[test]
+    fn stream_names_parse() {
+        let enc = |s: &str| {
+            let mut v: Vec<u16> = s.encode_utf16().collect();
+            v.push(0);
+            v
+        };
+        assert_eq!(stream_name(&enc("::$DATA")), None);
+        assert_eq!(stream_name(&enc(":Zone.Identifier:$DATA")), Some("Zone.Identifier".to_string()));
+        assert_eq!(stream_name(&enc(":secret:$DATA")), Some("secret".to_string()));
+    }
+
+    #[test]
+    fn only_refused_delete_requests_count_as_nothing_deleted() {
+        // Access denied (also STATUS_CANNOT_DELETE), write protected, sharing and lock
+        // violations, directory not empty, and requests the file system doesn't support.
+        for code in [5, 19, 32, 33, 145, 1, 50, 87] {
+            let fail = delete_request_failed(io::Error::from_raw_os_error(code));
+            assert!(!fail.delete_issued, "os error {code}");
+        }
+        // Network failures may come after the server acted on the request: fail closed.
+        // ERROR_BAD_NETPATH, ERROR_UNEXP_NET_ERR, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT,
+        // ERROR_INVALID_HANDLE, ERROR_CONNECTION_ABORTED.
+        for code in [53, 59, 64, 121, 6, 1236] {
+            let fail = delete_request_failed(io::Error::from_raw_os_error(code));
+            assert!(fail.delete_issued, "os error {code}");
+        }
+        assert!(delete_request_failed(io::Error::other("unknown")).delete_issued);
+    }
+
+    #[test]
+    fn cloud_tags() {
+        assert!(is_cloud_tag(0x9000_001A));
+        assert!(is_cloud_tag(0x9000_F01A));
+        assert!(is_cloud_tag(IO_REPARSE_TAG_ONEDRIVE));
+        assert!(!is_cloud_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(!is_cloud_tag(0xA000_0003));
+    }
+
+    #[test]
+    fn filetime_epoch() {
+        let ft = FILETIME { dwLowDateTime: 0xD53E_8000, dwHighDateTime: 0x019D_B1DE };
+        assert_eq!(filetime_to_system(ft), Some(UNIX_EPOCH));
+        assert_eq!(filetime_to_system(FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }), None);
+    }
+}

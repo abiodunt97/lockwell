@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-lockwell-folder">
+    <comment>Lockwell protected folder</comment>
+    <glob pattern="*.lwfolder"/>
+  </mime-type>
+  <mime-type type="application/x-lockwell-file">
+    <comment>Lockwell protected file</comment>
+    <glob pattern="*.lwfile"/>
+  </mime-type>
+</mime-info>

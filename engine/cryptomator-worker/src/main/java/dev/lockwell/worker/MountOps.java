@@ -1,0 +1,330 @@
+package dev.lockwell.worker;
+
+import org.cryptomator.integrations.mount.Mount;
+import org.cryptomator.integrations.mount.MountBuilder;
+import org.cryptomator.integrations.mount.MountCapability;
+import org.cryptomator.integrations.mount.MountFailedException;
+import org.cryptomator.integrations.mount.MountService;
+import org.cryptomator.integrations.mount.Mountpoint;
+import org.cryptomator.integrations.mount.UnmountFailedException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+/**
+ * {@code mount} and {@code unmount} (protocol section 4.11). Graceful unmount only.
+ *
+ * <p>Upstream notes that shape this class: {@code Mount.close()} on the macOS providers
+ * force-unmounts when a graceful unmount hasn't succeeded yet, and the shared
+ * {@code AbstractMount.close()} stops the FUSE loop whatever is open. So {@code close()} is
+ * only ever called after {@link Mount#unmount()} returned normally. {@code unmountForced()} is
+ * never called.
+ *
+ * <p>The local WinFsp provider's graceful {@code unmount()} only refuses while a file has
+ * unsaved changes, so a file open in a program whose next write is still in its own buffer
+ * would lose that write. The mount is therefore built on a {@link CountingFileSystem} view of
+ * the vault, and {@code unmount} refuses while anything is open through it.
+ */
+final class MountOps {
+
+    private static final Logger LOG = LoggerFactory.getLogger(MountOps.class);
+
+    /**
+     * How long {@code unmount} waits for open files on the mount to close before it answers
+     * {@code openHandles}. Explorer, previews and virus scanners open files for a moment.
+     */
+    static final long OPEN_HANDLE_WAIT_MILLIS = 3_000;
+    /** Pause between graceful unmount attempts that the provider refused as busy. */
+    static final long BUSY_RETRY_MILLIS = 250;
+
+    private static final Pattern DRIVE_ROOT = Pattern.compile("[A-Za-z]:\\\\");
+    /**
+     * Letters (Unicode {@code Alphabetic}), digits (Unicode {@code Numeric}), space, dot, dash and
+     * underscore, 1 to 32 characters (protocol section 4.11). No commas or equals signs, which FUSE
+     * treats as option syntax. The properties match Rust's {@code char::is_alphabetic} and
+     * {@code char::is_numeric}, so the client checks exactly the same rule before sending.
+     */
+    private static final Pattern VOLUME_NAME =
+            Pattern.compile("[\\p{IsAlphabetic}\\p{N}][\\p{IsAlphabetic}\\p{N} ._-]{0,31}");
+
+    enum UnmountStatus {
+        CLEAN("clean"), OPEN_HANDLES("openHandles"), STORAGE_UNAVAILABLE("storageUnavailable"), UNCERTAIN("uncertain");
+
+        final String wire;
+
+        UnmountStatus(String wire) {
+            this.wire = wire;
+        }
+    }
+
+    private MountOps() {
+    }
+
+    static void checkVolumeName(String name) throws WorkerException {
+        if (!VOLUME_NAME.matcher(name).matches() || name.endsWith(" ") || name.endsWith(".")) {
+            throw WorkerException.protocol("volumeName must be 1 to 32 letters, digits, spaces, dots, dashes or underscores");
+        }
+    }
+
+    static Map<String, Object> mount(Session session, String rawMountPoint, boolean readOnly, Optional<String> volumeName,
+                                     List<MountProviders.Selected> providers) throws WorkerException {
+        return mount(session, rawMountPoint, readOnly, volumeName, Optional.empty(), providers);
+    }
+
+    /**
+     * Mounts the vault, or with {@code root} only that folder of it (protocol section 4.11). The
+     * root must be an existing folder in the vault with no link on the way: missing is
+     * {@link ErrorCode#PAYLOAD_MISSING}, a link {@link ErrorCode#PATH_UNSAFE} and something that
+     * isn't a folder {@link ErrorCode#INVALID_SELECTION}. Nothing outside it can be reached through
+     * the mount (see {@link CountingFileSystem}).
+     */
+    static Map<String, Object> mount(Session session, String rawMountPoint, boolean readOnly, Optional<String> volumeName,
+                                     Optional<String> root, List<MountProviders.Selected> providers) throws WorkerException {
+        if (session.isMounted()) {
+            throw new WorkerException(ErrorCode.ITEM_BUSY, "handle is already mounted");
+        }
+        Path mountPoint = Fs.absolute(rawMountPoint, "mountPoint");
+        if (volumeName.isPresent()) {
+            checkVolumeName(volumeName.get());
+        }
+        Path rootPath = null;
+        if (root.isPresent()) {
+            List<String> names = VaultPaths.parse(root.get(), "root", false);
+            rootPath = VaultPaths.requireFolder(session.fs, names, "the mount root", session.vaultDir);
+        }
+        if (providers.isEmpty()) {
+            throw new WorkerException(ErrorCode.DEPENDENCY_MISSING, "no supported local mount provider is installed");
+        }
+        MountProviders.Selected selected = providers.getFirst();
+        MountService service = selected.service();
+        Set<MountCapability> caps = service.capabilities();
+        checkMountPoint(mountPoint, caps, MountProviders.Os.current());
+        if (readOnly && !caps.contains(MountCapability.READ_ONLY)) {
+            throw new WorkerException(ErrorCode.MOUNT_FAILED, "read-only mounts aren't supported by the mount provider");
+        }
+        Mount mount;
+        CountingFileSystem view = new CountingFileSystem(session.fs, rootPath);
+        try {
+            MountBuilder builder = service.forFileSystem(view.getPath(rootPath == null ? "/" : rootPath.toString()));
+            if (caps.contains(MountCapability.MOUNT_FLAGS)) {
+                builder.setMountFlags(MountProviders.sanitizeFlags(service.getDefaultMountFlags()));
+            }
+            builder.setMountpoint(mountPoint);
+            if (readOnly) {
+                builder.setReadOnly(true);
+            }
+            if (volumeName.isPresent() && caps.contains(MountCapability.VOLUME_NAME)) {
+                builder.setVolumeName(volumeName.get());
+            }
+            mount = builder.mount();
+        } catch (MountFailedException e) {
+            LOG.warn("Mount failed with provider {}", selected.allowed().protocolName());
+            throw new WorkerException(ErrorCode.MOUNT_FAILED, "mount failed");
+        } catch (RuntimeException | LinkageError e) {
+            LOG.warn("Mount failed with provider {} ({})", selected.allowed().protocolName(), e.getClass().getSimpleName());
+            throw new WorkerException(ErrorCode.MOUNT_FAILED, "mount failed");
+        }
+        session.mount = mount;
+        session.provider = selected.allowed().protocolName();
+        session.mountPoint = mountPoint;
+        session.openHandles = view.handles();
+        String reported = mountPoint.toString();
+        try {
+            if (mount.getMountpoint() instanceof Mountpoint.WithPath withPath) {
+                reported = withPath.path().toString();
+            }
+        } catch (RuntimeException ignored) {
+            // Keep the requested mount point.
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("mountPoint", reported);
+        result.put("provider", session.provider);
+        return result;
+    }
+
+    private static void checkMountPoint(Path mountPoint, Set<MountCapability> caps, MountProviders.Os os) throws WorkerException {
+        if (os == MountProviders.Os.WINDOWS) {
+            if (!DRIVE_ROOT.matcher(mountPoint.toString()).matches() || !mountPoint.equals(mountPoint.getRoot())) {
+                throw new WorkerException(ErrorCode.PATH_UNSAFE, "mountPoint must be a drive letter root such as V:\\");
+            }
+            if (!caps.contains(MountCapability.MOUNT_AS_DRIVE_LETTER)) {
+                throw new WorkerException(ErrorCode.MOUNT_FAILED, "the mount provider can't mount to a drive letter");
+            }
+            if (Files.exists(mountPoint)) {
+                throw new WorkerException(ErrorCode.DESTINATION_EXISTS, "drive letter is already in use");
+            }
+            return;
+        }
+        if (!caps.contains(MountCapability.MOUNT_TO_EXISTING_DIR)) {
+            throw new WorkerException(ErrorCode.MOUNT_FAILED, "the mount provider can't mount to an existing directory");
+        }
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(mountPoint, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!Fs.isRealDirectory(attrs)) {
+                throw new WorkerException(ErrorCode.PATH_UNSAFE, "mountPoint must be a real directory");
+            }
+            if (!TreeOps.isEmptyDirectory(mountPoint)) {
+                throw new WorkerException(ErrorCode.DESTINATION_EXISTS, "mountPoint isn't empty");
+            }
+            @SuppressWarnings("unchecked")
+            Set<PosixFilePermission> perms = (Set<PosixFilePermission>) Files.getAttribute(mountPoint, "posix:permissions", LinkOption.NOFOLLOW_LINKS);
+            for (PosixFilePermission p : perms) {
+                String name = p.name();
+                if (name.startsWith("GROUP_") || name.startsWith("OTHERS_")) {
+                    throw new WorkerException(ErrorCode.PATH_UNSAFE, "mountPoint must be private to the current user");
+                }
+            }
+            String owner = Files.getOwner(mountPoint, LinkOption.NOFOLLOW_LINKS).getName();
+            if (!owner.equals(System.getProperty("user.name"))) {
+                throw new WorkerException(ErrorCode.PATH_UNSAFE, "mountPoint must be owned by the current user");
+            }
+        } catch (java.nio.file.NoSuchFileException e) {
+            throw new WorkerException(ErrorCode.INVALID_SELECTION, "mountPoint doesn't exist");
+        } catch (IOException | UnsupportedOperationException e) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, "mountPoint can't be checked");
+        }
+    }
+
+    /** {@link #unmount(Session, long)} with the standard wait of {@link #OPEN_HANDLE_WAIT_MILLIS}. */
+    static UnmountStatus unmount(Session session) {
+        return unmount(session, OPEN_HANDLE_WAIT_MILLIS);
+    }
+
+    /**
+     * Graceful unmount. Never forces. Waits up to {@code waitMillis} in total for the mount to
+     * be free: nothing open through the mount, and the provider's own graceful unmount not
+     * refusing as busy (a running operation, unsaved changes, or on Linux and macOS a busy
+     * mount). Answers {@code openHandles} if it isn't free by then, and the mount stays as it
+     * is. While a file is open the provider isn't asked at all. On success the mount resources
+     * are released and the session is no longer mounted. On any other answer the mount stays in
+     * place.
+     */
+    static UnmountStatus unmount(Session session, long waitMillis) {
+        Mount mount = session.mount;
+        if (mount == null) {
+            return UnmountStatus.CLEAN;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitMillis));
+        while (true) {
+            if (!awaitNoOpenHandles(session.openHandles, deadline)) {
+                return UnmountStatus.OPEN_HANDLES;
+            }
+            try {
+                mount.unmount();
+                break;
+            } catch (UnmountFailedException e) {
+                UnmountStatus status = classifyFailure(e, session);
+                long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (status != UnmountStatus.OPEN_HANDLES || left <= 0) {
+                    return status;
+                }
+                try {
+                    Thread.sleep(Math.min(BUSY_RETRY_MILLIS, left));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return status;
+                }
+            } catch (RuntimeException | LinkageError e) {
+                LOG.warn("Unmount failed unexpectedly ({})", e.getClass().getSimpleName());
+                return UnmountStatus.UNCERTAIN;
+            }
+        }
+        // Graceful unmount succeeded. close() now only releases the FUSE loop and open file handles.
+        UnmountStatus status = UnmountStatus.CLEAN;
+        try {
+            mount.close();
+        } catch (UnmountFailedException | IOException | RuntimeException e) {
+            LOG.warn("Releasing mount resources failed ({})", e.getClass().getSimpleName());
+            status = UnmountStatus.UNCERTAIN;
+        }
+        session.mount = null;
+        session.mountPoint = null;
+        session.provider = null;
+        session.openHandles = null;
+        return status;
+    }
+
+    /** True once nothing is open through the mount, false if something still is at {@code deadline}. */
+    private static boolean awaitNoOpenHandles(OpenHandles handles, long deadline) {
+        if (handles == null) {
+            return true;
+        }
+        try {
+            return handles.awaitNone(TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+        } catch (InterruptedException e) {
+            // Stop waiting and leave the mount in place.
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static UnmountStatus classifyFailure(UnmountFailedException e, Session session) {
+        StringBuilder text = new StringBuilder();
+        int depth = 0;
+        for (Throwable c = e; c != null && depth < 8; c = c.getCause(), depth++) {
+            if (c.getMessage() != null) {
+                text.append(c.getMessage().toLowerCase(Locale.ROOT)).append('\n');
+            }
+            String stderr = commandStderr(c);
+            if (stderr != null) {
+                text.append(stderr.toLowerCase(Locale.ROOT)).append('\n');
+            }
+        }
+        String all = text.toString();
+        if (all.contains("in use") || all.contains("busy")) {
+            return UnmountStatus.OPEN_HANDLES;
+        }
+        if (!Errors.reachable(session.vaultDir)) {
+            return UnmountStatus.STORAGE_UNAVAILABLE;
+        }
+        return UnmountStatus.UNCERTAIN;
+    }
+
+    /**
+     * The output of a failed unmount command, if {@code t} carries one. On Linux and macOS,
+     * fuse-nio-adapter 7.0.1 runs {@code fusermount3 -u} or {@code umount} and throws a
+     * package-private {@code ProcessHelper.CommandFailedException} whose message only says the
+     * command failed. The reason ("Device or resource busy", "Resource busy") is in its private
+     * {@code stderr} field, so without it a mount with open files would look uncertain instead
+     * of busy. Read only for classification, never logged or sent. Null if there is no such field
+     * or it can't be read.
+     */
+    static String commandStderr(Throwable t) {
+        for (Class<?> c = t.getClass(); c != null && c != Throwable.class; c = c.getSuperclass()) {
+            Field field;
+            try {
+                field = c.getDeclaredField("stderr");
+            } catch (NoSuchFieldException e) {
+                continue;
+            } catch (RuntimeException e) {
+                return null;
+            }
+            if (field.getType() != String.class || Modifier.isStatic(field.getModifiers())) {
+                return null;
+            }
+            try {
+                field.setAccessible(true);
+                return (String) field.get(t);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+}

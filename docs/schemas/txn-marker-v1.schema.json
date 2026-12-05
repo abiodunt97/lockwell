@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lockwell.invalid/schemas/txn-marker-v1.schema.json",
+  "title": "Lockwell shared incomplete-operation marker, schema version 1",
+  "description": "The JSON in <package>/coordination/txn.json (or the same path inside a .staging-<operationId> package). See docs/package-format-v1.md section 6.2. The reference reader and writer is crates/coordinator (lockwell_coordinator::TxnMarker), and where this schema and that code disagree, the code wins. While the file exists, cooperating clients refuse a normal unlock and offer recovery. A file that doesn't match this schema still blocks a normal unlock. A schemaVersion integer above 1 means a newer Lockwell wrote it (UNSUPPORTED_FORMAT). Anything else that doesn't match, version 0 included, is damage (RECOVERY_REQUIRED) that guided recovery can clear. Rules this schema can't express: the file is at most 16384 bytes of UTF-8, keys are unique, and packageId must name the package folder the marker is in. The marker never holds inner file names, hashes, file lists, paths, passwords or keys.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "operationId", "kind", "phase", "appVersion"],
+  "properties": {
+    "schemaVersion": {
+      "description": "Marker format version. This schema covers version 1 only.",
+      "type": "integer",
+      "const": 1
+    },
+    "operationId": {
+      "description": "ID of the incomplete operation. The local journal of the client that ran it uses the same ID.",
+      "$ref": "#/$defs/canonicalUuid"
+    },
+    "kind": {
+      "description": "Operation kind (lockwell_core::OperationKind).",
+      "type": "string",
+      "enum": [
+        "protect",
+        "removeProtection",
+        "changePassword",
+        "move",
+        "duplicate",
+        "export",
+        "import",
+        "delete",
+        "clearStaleClaim"
+      ]
+    },
+    "phase": {
+      "description": "The phase the operation had reached. The names are defined by crates/operations.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "appVersion": {
+      "description": "Lockwell version that wrote the marker.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9.+-]{1,64}$"
+    },
+    "packageId": {
+      "description": "Optional package ID. Absent for a staging package that has no final ID yet.",
+      "$ref": "#/$defs/canonicalUuid"
+    }
+  },
+  "$defs": {
+    "canonicalUuid": {
+      "description": "Canonical UUID: 36 characters, lowercase hexadecimal, hyphens at offsets 8, 13, 18 and 23, not the nil UUID.",
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": { "const": "00000000-0000-0000-0000-000000000000" }
+    }
+  },
+  "examples": [
+    {
+      "schemaVersion": 1,
+      "operationId": "11111111-2222-4333-8444-555555555555",
+      "kind": "protect",
+      "phase": "retired",
+      "appVersion": "0.1.0",
+      "packageId": "8c3e7ab9-5f94-4b76-a0a5-786cba9888bd"
+    },
+    {
+      "schemaVersion": 1,
+      "operationId": "11111111-2222-4333-8444-555555555555",
+      "kind": "protect",
+      "phase": "staging",
+      "appVersion": "0.1.0"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+[package]
+name = "lockwell-operations"
+description = "Lockwell durable workflows: protect, unlock and lock, change password, remove protection, and crash recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test helpers (scripted fault injection, fake platform hooks). Never enable in release builds.
+testing = ["lockwell-engine-api/mock"]
+
+[dependencies]
+lockwell-core.workspace = true
+lockwell-storage.workspace = true
+lockwell-descriptor.workspace = true
+lockwell-coordinator.workspace = true
+lockwell-engine-api.workspace = true
+lockwell-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+lockwell-engine-api = { workspace = true, features = ["mock"] }
+tempfile.workspace = true
+proptest.workspace = true

@@ -1,0 +1,508 @@
+package dev.lockwell.worker;
+
+import org.cryptomator.cryptofs.CryptoFileSystem;
+import org.cryptomator.cryptofs.CryptoFileSystemProperties;
+import org.cryptomator.cryptofs.CryptoFileSystemProvider;
+import org.cryptomator.cryptofs.VaultConfig;
+import org.cryptomator.cryptofs.VaultConfigLoadException;
+import org.cryptomator.cryptofs.VaultKeyInvalidException;
+import org.cryptomator.cryptofs.VaultVersionMismatchException;
+import org.cryptomator.cryptolib.api.CryptorProvider;
+import org.cryptomator.cryptolib.api.Masterkey;
+import org.cryptomator.cryptolib.api.MasterkeyLoader;
+import org.cryptomator.cryptolib.api.MasterkeyLoadingFailedException;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Arrays;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+/**
+ * Vault level operations on top of upstream cryptofs and cryptolib (protocol sections 4.2,
+ * 4.3 and 4.8 to 4.10). No encrypted format is parsed or written here: cryptolib reads and
+ * writes key files, cryptofs writes the vault config and the encrypted tree. This class only
+ * checks KDF bounds first and moves whole key files around with no-replace semantics.
+ */
+final class VaultOps {
+
+    static final String VAULT_CONFIG_FILE = "vault.cryptomator";
+    static final int VAULT_FORMAT = 8;
+    static final int SHORTENING_THRESHOLD = 220;
+    static final int MAX_CONFIG_BYTES = 64 * 1024;
+    static final URI KEY_ID = URI.create("masterkeyfile:" + MasterkeyFiles.FILE_NAME);
+    static final String NEW_SUFFIX = ".lockwell-new-";
+    static final String OLD_SUFFIX = ".lockwell-old-";
+
+    private static final Pattern CANONICAL_UUID =
+            Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+
+    private final MasterkeyFiles keys;
+
+    VaultOps(MasterkeyFiles keys) {
+        this.keys = keys;
+    }
+
+    /** An opened, authenticated vault. The caller owns the filesystem and must close it. */
+    record Opened(CryptoFileSystem fs, String vaultId) {
+    }
+
+    // ---------------------------------------------------------------- initialize (4.2)
+
+    String initialize(Path vaultDir, char[] password) throws WorkerException {
+        requireParentDirectory(vaultDir, "vaultDir");
+        try {
+            Files.createDirectory(vaultDir);
+        } catch (FileAlreadyExistsException e) {
+            throw new WorkerException(ErrorCode.DESTINATION_EXISTS, "vaultDir already exists");
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.WRITE, vaultDir.getParent(), "creating the vault folder");
+        }
+        Fs.forceDirectoryBestEffort(vaultDir.getParent());
+        Path keyFile = vaultDir.resolve(MasterkeyFiles.FILE_NAME);
+        Path configFile = vaultDir.resolve(VAULT_CONFIG_FILE);
+        try (Masterkey key = Masterkey.generate(keys.csprng())) {
+            byte[] keyFileBytes;
+            try {
+                keyFileBytes = keys.serialize(key, password);
+                Fs.writeNewDurable(keyFile, keyFileBytes);
+            } catch (IOException e) {
+                throw Errors.io(e, Errors.Step.WRITE, vaultDir, "writing the key file");
+            }
+            // Read the key file back and prove that the password unlocks the same raw key.
+            byte[] stored = readKeyFile(vaultDir);
+            try (Masterkey reloaded = keys.load(stored, password)) {
+                if (!MasterkeyFiles.sameKey(key, reloaded)) {
+                    throw new WorkerException(ErrorCode.VERIFICATION_FAILED, "key file read back doesn't match");
+                }
+            }
+            CryptoFileSystemProperties props = CryptoFileSystemProperties.cryptoFileSystemProperties()
+                    .withCipherCombo(CryptorProvider.Scheme.SIV_GCM)
+                    .withShorteningThreshold(SHORTENING_THRESHOLD)
+                    .withKeyLoader(copyingLoader(key))
+                    .build();
+            try {
+                CryptoFileSystemProvider.initialize(vaultDir, props, KEY_ID);
+                Fs.forceFile(configFile);
+            } catch (IOException e) {
+                throw Errors.io(e, Errors.Step.WRITE, vaultDir, "initialising the vault");
+            } catch (MasterkeyLoadingFailedException e) {
+                throw new WorkerException(ErrorCode.INTERNAL, "key loader failed during initialisation");
+            }
+            Fs.forceDirectoryBestEffort(vaultDir);
+            String token = readConfig(vaultDir);
+            VaultConfig config = verifyConfig(token, key);
+            return canonicalVaultId(config.getId());
+        }
+    }
+
+    // ---------------------------------------------------------------- authenticate (4.3)
+
+    Opened authenticate(Path vaultDir, char[] password) throws WorkerException {
+        requireVaultDirectory(vaultDir);
+        byte[] keyFile = readKeyFile(vaultDir);
+        MasterkeyFiles.check(keyFile);
+        String token = readConfig(vaultDir);
+        VaultConfig.UnverifiedVaultConfig unverified = decodeConfig(token);
+        try (Masterkey key = keys.load(keyFile, password)) {
+            VaultConfig config = verifyConfig(unverified, key);
+            String vaultId = canonicalVaultId(config.getId());
+            CryptoFileSystemProperties props = CryptoFileSystemProperties.cryptoFileSystemProperties()
+                    .withKeyLoader(copyingLoader(key))
+                    .build();
+            try {
+                CryptoFileSystem fs = CryptoFileSystemProvider.newFileSystem(vaultDir, props);
+                return new Opened(fs, vaultId);
+            } catch (FileSystemAlreadyExistsException e) {
+                throw new WorkerException(ErrorCode.ITEM_BUSY, "vault is already open in this worker");
+            } catch (MasterkeyLoadingFailedException e) {
+                throw new WorkerException(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID, "wrong password or damaged key file");
+            } catch (IOException e) {
+                throw Errors.io(e, Errors.Step.READ_VAULT, vaultDir, "opening the vault");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- rewrap (4.8 to 4.10)
+
+    void rewrapStage(Path vaultDir, String operationId, char[] oldPassword, char[] newPassword) throws WorkerException {
+        requireVaultDirectory(vaultDir);
+        byte[] live = readKeyFile(vaultDir);
+        Path staged = stagedFile(vaultDir, operationId);
+        try (Masterkey oldKey = keys.load(live, oldPassword)) {
+            // The key must belong to this vault: its config signature must verify.
+            verifyConfig(readConfig(vaultDir), oldKey);
+            byte[] rewrapped = keys.changePassword(live, oldPassword, newPassword);
+            MasterkeyFiles.check(rewrapped);
+            try {
+                Fs.writeNewDurable(staged, rewrapped);
+            } catch (FileAlreadyExistsException e) {
+                throw new WorkerException(ErrorCode.DESTINATION_EXISTS, "a staged key file for this operation already exists");
+            } catch (IOException e) {
+                throw Errors.io(e, Errors.Step.WRITE, vaultDir, "writing the staged key file");
+            }
+            Fs.forceDirectoryBestEffort(vaultDir);
+            byte[] readBack = readRequired(staged, "staged key file");
+            try (Masterkey newKey = keys.load(readBack, newPassword)) {
+                if (!MasterkeyFiles.sameKey(oldKey, newKey)) {
+                    throw new WorkerException(ErrorCode.VERIFICATION_FAILED, "staged key file doesn't hold the same key");
+                }
+            }
+        }
+    }
+
+    void rewrapCommit(Path vaultDir, String operationId, char[] newPassword) throws WorkerException {
+        requireVaultDirectory(vaultDir);
+        Path live = vaultDir.resolve(MasterkeyFiles.FILE_NAME);
+        Path staged = stagedFile(vaultDir, operationId);
+        Path backup = backupFile(vaultDir, operationId);
+        Optional<byte[]> stagedBytes = readOptional(staged, "staged key file");
+        if (stagedBytes.isEmpty()) {
+            // Idempotent retry: the move already happened if the backup exists and the live
+            // file accepts the new password.
+            if (readOptional(backup, "key file backup").isPresent()
+                    && keys.accepts(readKeyFile(vaultDir), newPassword)) {
+                verifyLiveKeyBelongsToVault(vaultDir, newPassword);
+                return;
+            }
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, "no staged key file for this operation");
+        }
+        // The staged file must unlock with the new password and belong to this vault.
+        try (Masterkey stagedKey = keys.load(stagedBytes.get(), newPassword)) {
+            verifyConfig(readConfig(vaultDir), stagedKey);
+        }
+        byte[] liveBytes = readKeyFile(vaultDir);
+        Optional<byte[]> existingBackup = readOptional(backup, "key file backup");
+        if (existingBackup.isPresent()) {
+            if (!MasterkeyFiles.sameBytes(existingBackup.get(), liveBytes)) {
+                throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, "key file backup doesn't match the live key file");
+            }
+        } else {
+            try {
+                Fs.writeNewDurable(backup, liveBytes);
+            } catch (FileAlreadyExistsException e) {
+                throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, "key file backup appeared during the operation");
+            } catch (IOException e) {
+                throw Errors.io(e, Errors.Step.WRITE, vaultDir, "writing the key file backup");
+            }
+            byte[] backupReadBack = readRequired(backup, "key file backup");
+            if (!MasterkeyFiles.sameBytes(backupReadBack, liveBytes)) {
+                throw new WorkerException(ErrorCode.VERIFICATION_FAILED, "key file backup read back doesn't match");
+            }
+            Fs.forceDirectoryBestEffort(vaultDir);
+        }
+        try {
+            // ATOMIC_MOVE makes Files.move ignore every other option. Replacing an existing
+            // target is the platform's rename semantics (MoveFileEx with replace on Windows,
+            // rename(2) on Linux and macOS). REPLACE_EXISTING states the intent.
+            Files.move(staged, live, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FS, "storage doesn't support atomic replace");
+        } catch (IOException e) {
+            throw afterFailedMove(e, vaultDir, staged, live, liveBytes, newPassword);
+        }
+        Fs.forceDirectoryBestEffort(vaultDir);
+        byte[] committed;
+        try {
+            committed = readKeyFile(vaultDir);
+        } catch (WorkerException e) {
+            throw new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, "live key file can't be read back after replace");
+        }
+        boolean accepted;
+        try {
+            accepted = keys.accepts(committed, newPassword);
+        } catch (WorkerException e) {
+            throw new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, "live key file is unreadable after replace");
+        }
+        if (!accepted) {
+            throw new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, "live key file doesn't accept the new password after replace");
+        }
+    }
+
+    /**
+     * Decides what a failed move means by looking at the files, not at the exception. Nothing
+     * replaced: the original error. Replaced after all: success is impossible to report from
+     * here, so the caller gets {@link ErrorCode#WRITE_OUTCOME_UNKNOWN} unless the evidence is clear.
+     */
+    private WorkerException afterFailedMove(IOException e, Path vaultDir, Path staged, Path live,
+                                            byte[] liveBefore, char[] newPassword) {
+        try {
+            Optional<byte[]> stagedNow = readOptional(staged, "staged key file");
+            Optional<byte[]> liveNow = readOptional(live, "live key file");
+            if (stagedNow.isPresent() && liveNow.isPresent() && MasterkeyFiles.sameBytes(liveNow.get(), liveBefore)) {
+                WorkerException mapped = Errors.io(e, Errors.Step.WRITE, vaultDir, "replacing the key file");
+                if (mapped.code() == ErrorCode.WRITE_OUTCOME_UNKNOWN) {
+                    return new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, "replacing the key file failed, nothing was replaced");
+                }
+                return mapped;
+            }
+        } catch (WorkerException ignored) {
+            // Can't inspect: the outcome is unknown.
+        }
+        return new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, "key file replace failed with an unknown outcome");
+    }
+
+    boolean rewrapFinish(Path vaultDir, String operationId, char[] newPassword, char[] oldPassword) throws WorkerException {
+        requireVaultDirectory(vaultDir);
+        byte[] live = readKeyFile(vaultDir);
+        if (!keys.accepts(live, newPassword)) {
+            throw new WorkerException(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID, "live key file doesn't accept the new password");
+        }
+        if (keys.accepts(live, oldPassword)) {
+            throw new WorkerException(ErrorCode.VERIFICATION_FAILED, "live key file still accepts the old password");
+        }
+        verifyLiveKeyBelongsToVault(vaultDir, newPassword);
+        deleteIfExists(backupFile(vaultDir, operationId), vaultDir, "deleting the key file backup");
+        deleteIfExists(stagedFile(vaultDir, operationId), vaultDir, "deleting the staged key file");
+        Fs.forceDirectoryBestEffort(vaultDir);
+        return true;
+    }
+
+    /**
+     * Removes the staged file of an operation whose commit didn't happen. A backup that
+     * differs from the live key file is evidence that the commit did happen, so the answer is
+     * {@link ErrorCode#RECOVERY_REQUIRED}, also when no staged file is left (the commit moved
+     * it). Success therefore never hides a password change that took effect, as long as the
+     * backup exists (rewrapFinish deletes it).
+     */
+    void rewrapAbort(Path vaultDir, String operationId) throws WorkerException {
+        requireVaultDirectory(vaultDir);
+        Path staged = stagedFile(vaultDir, operationId);
+        Optional<byte[]> stagedBytes = readOptional(staged, "staged key file");
+        Optional<byte[]> backup = readOptional(backupFile(vaultDir, operationId), "key file backup");
+        if (backup.isPresent()) {
+            byte[] live = readKeyFile(vaultDir);
+            if (!MasterkeyFiles.sameBytes(live, backup.get())) {
+                throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, stagedBytes.isPresent()
+                        ? "live key file differs from the backup, staged file kept"
+                        : "the password change was already committed");
+            }
+        }
+        if (stagedBytes.isEmpty()) {
+            return;
+        }
+        deleteIfExists(staged, vaultDir, "deleting the staged key file");
+        Fs.forceDirectoryBestEffort(vaultDir);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    static void requireOperationId(String operationId) throws WorkerException {
+        if (!CANONICAL_UUID.matcher(operationId).matches()) {
+            throw WorkerException.protocol("operationId must be a canonical lowercase UUID");
+        }
+    }
+
+    static Path stagedFile(Path vaultDir, String operationId) {
+        return vaultDir.resolve(MasterkeyFiles.FILE_NAME + NEW_SUFFIX + operationId);
+    }
+
+    static Path backupFile(Path vaultDir, String operationId) {
+        return vaultDir.resolve(MasterkeyFiles.FILE_NAME + OLD_SUFFIX + operationId);
+    }
+
+    private void verifyLiveKeyBelongsToVault(Path vaultDir, char[] password) throws WorkerException {
+        try (Masterkey key = keys.load(readKeyFile(vaultDir), password)) {
+            verifyConfig(readConfig(vaultDir), key);
+        }
+    }
+
+    /** A loader that hands cryptofs a copy of {@code key} for the expected key ID only. */
+    private static MasterkeyLoader copyingLoader(Masterkey key) {
+        return keyId -> {
+            if (!KEY_ID.equals(keyId)) {
+                throw new MasterkeyLoadingFailedException("unexpected key id");
+            }
+            return key.copy();
+        };
+    }
+
+    static void requireParentDirectory(Path target, String field) throws WorkerException {
+        Path parent = target.getParent();
+        if (parent == null) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, field + " has no parent directory");
+        }
+        Optional<BasicFileAttributes> attrs;
+        try {
+            attrs = Fs.attributes(parent);
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.READ_VAULT, null, "checking the parent directory");
+        }
+        if (attrs.isEmpty()) {
+            throw new WorkerException(ErrorCode.INVALID_SELECTION, field + " parent directory doesn't exist");
+        }
+        if (attrs.get().isOther() || attrs.get().isSymbolicLink()) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, field + " parent directory is a link or reparse point");
+        }
+        if (!attrs.get().isDirectory()) {
+            throw new WorkerException(ErrorCode.INVALID_SELECTION, field + " parent isn't a directory");
+        }
+    }
+
+    static void requireVaultDirectory(Path vaultDir) throws WorkerException {
+        Optional<BasicFileAttributes> attrs;
+        try {
+            attrs = Fs.attributes(vaultDir);
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.READ_VAULT, null, "checking the vault folder");
+        }
+        if (attrs.isEmpty()) {
+            if (vaultDir.getParent() != null && !Errors.reachable(vaultDir.getParent())) {
+                throw new WorkerException(ErrorCode.NETWORK_UNAVAILABLE, "vault storage is unavailable");
+            }
+            throw new WorkerException(ErrorCode.PAYLOAD_MISSING, "vault folder is missing");
+        }
+        if (attrs.get().isOther() || attrs.get().isSymbolicLink()) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, "vault folder is a link or reparse point");
+        }
+        if (!attrs.get().isDirectory()) {
+            throw new WorkerException(ErrorCode.PAYLOAD_MISSING, "vault folder isn't a directory");
+        }
+    }
+
+    private static byte[] readKeyFile(Path vaultDir) throws WorkerException {
+        Path file = vaultDir.resolve(MasterkeyFiles.FILE_NAME);
+        try {
+            Optional<byte[]> bytes = Fs.readSmallFile(file, MasterkeyFiles.MAX_FILE_BYTES);
+            if (bytes.isEmpty()) {
+                throw new WorkerException(ErrorCode.PAYLOAD_MISSING, "key file is missing");
+            }
+            return bytes.get();
+        } catch (Fs.TooLargeException e) {
+            throw new WorkerException(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID, "wrong password or damaged key file");
+        } catch (Fs.NotRegularFileException e) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, "key file isn't a regular file");
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.READ_VAULT, vaultDir, "reading the key file");
+        }
+    }
+
+    private static String readConfig(Path vaultDir) throws WorkerException {
+        Path file = vaultDir.resolve(VAULT_CONFIG_FILE);
+        byte[] bytes;
+        try {
+            Optional<byte[]> read = Fs.readSmallFile(file, MAX_CONFIG_BYTES);
+            if (read.isEmpty()) {
+                throw new WorkerException(ErrorCode.PAYLOAD_MISSING, "vault config is missing");
+            }
+            bytes = read.get();
+        } catch (Fs.TooLargeException e) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault config is too large");
+        } catch (Fs.NotRegularFileException e) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, "vault config isn't a regular file");
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.READ_VAULT, vaultDir, "reading the vault config");
+        }
+        for (byte b : bytes) {
+            if (b < 0x20 || b > 0x7e) {
+                throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault config isn't a compact token");
+            }
+        }
+        return new String(bytes, StandardCharsets.US_ASCII);
+    }
+
+    private static Optional<byte[]> readOptional(Path file, String what) throws WorkerException {
+        try {
+            return Fs.readSmallFile(file, MasterkeyFiles.MAX_FILE_BYTES);
+        } catch (Fs.TooLargeException e) {
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, what + " is too large");
+        } catch (Fs.NotRegularFileException e) {
+            throw new WorkerException(ErrorCode.PATH_UNSAFE, what + " isn't a regular file");
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.READ_VAULT, file.getParent(), "reading the " + what);
+        }
+    }
+
+    private static byte[] readRequired(Path file, String what) throws WorkerException {
+        Optional<byte[]> bytes = readOptional(file, what);
+        if (bytes.isEmpty()) {
+            throw new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, what + " vanished after it was written");
+        }
+        return bytes.get();
+    }
+
+    private static VaultConfig.UnverifiedVaultConfig decodeConfig(String token) throws WorkerException {
+        VaultConfig.UnverifiedVaultConfig unverified;
+        try {
+            unverified = VaultConfig.decode(token);
+        } catch (VaultConfigLoadException | RuntimeException e) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault config can't be decoded");
+        }
+        int allegedFormat;
+        URI keyId;
+        try {
+            allegedFormat = unverified.allegedVaultVersion();
+            keyId = unverified.getKeyId();
+        } catch (RuntimeException e) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault config is incomplete");
+        }
+        if (allegedFormat != VAULT_FORMAT) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "unsupported vault format");
+        }
+        if (!KEY_ID.equals(keyId)) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault uses an unsupported key source");
+        }
+        return unverified;
+    }
+
+    private static VaultConfig verifyConfig(String token, Masterkey key) throws WorkerException {
+        return verifyConfig(decodeConfig(token), key);
+    }
+
+    private static VaultConfig verifyConfig(VaultConfig.UnverifiedVaultConfig unverified, Masterkey key) throws WorkerException {
+        byte[] raw = key.getEncoded();
+        try {
+            VaultConfig config = unverified.verify(raw, VAULT_FORMAT);
+            CryptorProvider.Scheme scheme = config.getCipherCombo();
+            if (scheme != CryptorProvider.Scheme.SIV_GCM && scheme != CryptorProvider.Scheme.SIV_CTRMAC) {
+                throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "unsupported cipher combination");
+            }
+            return config;
+        } catch (VaultKeyInvalidException e) {
+            throw new WorkerException(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID, "key doesn't match the vault config");
+        } catch (VaultVersionMismatchException e) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "unsupported vault format");
+        } catch (VaultConfigLoadException | RuntimeException e) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault config can't be verified");
+        }
+    }
+
+    /** The verified config's {@code jti} as a canonical lowercase UUID, or UNSUPPORTED_FORMAT. */
+    static String canonicalVaultId(String jti) throws WorkerException {
+        if (jti == null || jti.length() != 36) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault ID isn't a UUID");
+        }
+        String lower = jti.toLowerCase(java.util.Locale.ROOT);
+        if (!CANONICAL_UUID.matcher(lower).matches()) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault ID isn't a UUID");
+        }
+        // Round trip as a sanity check of the grammar.
+        if (!UUID.fromString(lower).toString().equals(lower)) {
+            throw new WorkerException(ErrorCode.UNSUPPORTED_FORMAT, "vault ID isn't a UUID");
+        }
+        return lower;
+    }
+
+    private static void deleteIfExists(Path file, Path vaultDir, String what) throws WorkerException {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.WRITE, vaultDir, what);
+        }
+    }
+
+    static void wipe(byte[] bytes) {
+        if (bytes != null) {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+}

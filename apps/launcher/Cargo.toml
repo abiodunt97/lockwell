@@ -1,0 +1,28 @@
+[package]
+name = "lockwell-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lockwell"
+path = "src/main.rs"
+
+[dependencies]
+lockwell-core.workspace = true
+lockwell-controller.workspace = true
+lockwell-engine-api.workspace = true
+lockwell-operations.workspace = true
+lockwell-platform.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile.workspace = true

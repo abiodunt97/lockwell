@@ -1,0 +1,42 @@
+[package]
+name = "lockwell-controller"
+description = "Lockwell per-user controller: local IPC server and client, session supervisor, idle lock and the local catalogue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lockwell-core.workspace = true
+lockwell-operations.workspace = true
+lockwell-platform.workspace = true
+lockwell-engine-api.workspace = true
+lockwell-coordinator.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+lockwell-operations = { workspace = true, features = ["testing"] }
+lockwell-engine-api = { workspace = true, features = ["mock"] }
+tempfile.workspace = true

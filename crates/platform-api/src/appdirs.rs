@@ -1,0 +1,444 @@
+//! Per-user app directories (plan sections 2.2, 4.4 and 5.2).
+//!
+//! | Platform | Base | Runtime and mounts |
+//! | --- | --- | --- |
+//! | Windows | `%LOCALAPPDATA%\Lockwell` (local, not Roaming, so it isn't synced) | `<base>\run`, `<base>\mounts` |
+//! | macOS | `~/Library/Application Support/Lockwell` | `<base>/run`, `<base>/mounts` |
+//! | Linux | `$XDG_STATE_HOME/lockwell` (default `~/.local/state/lockwell`) | `$XDG_RUNTIME_DIR/lockwell`, required |
+//!
+//! `LOCKWELL_HOME`, when set, replaces the base on every platform and holds every
+//! directory. It exists for tests and portable setups and must be an absolute path.
+//!
+//! [`AppDirs::resolve`] only computes paths. [`AppDirs::ensure_all`] and
+//! [`ensure_private_dir`] create them and check that they are private.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use lockwell_core::{ErrorCode, LwError, LwResult};
+
+/// Environment variable that overrides the base directory (tests, portable setups).
+pub const HOME_OVERRIDE_ENV: &str = "LOCKWELL_HOME";
+/// Directory name under the platform base on Windows and macOS.
+pub const APP_DIR_NAME: &str = "Lockwell";
+/// Directory name under the XDG base directories on Linux.
+pub const APP_DIR_NAME_XDG: &str = "lockwell";
+/// File name of the local SQLite catalogue.
+pub const CATALOGUE_FILE: &str = "catalogue.sqlite3";
+
+const JOURNAL_DIR: &str = "journal";
+const RUNTIME_DIR: &str = "run";
+const MOUNTS_DIR: &str = "mounts";
+const LOG_DIR: &str = "logs";
+const CRASH_DIR: &str = "crash";
+
+/// Every local location Lockwell owns on this client. All paths are absolute.
+///
+/// The catalogue and journals hold sensitive location metadata, so every directory here is
+/// created private to the user and never placed in a roaming or synced profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDirs {
+    /// Base of the persistent per-user state.
+    pub data_dir: PathBuf,
+    /// Local durable operation journals (plan section 6.1).
+    pub journal_dir: PathBuf,
+    /// Local SQLite catalogue (plan section 5.2). A file inside `data_dir`.
+    pub catalogue_path: PathBuf,
+    /// Transient state: IPC endpoints, lock files, worker scratch metadata. Never plaintext.
+    pub runtime_dir: PathBuf,
+    /// Parent of per-session mount directories on macOS and Linux.
+    pub mount_root: PathBuf,
+    /// Diagnostic logs. Never secrets.
+    pub log_dir: PathBuf,
+    /// Crash reports, including JVM `hs_err` files from the engine worker.
+    pub crash_dir: PathBuf,
+}
+
+impl AppDirs {
+    /// Resolve the directories for the current user from the process environment.
+    pub fn resolve() -> LwResult<Self> {
+        Self::resolve_with(|key| std::env::var_os(key))
+    }
+
+    /// Resolve with an explicit environment lookup. Tests use this instead of changing the
+    /// process environment, which isn't safe while other threads run.
+    pub fn resolve_with(lookup: impl Fn(&str) -> Option<OsString>) -> LwResult<Self> {
+        if let Some(base) = non_empty(lookup(HOME_OVERRIDE_ENV)) {
+            let base = PathBuf::from(base);
+            if !base.is_absolute() {
+                return Err(LwError::new(ErrorCode::PathUnsafe, "LOCKWELL_HOME must be an absolute path"));
+            }
+            return Self::under_base(&base);
+        }
+        platform_default(&lookup)
+    }
+
+    /// Every directory under one absolute base, as used for `LOCKWELL_HOME`.
+    pub fn under_base(base: &Path) -> LwResult<Self> {
+        if !base.is_absolute() {
+            return Err(LwError::new(ErrorCode::PathUnsafe, "app base directory must be an absolute path"));
+        }
+        Ok(Self {
+            data_dir: base.to_path_buf(),
+            journal_dir: base.join(JOURNAL_DIR),
+            catalogue_path: base.join(CATALOGUE_FILE),
+            runtime_dir: base.join(RUNTIME_DIR),
+            mount_root: base.join(MOUNTS_DIR),
+            log_dir: base.join(LOG_DIR),
+            crash_dir: base.join(CRASH_DIR),
+        })
+    }
+
+    /// The directories that must exist and be private. The catalogue file isn't included.
+    pub fn private_dirs(&self) -> [&Path; 6] {
+        [&self.data_dir, &self.journal_dir, &self.runtime_dir, &self.mount_root, &self.log_dir, &self.crash_dir]
+    }
+
+    /// Every owned location, the catalogue file included. Used by the system location check.
+    pub fn all_locations(&self) -> [&Path; 7] {
+        [
+            &self.data_dir,
+            &self.journal_dir,
+            &self.catalogue_path,
+            &self.runtime_dir,
+            &self.mount_root,
+            &self.log_dir,
+            &self.crash_dir,
+        ]
+    }
+
+    /// Create every directory with [`ensure_private_dir`].
+    pub fn ensure_all(&self) -> LwResult<()> {
+        for dir in self.private_dirs() {
+            ensure_private_dir(dir)?;
+        }
+        Ok(())
+    }
+}
+
+fn non_empty(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|v| !v.is_empty())
+}
+
+#[cfg(windows)]
+fn platform_default(lookup: &dyn Fn(&str) -> Option<OsString>) -> LwResult<AppDirs> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+
+    let local = crate::win::known_folder(&FOLDERID_LocalAppData)
+        .or_else(|| non_empty(lookup("LOCALAPPDATA")).map(PathBuf::from))
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| LwError::internal("the local app data folder couldn't be found"))?;
+    AppDirs::under_base(&local.join(APP_DIR_NAME))
+}
+
+#[cfg(target_os = "macos")]
+fn platform_default(lookup: &dyn Fn(&str) -> Option<OsString>) -> LwResult<AppDirs> {
+    let home = crate::unix::home_dir(lookup).ok_or_else(|| LwError::internal("the home folder couldn't be found"))?;
+    let library = home.join("Library");
+    let mut dirs = AppDirs::under_base(&library.join("Application Support").join(APP_DIR_NAME))?;
+    dirs.log_dir = library.join("Logs").join(APP_DIR_NAME);
+    Ok(dirs)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_default(lookup: &dyn Fn(&str) -> Option<OsString>) -> LwResult<AppDirs> {
+    // The XDG spec says relative values must be ignored.
+    let state_base = match non_empty(lookup("XDG_STATE_HOME")).map(PathBuf::from).filter(|p| p.is_absolute()) {
+        Some(p) => p,
+        None => crate::unix::home_dir(lookup)
+            .ok_or_else(|| LwError::internal("the home folder couldn't be found"))?
+            .join(".local")
+            .join("state"),
+    };
+    let runtime_base = non_empty(lookup("XDG_RUNTIME_DIR")).map(PathBuf::from).ok_or_else(|| {
+        LwError::new(
+            ErrorCode::DependencyMissing,
+            "XDG_RUNTIME_DIR isn't set. Lockwell needs a desktop login session with a private runtime folder.",
+        )
+    })?;
+    if !runtime_base.is_absolute() {
+        return Err(LwError::new(ErrorCode::DependencyMissing, "XDG_RUNTIME_DIR isn't an absolute path"));
+    }
+    Ok(xdg_layout(&state_base, &runtime_base))
+}
+
+/// Linux layout from the XDG state base and runtime base.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn xdg_layout(state_base: &Path, runtime_base: &Path) -> AppDirs {
+    let state = state_base.join(APP_DIR_NAME_XDG);
+    let runtime = runtime_base.join(APP_DIR_NAME_XDG);
+    AppDirs {
+        data_dir: state.clone(),
+        journal_dir: state.join(JOURNAL_DIR),
+        catalogue_path: state.join(CATALOGUE_FILE),
+        runtime_dir: runtime.clone(),
+        mount_root: runtime.join(MOUNTS_DIR),
+        log_dir: state.join(LOG_DIR),
+        crash_dir: state.join(CRASH_DIR),
+    }
+}
+
+/// Create `path` (and missing parents) and check that it is a private real directory.
+///
+/// * Unix: the final directory is created with mode `0700`, then opened with `O_NOFOLLOW |
+///   O_DIRECTORY`. A symlink fails with `PATH_UNSAFE`. Through that handle the owner must be
+///   the effective user (else `PATH_UNSAFE`) and the mode is set to exactly `0700`.
+/// * Windows: the directory is created and then read without following links. A junction,
+///   symbolic link or other reparse point fails with `PATH_UNSAFE`. Through a no-follow
+///   handle it then gets a protected ACL that allows only the current user and SYSTEM, so
+///   it stays private even when `LOCKWELL_HOME` points below a folder other users can
+///   read. A volume without ACLs (FAT, exFAT) fails with `PERMISSION_DENIED`.
+///
+/// Parents are created with default permissions and may be links (for example a home
+/// folder on another volume). Only the final component is checked.
+pub fn ensure_private_dir(path: &Path) -> LwResult<()> {
+    if !path.is_absolute() {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "private directory path must be absolute"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "create app directory parent", &e))?;
+    }
+    create_final(path)?;
+    verify_private(path)
+}
+
+#[cfg(unix)]
+fn create_final(path: &Path) -> LwResult<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(LwError::from_io(ErrorCode::PermissionDenied, "create private directory", &e)),
+    }
+}
+
+#[cfg(windows)]
+fn create_final(path: &Path) -> LwResult<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(LwError::from_io(ErrorCode::PermissionDenied, "create private directory", &e)),
+    }
+}
+
+/// Open `path` as a directory without following a link at the final component.
+#[cfg(unix)]
+pub(crate) fn open_dir_nofollow(path: &Path) -> LwResult<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path).map_err(|e| {
+        match e.raw_os_error() {
+            // ELOOP: a symlink (Linux, macOS). EMLINK: a symlink (FreeBSD). ENOTDIR: not a directory.
+            Some(libc::ELOOP) | Some(libc::EMLINK) | Some(libc::ENOTDIR) => {
+                LwError::new(ErrorCode::PathUnsafe, "private directory is a link or not a directory")
+            }
+            _ => LwError::from_io(ErrorCode::PermissionDenied, "open private directory", &e),
+        }
+    })
+}
+
+#[cfg(unix)]
+fn verify_private(path: &Path) -> LwResult<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = open_dir_nofollow(path)?;
+    let md = dir.metadata().map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "read private directory", &e))?;
+    if !md.is_dir() {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "private directory isn't a directory"));
+    }
+    if md.uid() != crate::unix::euid() {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "private directory isn't owned by the current user"));
+    }
+    if md.mode() & 0o7777 != 0o700 {
+        // fchmod through the handle, so a swapped path can't redirect the change.
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "restrict private directory", &e))?;
+        let md =
+            dir.metadata().map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "read private directory", &e))?;
+        if md.mode() & 0o7777 != 0o700 {
+            return Err(LwError::new(ErrorCode::PermissionDenied, "private directory mode couldn't be set to 0700"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_private(path: &Path) -> LwResult<()> {
+    let md = std::fs::symlink_metadata(path)
+        .map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "read private directory", &e))?;
+    if crate::win::is_link_or_reparse(&md) {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "private directory is a link or reparse point"));
+    }
+    if !md.is_dir() {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "private directory isn't a directory"));
+    }
+    crate::win::restrict_dir_to_user(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup_from(pairs: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> {
+        let owned: Vec<(String, OsString)> =
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), v.as_os_str().to_owned())).collect();
+        move |key| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn home_override_holds_every_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("lwhome");
+        let dirs = AppDirs::resolve_with(lookup_from(&[(HOME_OVERRIDE_ENV, &base)])).unwrap();
+        assert_eq!(dirs.data_dir, base);
+        assert_eq!(dirs.journal_dir, base.join("journal"));
+        assert_eq!(dirs.catalogue_path, base.join(CATALOGUE_FILE));
+        assert_eq!(dirs.runtime_dir, base.join("run"));
+        assert_eq!(dirs.mount_root, base.join("mounts"));
+        assert_eq!(dirs.log_dir, base.join("logs"));
+        assert_eq!(dirs.crash_dir, base.join("crash"));
+        for loc in dirs.all_locations() {
+            assert!(loc.starts_with(&base));
+            assert!(loc.is_absolute());
+        }
+    }
+
+    #[test]
+    fn relative_home_override_is_refused() {
+        let err = AppDirs::resolve_with(lookup_from(&[(HOME_OVERRIDE_ENV, Path::new("relative/dir"))])).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PathUnsafe);
+        assert!(AppDirs::under_base(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn empty_home_override_is_ignored() {
+        let lookup = |key: &str| {
+            if key == HOME_OVERRIDE_ENV {
+                Some(OsString::new())
+            } else {
+                std::env::var_os(key)
+            }
+        };
+        let dirs = AppDirs::resolve_with(lookup);
+        // Falls back to the platform default, which must not be empty.
+        if let Ok(dirs) = dirs {
+            assert!(dirs.data_dir.is_absolute());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_is_local_app_data_not_roaming() {
+        let dirs = AppDirs::resolve_with(|_| None).unwrap();
+        assert!(dirs.data_dir.ends_with(APP_DIR_NAME));
+        let text = dirs.data_dir.to_string_lossy().to_lowercase();
+        assert!(text.contains(r"appdata\local"), "{text}");
+        assert!(!text.contains("roaming"), "{text}");
+    }
+
+    #[test]
+    fn xdg_layout_splits_state_and_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let run = tmp.path().join("run-user");
+        let dirs = xdg_layout(&state, &run);
+        assert_eq!(dirs.data_dir, state.join("lockwell"));
+        assert_eq!(dirs.journal_dir, state.join("lockwell").join("journal"));
+        assert_eq!(dirs.catalogue_path, state.join("lockwell").join(CATALOGUE_FILE));
+        assert_eq!(dirs.runtime_dir, run.join("lockwell"));
+        assert_eq!(dirs.mount_root, run.join("lockwell").join("mounts"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_requires_runtime_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = AppDirs::resolve_with(lookup_from(&[("HOME", tmp.path())])).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DependencyMissing);
+        let dirs =
+            AppDirs::resolve_with(lookup_from(&[("HOME", tmp.path()), ("XDG_RUNTIME_DIR", tmp.path())])).unwrap();
+        assert_eq!(dirs.data_dir, tmp.path().join(".local").join("state").join("lockwell"));
+        assert_eq!(dirs.mount_root, tmp.path().join("lockwell").join("mounts"));
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under_base(&tmp.path().join("a").join("b")).unwrap();
+        dirs.ensure_all().unwrap();
+        dirs.ensure_all().unwrap();
+        for d in dirs.private_dirs() {
+            assert!(std::fs::symlink_metadata(d).unwrap().is_dir());
+        }
+        assert!(!dirs.catalogue_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in dirs.private_dirs() {
+                let mode = std::fs::metadata(d).unwrap().permissions().mode();
+                assert_eq!(mode & 0o7777, 0o700);
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_private_dir_refuses_relative_and_files() {
+        assert_eq!(ensure_private_dir(Path::new("rel")).unwrap_err().code, ErrorCode::PathUnsafe);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(ensure_private_dir(&file).unwrap_err().code, ErrorCode::PathUnsafe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_tightens_mode_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&open).unwrap();
+        assert_eq!(std::fs::metadata(&open).unwrap().permissions().mode() & 0o7777, 0o700);
+
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&open, &link).unwrap();
+        assert_eq!(ensure_private_dir(&link).unwrap_err().code, ErrorCode::PathUnsafe);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_private_dir_allows_only_the_user_on_windows() {
+        // LOCKWELL_HOME can point anywhere, for example below C:\, where new folders
+        // inherit read access for every user. The ACL must be set, not inherited.
+        let me = crate::identity::user_identity().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("fresh");
+        let existing = tmp.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        for dir in [&fresh, &existing] {
+            ensure_private_dir(dir).unwrap();
+            let (protected, sids) = crate::test_support::dacl_summary(dir);
+            assert!(protected, "{} must not inherit its parent's ACL", dir.display());
+            assert!(sids.contains(&me), "{sids:?}");
+            for sid in &sids {
+                assert!(sid == &me || sid == "S-1-5-18", "{} grants access to {sid}", dir.display());
+            }
+            // The user can still use it.
+            std::fs::write(dir.join("probe"), b"x").unwrap();
+            std::fs::remove_file(dir.join("probe")).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_private_dir_refuses_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("junction");
+        crate::test_support::create_junction(&link, &target);
+        assert!(std::fs::metadata(&link).unwrap().is_dir(), "junction should resolve to a directory");
+        assert_eq!(ensure_private_dir(&link).unwrap_err().code, ErrorCode::PathUnsafe);
+    }
+}

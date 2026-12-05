@@ -1,0 +1,16 @@
+{
+  "identifier": "desktop",
+  "description": "Lockwell windows may call the app's own commands and nothing else.",
+  "windows": ["main", "prompt-*"],
+  "permissions": [
+    "allow-boot",
+    "allow-controller",
+    "allow-open-dialog",
+    "allow-open-recovery",
+    "allow-close-dialog",
+    "allow-choose-folder",
+    "allow-choose-file",
+    "allow-diagnostics",
+    "allow-show-locked"
+  ]
+}

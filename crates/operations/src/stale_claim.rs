@@ -1,0 +1,508 @@
+//! Guided recovery of a stale claim (plan section 7.2, recovery runbook section 8).
+//!
+//! A crash, a killed controller or a reboot while an item is unlocked (or while it's being
+//! changed) leaves its claim on the share, and every later open says `ITEM_BUSY`. Nothing
+//! clears a claim by itself: no timeout, heartbeat or process check ever takes one over.
+//! [`clear_stale_claim`] is the explicit step a person runs after making sure that no
+//! device still has the item open.
+//!
+//! Before anything changes, it checks:
+//!
+//! 1. The user confirmed that no other device has the item open (`INVALID_SELECTION`
+//!    without it). Other devices can't be checked from here.
+//! 2. The package has no shared operation marker, and this computer's journal has no
+//!    unfinished operation for it (`RECOVERY_REQUIRED`). Those are finished with `pending`
+//!    and `recover`, whose recovery releases the claim the operation took itself.
+//! 3. This controller isn't using the item: no unlocked session, and no unlock or lock
+//!    running (`ITEM_BUSY`). Locking it releases its claim.
+//! 4. No Lockwell drive (Windows) or mount folder (macOS, Linux) is left on this computer
+//!    that this controller can't account for (`ITEM_BUSY`). After a controller stops, its
+//!    worker keeps the drive while files on it are open and exits once it could unmount.
+//!    Which vault a leftover drive belongs to can't be told, so any of them stops the clear.
+//! 5. The claim on the share is still exactly the one the user was shown
+//!    ([`coordination::clear_stale`], `ITEM_BUSY` otherwise), so a claim that changed in
+//!    between, such as a new unlock on another device, is never cleared.
+//!
+//! Clearing is 1 step (the claim folder is renamed to a tombstone, checked and deleted), so
+//! there's nothing to resume after a crash and it isn't journaled. A leftover
+//! `claim.released-*` tombstone is harmless. Every clear is logged as a warning.
+
+use std::path::{Path, PathBuf};
+
+use lockwell_coordinator::{self as coordination, ClaimStatus};
+use lockwell_core::layout::path_tag;
+use lockwell_core::{ErrorCode, LwError, LwResult, PackageId, SessionId};
+use lockwell_descriptor::ResolvedPackage;
+
+use crate::context::OpContext;
+use crate::session::resolve_item;
+
+/// What this computer knows about its own use of Lockwell items. The controller fills it
+/// in from its session registry and the drives it can see.
+#[derive(Debug, Clone, Default)]
+pub struct LocalUse {
+    /// Items this controller has unlocked, or is unlocking or locking right now.
+    pub sessions: Vec<LocalSession>,
+    /// Lockwell mounts on this computer that no session of this controller accounts for,
+    /// such as a drive kept by the worker of a controller that stopped.
+    pub unexplained_mounts: Vec<PathBuf>,
+}
+
+/// An item this controller is using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSession {
+    pub package_id: PackageId,
+    /// `None` while the unlock is still running.
+    pub session_id: Option<SessionId>,
+}
+
+/// A launcher and the claim on its package, as it was read.
+#[derive(Debug, Clone)]
+pub struct ClaimReport {
+    pub launcher: PathBuf,
+    pub display_name: String,
+    pub package_id: PackageId,
+    pub claim: ClaimStatus,
+}
+
+/// A request to clear the claim of `launcher`.
+#[derive(Debug, Clone)]
+pub struct ClearClaimRequest {
+    pub launcher: PathBuf,
+    /// The claim exactly as the user was shown it (from [`inspect_stale_claim`]).
+    pub observed: ClaimStatus,
+    /// The user confirmed that no device has the item open.
+    pub confirmed: bool,
+}
+
+/// Result of [`clear_stale_claim`].
+#[derive(Debug, Clone)]
+pub struct ClearedClaim {
+    /// The item, with the claim as it was before it was cleared.
+    pub report: ClaimReport,
+    /// False when the claim was already gone, so there was nothing to clear.
+    pub cleared: bool,
+}
+
+/// Read the claim of `launcher` for the guided recovery. Refuses what [`clear_stale_claim`]
+/// would refuse (checks 2 to 4 of the module docs), so nobody is asked to confirm something
+/// that can't be done. A free claim is reported, not refused: there's nothing to clear.
+/// Read-only.
+pub fn inspect_stale_claim(ctx: &OpContext, launcher: &Path, local: &LocalUse) -> LwResult<ClaimReport> {
+    let item = resolve_item(launcher)?;
+    let claim = check_unused_here(ctx, &item, local)?;
+    Ok(report(&item, claim))
+}
+
+/// Clear a stale claim after the user confirmed that no device has the item open. Runs
+/// every check of the module docs first. A claim that's already gone is reported with
+/// `cleared: false`. Never runs by itself and never on a timeout: only this explicit call
+/// removes a claim this computer doesn't hold.
+pub fn clear_stale_claim(ctx: &OpContext, request: ClearClaimRequest, local: &LocalUse) -> LwResult<ClearedClaim> {
+    if !request.confirmed {
+        return Err(LwError::new(
+            ErrorCode::InvalidSelection,
+            "clearing a claim needs a confirmation that no device has the item open. Nothing was cleared",
+        ));
+    }
+    let item = resolve_item(&request.launcher)?;
+    let current = check_unused_here(ctx, &item, local)?;
+    let report = report(&item, request.observed);
+    if current.is_free() {
+        return Ok(ClearedClaim { report, cleared: false });
+    }
+    // Refuses with ITEM_BUSY, and changes nothing, unless the claim is still exactly the
+    // one the user was shown.
+    coordination::clear_stale(&item.layout.coordination_dir, &report.claim)?;
+    let (purpose, created_at_unix) = match &report.claim {
+        ClaimStatus::Held(info) => (info.purpose.as_str(), info.created_at_unix),
+        _ => ("unknown", 0),
+    };
+    tracing::warn!(
+        package = %path_tag(&item.layout.package_dir),
+        purpose,
+        created_at_unix,
+        "a stale claim was cleared by guided recovery after the user confirmed that no device has the item open"
+    );
+    Ok(ClearedClaim { report, cleared: true })
+}
+
+fn report(item: &ResolvedPackage, claim: ClaimStatus) -> ClaimReport {
+    ClaimReport {
+        launcher: item.launcher.path.clone(),
+        display_name: item.launcher.display_name.clone(),
+        package_id: item.descriptor.package_id,
+        claim,
+    }
+}
+
+/// Checks 2 to 4 of the module docs. Returns the claim as it is now.
+fn check_unused_here(ctx: &OpContext, item: &ResolvedPackage, local: &LocalUse) -> LwResult<ClaimStatus> {
+    let name = &item.launcher.display_name;
+    let package_id = item.descriptor.package_id;
+    let coordination_dir = &item.layout.coordination_dir;
+    let unfinished = |kind: &str, operation: String, phase: &str, where_: &str| {
+        LwError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "{kind} operation {operation} on {name} didn't finish{where_} (phase {phase}). Recover that operation \
+                 first (lockwell pending, then lockwell recover). Its recovery releases the claim it took. \
+                 Nothing was cleared"
+            ),
+        )
+    };
+    if let Some(marker) = coordination::read_txn_marker(coordination_dir)? {
+        return Err(unfinished(marker.kind.as_str(), marker.operation_id.to_string(), &marker.phase, ""));
+    }
+    // A journal file that can't be read can't be matched to a package. `pending` lists it.
+    for record in ctx.journal.list()?.into_iter().flatten() {
+        if record.package_id == Some(package_id) {
+            return Err(unfinished(
+                record.kind.as_str(),
+                record.operation_id.to_string(),
+                &record.phase,
+                " on this computer",
+            ));
+        }
+    }
+    let claim = coordination::inspect(coordination_dir)?;
+    let claimed_by = match &claim {
+        ClaimStatus::Held(info) => info.session_id,
+        _ => None,
+    };
+    if let Some(session) = local
+        .sessions
+        .iter()
+        .find(|session| session.package_id == package_id || (claimed_by.is_some() && session.session_id == claimed_by))
+    {
+        let what = match session.session_id {
+            Some(id) => format!(
+                "{name} is unlocked on this computer (session {id}). Lock it with lockwell lock, which releases \
+                 its claim"
+            ),
+            None => format!("{name} is being unlocked on this computer right now"),
+        };
+        return Err(LwError::new(ErrorCode::ItemBusy, format!("{what}. Nothing was cleared")));
+    }
+    if claim.is_free() {
+        return Ok(claim);
+    }
+    if !local.unexplained_mounts.is_empty() {
+        let drives: Vec<String> = local.unexplained_mounts.iter().map(|path| path.display().to_string()).collect();
+        return Err(LwError::new(
+            ErrorCode::ItemBusy,
+            format!(
+                "a Lockwell drive is still mounted on this computer ({}) and Lockwell can't tell which item it \
+                 belongs to. Its worker may still be writing to {name}. Close the programs that use it and wait \
+                 until it's gone, then try again. Nothing was cleared",
+                drives.join(", ")
+            ),
+        ));
+    }
+    Ok(claim)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use lockwell_coordinator::{self as coordination, ClaimIds, ClaimPurpose, TxnMarker};
+    use lockwell_core::{
+        AccessMode, CancelToken, ErrorCode, NoProgress, OperationId, OperationKind, PackageLayout, Secret,
+    };
+    use lockwell_engine_api::{MockController, MockEngine, VaultEngine};
+
+    use super::*;
+    use crate::context::{EngineFactory, FakePlatform, NoFaults};
+    use crate::journal::{Journal, JournalRecord};
+    use crate::protect::{OriginalPolicy, ProtectRequest, protect_folder};
+    use crate::session::{LockResult, UnlockRequest, UnlockedSession, lock, unlock};
+
+    struct SharedMock(MockController);
+
+    impl EngineFactory for SharedMock {
+        fn spawn(&self) -> LwResult<Box<dyn VaultEngine>> {
+            Ok(Box::new(MockEngine::with_controller(self.0.clone())))
+        }
+    }
+
+    fn password() -> Secret {
+        Secret::from_string("synthetic stale claim password".into())
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        ctx: OpContext,
+        launcher: PathBuf,
+        package_id: PackageId,
+        layout: PackageLayout,
+    }
+
+    /// A protected synthetic folder with a mock engine that can mount.
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let engine = MockController::new();
+        engine.enable_fake_mount(true);
+        let source = root.join("share").join("Stale data");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), b"synthetic sample bytes").unwrap();
+        let ctx = OpContext {
+            engines: Arc::new(SharedMock(engine)),
+            journal: Journal::open(&root.join("app").join("journal")).unwrap(),
+            platform: Arc::new(FakePlatform::new(&root.join("app").join("mounts"))),
+            faults: Arc::new(NoFaults),
+            scan_policy: Default::default(),
+            device_label: None,
+        };
+        let outcome = protect_folder(
+            &ctx,
+            ProtectRequest {
+                source,
+                password: password(),
+                confirmation: password(),
+                original: OriginalPolicy::Delete,
+                display_stem: None,
+                acknowledged_quiescence: true,
+            },
+            &mut NoProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let layout = PackageLayout::new(outcome.launcher.parent().unwrap(), outcome.package_id);
+        Fixture { _tmp: tmp, ctx, launcher: outcome.launcher, package_id: outcome.package_id, layout }
+    }
+
+    impl Fixture {
+        fn unlock(&self) -> UnlockedSession {
+            unlock(
+                &self.ctx,
+                UnlockRequest {
+                    launcher: self.launcher.clone(),
+                    password: password(),
+                    mode: AccessMode::ReadWrite,
+                    open_file_manager: false,
+                },
+            )
+            .unwrap()
+        }
+
+        /// What a controller that died while the item was unlocked leaves behind: the
+        /// session's claim on the share, with nothing on this computer using it.
+        fn stale_session_claim(&self) -> ClaimStatus {
+            drop(self.unlock());
+            let claim = self.claim();
+            assert!(matches!(claim, ClaimStatus::Held(ref info) if info.purpose == ClaimPurpose::Session));
+            claim
+        }
+
+        fn claim(&self) -> ClaimStatus {
+            coordination::inspect(&self.layout.coordination_dir).unwrap()
+        }
+
+        fn request(&self, observed: &ClaimStatus) -> ClearClaimRequest {
+            ClearClaimRequest { launcher: self.launcher.clone(), observed: observed.clone(), confirmed: true }
+        }
+
+        fn clear(&self, observed: &ClaimStatus, local: &LocalUse) -> LwResult<ClearedClaim> {
+            clear_stale_claim(&self.ctx, self.request(observed), local)
+        }
+    }
+
+    fn nothing_local() -> LocalUse {
+        LocalUse::default()
+    }
+
+    #[test]
+    fn a_stale_session_claim_is_cleared_only_after_confirmation() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        // While the claim is there, the item can't be opened.
+        let busy = unlock(
+            &f.ctx,
+            UnlockRequest {
+                launcher: f.launcher.clone(),
+                password: password(),
+                mode: AccessMode::ReadWrite,
+                open_file_manager: false,
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(busy.code, ErrorCode::ItemBusy);
+
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert_eq!(report.claim, stale);
+        assert_eq!(report.display_name, "Stale data");
+        assert_eq!(report.package_id, f.package_id);
+
+        // Without the confirmation nothing is cleared.
+        let mut unconfirmed = f.request(&report.claim);
+        unconfirmed.confirmed = false;
+        let error = clear_stale_claim(&f.ctx, unconfirmed, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSelection, "{error}");
+        assert_eq!(f.claim(), stale);
+
+        let cleared = f.clear(&report.claim, &nothing_local()).unwrap();
+        assert!(cleared.cleared);
+        assert_eq!(cleared.report.claim, stale, "the report shows the claim that was cleared");
+        assert!(f.claim().is_free());
+        assert!(!f.layout.coordination_dir.join("claim").exists());
+
+        // The item opens again, and a second clear finds nothing to do.
+        let again = f.clear(&report.claim, &nothing_local()).unwrap();
+        assert!(!again.cleared, "the claim was already gone");
+        let session = f.unlock();
+        assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+        assert!(f.claim().is_free());
+    }
+
+    #[test]
+    fn a_claim_that_changed_since_it_was_shown_is_never_cleared() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        // Someone clears the stale claim elsewhere and another device unlocks the item.
+        coordination::clear_stale(&f.layout.coordination_dir, &stale).unwrap();
+        let other = coordination::acquire(
+            &f.layout.coordination_dir,
+            ClaimPurpose::Session,
+            ClaimIds { session_id: Some(SessionId::new_random()), operation_id: None },
+            Some("Other laptop"),
+        )
+        .unwrap();
+        let live = f.claim();
+        let error = f.clear(&stale, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert_eq!(f.claim(), live, "the other device's claim is untouched");
+        // Shown as free, but held now: also refused.
+        let error = f.clear(&ClaimStatus::Free, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert_eq!(f.claim(), live);
+        // The device label is shown to the user.
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(
+            matches!(report.claim, ClaimStatus::Held(ref info) if info.device_label.as_deref() == Some("Other laptop"))
+        );
+        coordination::release(other).unwrap();
+    }
+
+    #[test]
+    fn a_live_session_on_this_computer_is_refused() {
+        let f = fixture();
+        let session = f.unlock();
+        let held = f.claim();
+        let local = LocalUse {
+            sessions: vec![LocalSession { package_id: session.package_id, session_id: Some(session.session_id) }],
+            unexplained_mounts: Vec::new(),
+        };
+        let error = inspect_stale_claim(&f.ctx, &f.launcher, &local).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains("lock"), "{error}");
+        let error = f.clear(&held, &local).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert_eq!(f.claim(), held, "the live session keeps its claim");
+        session.verify_claim().unwrap();
+        // An unlock that is still running counts too.
+        let opening = LocalUse {
+            sessions: vec![LocalSession { package_id: session.package_id, session_id: None }],
+            unexplained_mounts: Vec::new(),
+        };
+        assert_eq!(f.clear(&held, &opening).unwrap_err().code, ErrorCode::ItemBusy);
+        assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+        assert!(f.claim().is_free());
+    }
+
+    #[test]
+    fn a_pending_operation_marker_is_refused() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        let operation = OperationId::new_random();
+        let marker = TxnMarker::new(operation, OperationKind::ChangePassword, "staged", Some(f.package_id)).unwrap();
+        coordination::write_txn_marker(&f.layout.coordination_dir, &marker).unwrap();
+        let error = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains("pending") && error.message.contains("recover"), "{error}");
+        assert!(error.message.contains(&operation.to_string()), "{error}");
+        let error = f.clear(&stale, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert_eq!(f.claim(), stale, "the claim stays for the operation's own recovery");
+        assert!(coordination::read_txn_marker(&f.layout.coordination_dir).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unfinished_operation_in_this_computers_journal_is_refused() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        let mut record =
+            JournalRecord::new(OperationId::new_random(), OperationKind::ChangePassword, "validated", &f.layout.parent)
+                .unwrap();
+        record.package_id = Some(f.package_id);
+        f.ctx.journal.begin(&record).unwrap();
+        let error = f.clear(&stale, &nothing_local()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains(&record.operation_id.to_string()), "{error}");
+        assert_eq!(f.claim(), stale);
+        // A record of another item doesn't matter.
+        f.ctx.journal.complete(record.operation_id).unwrap();
+        let mut other =
+            JournalRecord::new(OperationId::new_random(), OperationKind::Protect, "copying", &f.layout.parent).unwrap();
+        other.package_id = Some(PackageId::new_random());
+        f.ctx.journal.begin(&other).unwrap();
+        assert!(f.clear(&stale, &nothing_local()).unwrap().cleared);
+    }
+
+    #[test]
+    fn a_lockwell_drive_this_computer_cant_account_for_is_refused() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        let drive = if cfg!(windows) {
+            PathBuf::from(r"W:\")
+        } else {
+            PathBuf::from("/run/lockwell/mounts/x")
+        };
+        let local = LocalUse { sessions: Vec::new(), unexplained_mounts: vec![drive.clone()] };
+        let error = inspect_stale_claim(&f.ctx, &f.launcher, &local).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains(&drive.display().to_string()), "{error}");
+        let error = f.clear(&stale, &local).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert_eq!(f.claim(), stale);
+        // Once the drive is gone, the claim can be cleared.
+        assert!(f.clear(&stale, &nothing_local()).unwrap().cleared);
+    }
+
+    #[test]
+    fn a_free_item_has_nothing_to_clear() {
+        let f = fixture();
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(report.claim.is_free());
+        // A Lockwell drive elsewhere doesn't matter when there's nothing to clear.
+        let local = LocalUse { sessions: Vec::new(), unexplained_mounts: vec![PathBuf::from("W:\\")] };
+        assert!(inspect_stale_claim(&f.ctx, &f.launcher, &local).unwrap().claim.is_free());
+        let cleared = f.clear(&ClaimStatus::Free, &nothing_local()).unwrap();
+        assert!(!cleared.cleared);
+    }
+
+    #[test]
+    fn incomplete_and_unreadable_claims_can_be_cleared() {
+        let f = fixture();
+        let claim_dir = f.layout.coordination_dir.join("claim");
+        fs::create_dir_all(&claim_dir).unwrap();
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert_eq!(report.claim, ClaimStatus::Incomplete);
+        assert!(f.clear(&report.claim, &nothing_local()).unwrap().cleared);
+        assert!(f.claim().is_free());
+
+        fs::create_dir_all(&claim_dir).unwrap();
+        fs::write(claim_dir.join("claim.json"), b"{ not a claim").unwrap();
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(matches!(report.claim, ClaimStatus::Unreadable(_)), "{:?}", report.claim);
+        // The content changed after it was shown: refused.
+        fs::write(claim_dir.join("claim.json"), b"{ another broken claim").unwrap();
+        assert_eq!(f.clear(&report.claim, &nothing_local()).unwrap_err().code, ErrorCode::ItemBusy);
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert!(f.clear(&report.claim, &nothing_local()).unwrap().cleared);
+        assert!(f.claim().is_free());
+    }
+}

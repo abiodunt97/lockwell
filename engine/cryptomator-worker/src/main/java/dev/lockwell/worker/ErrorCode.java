@@ -1,0 +1,32 @@
+package dev.lockwell.worker;
+
+/**
+ * Error codes on the wire. The names match {@code lockwell_core::ErrorCode} exactly, plus
+ * {@link #PROTOCOL} for malformed requests (protocol section 3).
+ */
+public enum ErrorCode {
+    INVALID_SELECTION,
+    UNSUPPORTED_FS,
+    PATH_UNSAFE,
+    DESTINATION_EXISTS,
+    INSUFFICIENT_SPACE,
+    PERMISSION_DENIED,
+    NETWORK_UNAVAILABLE,
+    INVALID_DESCRIPTOR,
+    PAYLOAD_MISSING,
+    VAULT_ID_MISMATCH,
+    UNSUPPORTED_FORMAT,
+    DEPENDENCY_MISSING,
+    AUTH_FAILED_OR_KEY_METADATA_INVALID,
+    ITEM_BUSY,
+    SOURCE_CHANGED,
+    VERIFICATION_FAILED,
+    MOUNT_FAILED,
+    OPEN_HANDLES,
+    WRITE_OUTCOME_UNKNOWN,
+    PLAINTEXT_CLEANUP_INCOMPLETE,
+    RECOVERY_REQUIRED,
+    CANCELLED,
+    INTERNAL,
+    PROTOCOL
+}

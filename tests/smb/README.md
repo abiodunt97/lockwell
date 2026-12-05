@@ -1,0 +1,150 @@
+# SMB test share
+
+A disposable Samba share for testing Lockwell on network storage (plan sections 7.1
+and 14.2). It stands in for a NAS during development. It doesn't replace tests on the
+real UGREEN NAS, over LAN and over Tailscale, which the release gates require.
+
+**Synthetic data only.** Never copy real files to this share, and never point these
+steps at a share that holds real data.
+
+Status: the compose file passes `docker compose config`. The container and `smb.conf`
+haven't been started or checked with `testparm` yet. No Lockwell SMB test suite
+exists yet (see [../README.md](../README.md)).
+
+## Files
+
+| File | What it's for |
+| --- | --- |
+| `docker-compose.yml` | One Samba container (`dockurr/samba:4.23.10`), share data in a named volume. Listens on `127.0.0.1:1445` by default. |
+| `smb.conf` | NAS-like settings: SMB 2.1 to 3.1.1, macOS modules (`catia fruit streams_xattr`), DOS attributes, Samba link defaults. Recycle bin lines ready to switch on. |
+
+## Start and stop
+
+Needs Docker with Compose v2. Run from this folder.
+
+```sh
+export LOCKWELL_SMB_PASSWORD='pick-a-throwaway-password'
+docker compose up -d
+docker compose logs -f samba        # Ctrl+C to stop following
+docker compose down -v              # stop, then delete the share and all its data
+```
+
+PowerShell:
+
+```powershell
+$env:LOCKWELL_SMB_PASSWORD = 'pick-a-throwaway-password'
+docker compose up -d
+docker compose down -v
+```
+
+Settings, all optional except the password:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LOCKWELL_SMB_PASSWORD` | none, required | Password for the test account. Use a throwaway value. |
+| `LOCKWELL_SMB_USER` | `lockwelltest` | Test account name. |
+| `LOCKWELL_SMB_BIND` | `127.0.0.1` | Host address to listen on. Keep it local unless you're on an isolated test network. |
+| `LOCKWELL_SMB_PORT` | `1445` | Host port. Windows clients need `445` (see below). |
+
+The share is `lockwelltest`. Before relying on results, pin the image digest as described
+at the top of `docker-compose.yml`.
+
+## Mount it
+
+Each client mounts the share with its own OS tools. Lockwell never asks for SMB
+credentials (plan section 7.1). In every example below the password is typed at a
+prompt, so it doesn't end up in shell history or in a process list.
+
+### Windows (`net use`)
+
+The Windows SMB client connects on port 445, and Docker Desktop on Windows can't
+publish port 445 because Windows already uses it. So run the container on a separate
+Linux test host (or VM) on an isolated network:
+
+```sh
+# on the Linux test host
+LOCKWELL_SMB_BIND=192.0.2.10 LOCKWELL_SMB_PORT=445 docker compose up -d
+```
+
+Then on Windows:
+
+```bat
+net use T: \\192.0.2.10\lockwelltest /user:lockwelltest * /persistent:no
+```
+
+The `*` makes `net use` prompt for the password. Test both forms the plan names: the
+drive letter (`T:\`) and the UNC path (`\\192.0.2.10\lockwelltest`). Disconnect with:
+
+```bat
+net use T: /delete
+```
+
+Windows 11 24H2 and Windows Server 2025 can also connect to another port
+(`net use T: \\host\lockwelltest /TCPPORT:1445 ...`). Check that your build supports it
+before relying on it.
+
+### Linux (`mount -t cifs`)
+
+Needs `cifs-utils` and root for the mount itself.
+
+```sh
+sudo mkdir -p /mnt/lockwelltest
+sudo mount -t cifs //127.0.0.1/lockwelltest /mnt/lockwelltest \
+  -o port=1445,username=lockwelltest,vers=3.1.1,uid="$(id -u)",gid="$(id -g)",file_mode=0644,dir_mode=0755
+# mount.cifs prompts for the password
+sudo umount /mnt/lockwelltest
+```
+
+This is the kernel CIFS mount the plan sets as the Linux baseline. GVfs `smb://` paths
+aren't filesystem paths and aren't supported in v1.
+
+### macOS (`mount_smbfs`)
+
+```sh
+mkdir -p ~/mnt/lockwelltest
+mount_smbfs //lockwelltest@127.0.0.1:1445/lockwelltest ~/mnt/lockwelltest
+# mount_smbfs prompts for the password
+umount ~/mnt/lockwelltest
+```
+
+The plan's baseline on macOS is a share under `/Volumes`. For that, use Finder, Go,
+Connect to Server, `smb://lockwelltest@127.0.0.1:1445/lockwelltest`.
+
+## Check the share with a fixture
+
+This works today and needs nothing from Lockwell. It checks that Unicode names (NFC
+and NFD), long names, deep trees, timestamps and large files survive the share.
+
+```sh
+python scripts/make_fixtures.py --out /mnt/lockwelltest/fx-small --profile small --seed 1
+python scripts/make_fixtures.py --verify /mnt/lockwelltest/fx-small/tree /mnt/lockwelltest/fx-small/manifest.json
+```
+
+On Windows use `T:\fx-small` instead. Add `--check-readonly` to check that the
+read-only flag survives. Any difference it reports is a fact about this server and
+client pair. Write it down here before testing Lockwell on top of it.
+
+## Known behaviours to test against
+
+- **Server-side links are invisible.** With `follow symlinks = yes` (Samba default) a
+  symlink created on the server looks like a normal file or folder to every client.
+  Client-side no-follow checks can't catch it. Hostile-input tests (AC-17) must cover
+  this case and document it.
+- **Case-insensitive names.** `case sensitive = auto` makes names that differ only by
+  case collide for Windows and macOS clients.
+- **Normalization.** macOS clients may send NFD names and Windows clients NFC. The
+  server stores whatever bytes it gets. `--verify --names nfc` shows whether a
+  difference is only normalization.
+- **Recycle bin.** With the recycle lines switched on, deleted plaintext stays on the
+  server. AC-02 needs this documented, not hidden.
+- **Disconnects.** `docker compose pause samba` and `docker compose unpause samba`
+  simulate a network drop without losing server state. `docker compose restart samba`
+  drops all sessions and open handles.
+
+## Planned SMB suite
+
+Planned, not started: the Rust SMB tests will read the path of a writable folder on a
+mounted test share from an environment variable (proposed name `LOCKWELL_SMB_DIR`) and
+skip when it isn't set. They'll cover exclusive create, no-replace rename, flush, and
+enumeration semantics (plan section 7.1), coordination claims from 2 clients
+(section 7.2), and the fault cases in [../fault-injection/README.md](../fault-injection/README.md).

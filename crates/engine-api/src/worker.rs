@@ -1,0 +1,1321 @@
+//! [`WorkerEngine`]: the real [`VaultEngine`], backed by the Java worker process
+//! (`docs/engine-worker-protocol.md` section 1).
+//!
+//! * The worker is started with an argument array, never a shell string. Paths and
+//!   passwords travel only on stdin.
+//! * stdout is read by a thread inside [`ProtocolClient`]. stderr is drained by another
+//!   thread into a 64 KiB ring buffer that is only exposed through
+//!   [`WorkerEngine::stderr_tail`], never copied into errors or logs.
+//! * The worker is never killed while a mount may be active. Dropping the engine closes
+//!   stdin, so the worker closes its vaults, retries graceful unmounts and exits by itself.
+
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lockwell_core::layout::ENGINE_CRYPTOMATOR_V8;
+use lockwell_core::{
+    AccessMode, CancelToken, EngineVaultId, ErrorCode, LwError, LwResult, OperationId, Progress, ProgressPhase,
+    ProgressSink, Secret,
+};
+use serde::de::DeserializeOwned;
+
+use crate::client::{ClientState, ClientTimings, ProtocolClient};
+use crate::engine::{
+    CloseReport, EngineCapabilities, EngineInfo, MountInfo, MountTarget, TreeEntry, TreeEntryKind, TreeSummary,
+    VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password, check_portable_vault_path,
+    check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
+};
+use crate::protocol::{
+    AuthenticateResult, EmptyResult, EntryEvent, Event, HelloResult, InitializeResult, InnerStr, MountResult,
+    PROTOCOL_VERSION, ReadMetadataResult, RequestOp, RewrapFinishResult, SecretStr, TreeResult, UnmountResult,
+    UnmountStatus, WireEntryKind, is_valid_handle, is_valid_vault_path, parse_sha256_hex,
+};
+
+/// Size of the stderr ring buffer.
+pub const STDERR_RING_BYTES: usize = 64 * 1024;
+/// How long `Drop` waits for the worker to exit after closing its stdin.
+pub const DROP_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// How long `shutdown` waits for the worker to exit after it answered.
+const SHUTDOWN_EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait for an exit status after the worker's stdout closed.
+const EXIT_STATUS_WAIT: Duration = Duration::from_secs(2);
+
+/// Environment variables that could inject options or agents into the JVM. They are
+/// removed from the worker's environment.
+const JVM_INJECTION_ENV: [&str; 5] =
+    ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "JAVA_OPTIONS"];
+
+/// Windows `CREATE_NO_WINDOW` process creation flag.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// How to start the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerConfig {
+    /// The Java launcher (`java` or `java.exe`) of the bundled runtime.
+    pub java: PathBuf,
+    /// `lockwell-worker.jar`.
+    pub jar: PathBuf,
+    /// Private per-user directory for JVM crash files (`hs_err_<pid>.log` and the JIT replay
+    /// file `replay_pid<pid>.log`).
+    pub error_dir: PathBuf,
+    /// Time without any output from the worker before the running request is cancelled.
+    pub op_inactivity_timeout: Duration,
+    /// Time the worker gets to answer its first `hello` after it was started. A worker that
+    /// hasn't answered by then is killed and the start fails with `DEPENDENCY_MISSING`.
+    pub start_timeout: Duration,
+}
+
+impl WorkerConfig {
+    pub const ENV_JAVA: &'static str = "LOCKWELL_JAVA";
+    pub const ENV_WORKER_JAR: &'static str = "LOCKWELL_WORKER_JAR";
+    pub const JAR_FILE_NAME: &'static str = "lockwell-worker.jar";
+    pub const DEFAULT_OP_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(300);
+    pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+    pub fn new(java: impl Into<PathBuf>, jar: impl Into<PathBuf>, error_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            java: java.into(),
+            jar: jar.into(),
+            error_dir: error_dir.into(),
+            op_inactivity_timeout: Self::DEFAULT_OP_INACTIVITY_TIMEOUT,
+            start_timeout: Self::DEFAULT_START_TIMEOUT,
+        }
+    }
+
+    /// Find the runtime and the worker jar: `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR`
+    /// first, then `<exe dir>/runtime/bin/java(.exe)` and
+    /// `<exe dir>/engine/lockwell-worker.jar`. `DEPENDENCY_MISSING` if a file
+    /// isn't there. A variable that is set must name an existing absolute file: there is no
+    /// silent fallback.
+    pub fn discover(error_dir: impl Into<PathBuf>) -> LwResult<Self> {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        Self::discover_from(
+            std::env::var_os(Self::ENV_JAVA),
+            std::env::var_os(Self::ENV_WORKER_JAR),
+            exe_dir.as_deref(),
+            error_dir.into(),
+        )
+    }
+
+    fn discover_from(
+        env_java: Option<OsString>,
+        env_jar: Option<OsString>,
+        exe_dir: Option<&Path>,
+        error_dir: PathBuf,
+    ) -> LwResult<Self> {
+        let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+        let java = pick_file(
+            env_java,
+            Self::ENV_JAVA,
+            exe_dir.map(|d| d.join("runtime").join("bin").join(java_name)),
+            "the bundled Java runtime",
+        )?;
+        let jar = pick_file(
+            env_jar,
+            Self::ENV_WORKER_JAR,
+            exe_dir.map(|d| d.join("engine").join(Self::JAR_FILE_NAME)),
+            "the engine worker",
+        )?;
+        Ok(Self::new(java, jar, error_dir))
+    }
+
+    /// The exact JVM argument array: the hardening flags from protocol section 1, then
+    /// `-jar <jar>`. Nothing else.
+    ///
+    /// The JVM writes its own output to stdout by default: unified logging warnings and errors
+    /// (`-Xlog` starts as `all=warning:stdout`) and other VM messages such as crash banners.
+    /// stdout is the protocol channel, so one such line would break the protocol and stop the
+    /// worker, also while it serves a mount. `-XX:+DisplayVMOutputToStderr`, `-Xlog:disable` and
+    /// `-Xlog:all=warning:stderr` send all of it to stderr.
+    pub fn jvm_args(&self) -> LwResult<Vec<OsString>> {
+        let dir = absolute_utf8(&self.error_dir, "worker error directory")
+            .map_err(|e| LwError::new(ErrorCode::DependencyMissing, e.message))?;
+        // The JVM expands %p in ErrorFile and ReplayDataFile. A literal % must be written as %%.
+        let escaped_dir = dir.replace('%', "%%");
+        let error_file = Path::new(&escaped_dir).join("hs_err_%p.log");
+        let mut error_arg = OsString::from("-XX:ErrorFile=");
+        error_arg.push(error_file.as_os_str());
+        // A JIT compiler crash writes a replay file as well (DumpReplayDataOnError is on by
+        // default), into the working directory or else the temp directory, which is shared on
+        // Linux. It belongs in the private directory with the crash log.
+        let replay_file = Path::new(&escaped_dir).join("replay_pid%p.log");
+        let mut replay_arg = OsString::from("-XX:ReplayDataFile=");
+        replay_arg.push(replay_file.as_os_str());
+        let mut args: Vec<OsString> = vec![
+            "-XX:+DisableAttachMechanism".into(),
+            "-XX:-CreateCoredumpOnCrash".into(),
+            "-XX:+DisplayVMOutputToStderr".into(),
+            "-Xlog:disable".into(),
+            "-Xlog:all=warning:stderr".into(),
+            error_arg,
+            replay_arg,
+            "-Xmx512m".into(),
+            "-Xss2m".into(),
+            "-XX:+UseSerialGC".into(),
+            "--enable-native-access=ALL-UNNAMED".into(),
+            "-Dfile.encoding=UTF-8".into(),
+            "-Dstdout.encoding=UTF-8".into(),
+            "-jar".into(),
+        ];
+        args.push(self.jar.clone().into_os_string());
+        Ok(args)
+    }
+}
+
+fn pick_file(env_value: Option<OsString>, env_name: &str, bundled: Option<PathBuf>, what: &str) -> LwResult<PathBuf> {
+    if let Some(value) = env_value.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_absolute() && path.is_file() {
+            return Ok(path);
+        }
+        return Err(LwError::new(
+            ErrorCode::DependencyMissing,
+            format!("{env_name} is set but doesn't name an existing absolute file"),
+        ));
+    }
+    match bundled {
+        Some(path) if path.is_file() => Ok(path),
+        _ => Err(LwError::new(ErrorCode::DependencyMissing, format!("{what} wasn't found next to Lockwell"))),
+    }
+}
+
+/// Windows `java.exe` reads its own location and its arguments in the ANSI code page
+/// (protocol section 1). From a runtime folder with a character outside that code page it
+/// stops with "could not find java.dll", and such a jar path gives "Unable to access
+/// jarfile". Refuse both paths before starting, with a message that says what to do.
+///
+/// The crash file directory is passed as an argument too, but it isn't checked: the JVM
+/// starts anyway and only falls back to another place for its crash files (protocol
+/// section 1).
+#[cfg(windows)]
+fn check_launch_paths(config: &WorkerConfig) -> LwResult<()> {
+    let code_page = ansi::active_code_page();
+    for (path, what) in [(&config.java, "Java runtime"), (&config.jar, "engine worker")] {
+        if !ansi::fits_code_page(code_page, path.as_os_str()) {
+            return Err(LwError::new(
+                ErrorCode::DependencyMissing,
+                format!(
+                    "the {what} is in a folder whose path has characters outside the Windows ANSI code page \
+                     ({code_page}), and Java can't start from there. Install it in a folder whose path uses only \
+                     ASCII characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_launch_paths(_config: &WorkerConfig) -> LwResult<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+mod ansi {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Globalization::{
+        CP_UTF8, GetACP, WC_ERR_INVALID_CHARS, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+    };
+
+    /// The active ANSI code page of this process (`GetACP`).
+    pub(super) fn active_code_page() -> u32 {
+        // SAFETY: GetACP takes no arguments and only reads process state.
+        unsafe { GetACP() }
+    }
+
+    /// True when every character of `text` has an exact equivalent in `code_page`. No
+    /// best-fit mapping counts (it would turn `Ａ` into `A` and name another path), and
+    /// neither does a lone surrogate.
+    pub(super) fn fits_code_page(code_page: u32, text: &OsStr) -> bool {
+        let wide: Vec<u16> = text.encode_wide().collect();
+        if wide.is_empty() {
+            return true;
+        }
+        let Ok(wide_len) = i32::try_from(wide.len()) else {
+            return false;
+        };
+        // UTF-8 can't use a default character: only invalid UTF-16 can fail, and
+        // WC_ERR_INVALID_CHARS makes it fail instead of writing U+FFFD.
+        let utf8 = code_page == CP_UTF8;
+        let flags = if utf8 {
+            WC_ERR_INVALID_CHARS
+        } else {
+            WC_NO_BEST_FIT_CHARS
+        };
+        let mut used_default = 0;
+        let used_default_ptr = if utf8 {
+            std::ptr::null_mut()
+        } else {
+            &raw mut used_default
+        };
+        // SAFETY: `wide` holds `wide_len` UTF-16 units. A null output buffer with size 0
+        // asks for the needed size. The default character pointer may be null, and
+        // `used_default_ptr` is null or points at a live BOOL.
+        let needed = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                flags,
+                wide.as_ptr(),
+                wide_len,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                used_default_ptr,
+            )
+        };
+        let Ok(size) = usize::try_from(needed) else {
+            return false;
+        };
+        if size == 0 {
+            return false;
+        }
+        let mut out = vec![0u8; size];
+        used_default = 0;
+        // SAFETY: as above, and `out` is writable for `needed` bytes.
+        let written = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                flags,
+                wide.as_ptr(),
+                wide_len,
+                out.as_mut_ptr(),
+                needed,
+                std::ptr::null(),
+                used_default_ptr,
+            )
+        };
+        written == needed && used_default == 0
+    }
+}
+
+/// Make sure the crash file directory exists and is a real directory, not a link.
+fn prepare_error_dir(dir: &Path) -> LwResult<()> {
+    if !dir.is_absolute() {
+        return Err(LwError::new(ErrorCode::DependencyMissing, "worker error directory must be an absolute path"));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => Ok(()),
+        Ok(_) => Err(LwError::new(ErrorCode::PathUnsafe, "worker error directory isn't a real directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "creating the worker error directory", &e))
+        }
+        Err(e) => Err(LwError::from_io(ErrorCode::PermissionDenied, "checking the worker error directory", &e)),
+    }
+}
+
+/// True for a symbolic link, and on Windows for anything with a reparse point (junctions,
+/// mount points, cloud placeholders), judged from no-follow metadata.
+pub(crate) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || has_reparse_attribute(meta)
+}
+
+#[cfg(windows)]
+fn has_reparse_attribute(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn has_reparse_attribute(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Bounded copy of the worker's most recent stderr output.
+#[derive(Default)]
+struct StderrRing {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl StderrRing {
+    fn push(&mut self, data: &[u8]) {
+        self.bytes.extend(data);
+        if self.bytes.len() > STDERR_RING_BYTES {
+            let excess = self.bytes.len() - STDERR_RING_BYTES;
+            self.bytes.drain(..excess);
+            self.truncated = true;
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn drain_stderr(mut stderr: ChildStderr, ring: Arc<Mutex<StderrRing>>) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => lock(&ring).push(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn wait_for_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => return None,
+        }
+    }
+}
+
+/// Which entries a tree operation may report.
+#[derive(Clone, Copy)]
+struct EntryRules {
+    hash_required: bool,
+    links_allowed: bool,
+}
+
+fn violation(why: &str) -> LwError {
+    LwError::internal(format!("engine protocol violation: {why}"))
+}
+
+/// Validate one `entry` event and turn it into a [`TreeEntry`]. Messages never include the
+/// path, which is a decrypted name.
+fn convert_entry(e: EntryEvent, rules: EntryRules) -> LwResult<TreeEntry> {
+    if !is_valid_vault_path(&e.path) {
+        return Err(violation("entry path breaks the protocol path rules"));
+    }
+    let sha256 = match e.sha256.as_deref() {
+        Some(text) => {
+            Some(parse_sha256_hex(text).ok_or_else(|| violation("entry hash isn't 64 lowercase hex digits"))?)
+        }
+        None => None,
+    };
+    let kind = match e.kind {
+        WireEntryKind::File => {
+            if rules.hash_required && sha256.is_none() {
+                return Err(violation("file entry has no hash"));
+            }
+            TreeEntryKind::File
+        }
+        WireEntryKind::Dir => TreeEntryKind::Dir,
+        WireEntryKind::Symlink => {
+            if !rules.links_allowed {
+                return Err(violation("link reported by an operation that refuses links"));
+            }
+            TreeEntryKind::Symlink
+        }
+    };
+    if kind != TreeEntryKind::File && sha256.is_some() {
+        return Err(violation("hash reported for something that isn't a file"));
+    }
+    let size = if kind == TreeEntryKind::Dir {
+        0
+    } else {
+        e.size
+    };
+    Ok(TreeEntry { path: e.path, kind, size, mtime_ms: e.mtime_ms, sha256 })
+}
+
+fn reject_events(_: Event) -> LwResult<()> {
+    Err(violation("event sent for an operation that has no events"))
+}
+
+/// The real engine: one Java worker process.
+pub struct WorkerEngine {
+    child: Child,
+    client: ProtocolClient<ChildStdin>,
+    stderr: Arc<Mutex<StderrRing>>,
+    instance: u64,
+    info: EngineInfo,
+    /// Handles that are mounted or may be (a mount request that didn't answer cleanly).
+    mounted: HashSet<String>,
+    /// The worker said it couldn't remove a mount (shutdown answered `OPEN_HANDLES`).
+    mount_uncertain: bool,
+    /// Shutdown completed: the process is gone and `Drop` has nothing to do.
+    finished: bool,
+}
+
+impl WorkerEngine {
+    /// Start a worker with the default timings and check `hello`. `DEPENDENCY_MISSING` if
+    /// the runtime or jar can't be started, or if the worker doesn't answer the first
+    /// `hello` within `config.start_timeout` (it's killed then). `UNSUPPORTED_FORMAT` if the
+    /// worker speaks another protocol version or serves another vault format than
+    /// `cryptomator-v8`.
+    pub fn spawn(config: &WorkerConfig) -> LwResult<Self> {
+        Self::spawn_with_timings(config, ClientTimings::with_inactivity_timeout(config.op_inactivity_timeout))
+    }
+
+    /// Like [`WorkerEngine::spawn`] with explicit timings for requests
+    /// (`config.op_inactivity_timeout` is ignored, `config.start_timeout` still bounds the
+    /// first `hello`). Meant for tests and tuning.
+    pub fn spawn_with_timings(config: &WorkerConfig, timings: ClientTimings) -> LwResult<Self> {
+        check_launch_paths(config)?;
+        prepare_error_dir(&config.error_dir)?;
+        let args = config.jvm_args()?;
+        let mut cmd = Command::new(&config.java);
+        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for name in JVM_INJECTION_ENV {
+            cmd.env_remove(name);
+        }
+        if let Some(dir) = config.jar.parent().filter(|d| d.is_absolute() && d.is_dir()) {
+            cmd.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| LwError::from_io(ErrorCode::DependencyMissing, "starting the engine worker", &e))?;
+
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LwError::internal("engine worker pipes weren't created"));
+        };
+
+        let ring = Arc::new(Mutex::new(StderrRing::default()));
+        let ring_for_thread = Arc::clone(&ring);
+        let stderr_thread = thread::Builder::new()
+            .name("lockwell-engine-stderr".into())
+            .spawn(move || drain_stderr(stderr, ring_for_thread));
+        let client = match stderr_thread {
+            Ok(_) => ProtocolClient::new(BufReader::with_capacity(64 * 1024, stdout), stdin, timings),
+            Err(e) => Err(LwError::from_io(ErrorCode::Internal, "starting the engine stderr thread", &e)),
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+
+        let mut engine = WorkerEngine {
+            child,
+            client,
+            stderr: ring,
+            instance: next_engine_instance(),
+            info: EngineInfo {
+                protocol_version: 0,
+                engine: String::new(),
+                engine_version: String::new(),
+                runtime_version: String::new(),
+                capabilities: EngineCapabilities::default(),
+            },
+            mounted: HashSet::new(),
+            mount_uncertain: false,
+            finished: false,
+        };
+        match engine.hello_inner(Some(config.start_timeout)) {
+            Ok(info) => {
+                engine.info = info;
+                Ok(engine)
+            }
+            // Dropping the engine closes stdin, then waits and kills (no mount can exist).
+            Err(e) if e.code == ErrorCode::UnsupportedFormat => Err(e),
+            // `run` has killed the worker already: no mount can exist yet.
+            Err(_) if engine.client.state() == ClientState::Unresponsive => Err(LwError::new(
+                ErrorCode::DependencyMissing,
+                format!(
+                    "the engine worker didn't answer within {} seconds of starting and was stopped",
+                    config.start_timeout.as_secs_f64()
+                ),
+            )),
+            Err(e) => Err(LwError::new(
+                ErrorCode::DependencyMissing,
+                format!("the engine worker didn't start correctly ({})", e.code),
+            )),
+        }
+    }
+
+    /// Identity and capabilities from the last `hello`.
+    pub fn info(&self) -> &EngineInfo {
+        &self.info
+    }
+
+    /// The most recent worker stderr output (at most 64 KiB), for diagnostics shown on
+    /// explicit request only. Don't write it to shared storage.
+    pub fn stderr_tail(&self) -> String {
+        let ring = lock(&self.stderr);
+        let bytes: Vec<u8> = ring.bytes.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The worker's process ID.
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn client_state(&self) -> ClientState {
+        self.client.state()
+    }
+
+    /// True while a mount exists or may exist. The worker is never killed in that state.
+    pub fn mount_possibly_active(&self) -> bool {
+        !self.mounted.is_empty() || self.mount_uncertain
+    }
+
+    /// Send `hello` and check the answer. With `limit`, the answer must arrive within that
+    /// time in total (the first `hello` after a start). Otherwise the normal timings apply.
+    fn hello_inner(&mut self, limit: Option<Duration>) -> LwResult<EngineInfo> {
+        let answer = match limit {
+            Some(limit) => self.client.call_within(RequestOp::Hello, limit, &mut reject_events),
+            None => self.client.call(RequestOp::Hello, None, &mut reject_events),
+        };
+        let hello: HelloResult = answer.map_err(|e| self.after_failure(e))?;
+        if hello.protocol_version != PROTOCOL_VERSION {
+            return Err(LwError::new(
+                ErrorCode::UnsupportedFormat,
+                format!(
+                    "engine worker speaks protocol version {}, expected {PROTOCOL_VERSION}",
+                    hello.protocol_version
+                ),
+            ));
+        }
+        // Descriptors only name this format, and the recovery runbook depends on it. A worker
+        // for another format (a wrong jar) must never create or open a vault.
+        if hello.engine != ENGINE_CRYPTOMATOR_V8 {
+            return Err(LwError::new(
+                ErrorCode::UnsupportedFormat,
+                format!("engine worker serves another vault format, expected {ENGINE_CRYPTOMATOR_V8}"),
+            ));
+        }
+        let c = hello.capabilities;
+        Ok(EngineInfo {
+            protocol_version: hello.protocol_version,
+            engine: hello.engine,
+            engine_version: hello.engine_version,
+            runtime_version: hello.java_version,
+            capabilities: EngineCapabilities {
+                initialize: c.initialize,
+                authenticate: c.authenticate,
+                import_tree: c.import_tree,
+                list_tree: c.list_tree,
+                export_tree: c.export_tree,
+                rewrap: c.rewrap,
+                import_file: c.import_file,
+                export_file: c.export_file,
+                metadata: c.metadata,
+                mount_root: c.mount_root,
+                mount: c.mount,
+                mount_providers: c.mount_providers,
+            },
+        })
+    }
+
+    /// Send one request. On failure, apply the process rules for the client's new state.
+    fn run<T: DeserializeOwned>(
+        &mut self,
+        op: RequestOp<'_>,
+        cancel: Option<&CancelToken>,
+        on_event: &mut dyn FnMut(Event) -> LwResult<()>,
+    ) -> LwResult<T> {
+        match self.client.call(op, cancel, on_event) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(self.after_failure(e)),
+        }
+    }
+
+    fn after_failure(&mut self, err: LwError) -> LwError {
+        match self.client.state() {
+            ClientState::Ready => err,
+            ClientState::Broken | ClientState::Unresponsive => {
+                self.client.close_writer();
+                if !self.mount_possibly_active() {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+                err
+            }
+            ClientState::Exited => match wait_for_exit(&mut self.child, EXIT_STATUS_WAIT) {
+                Some(status) => LwError::new(err.code, format!("{} (worker {status})", err.message)),
+                None => {
+                    if !self.mount_possibly_active() {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                    }
+                    err
+                }
+            },
+        }
+    }
+
+    /// The client found a contract breach outside the framing layer. Stop trusting the
+    /// worker and return the error.
+    fn fail_contract(&mut self, why: &str) -> LwError {
+        self.client.mark_broken();
+        self.after_failure(violation(why))
+    }
+
+    fn require(&self, supported: bool, what: &str) -> LwResult<()> {
+        if supported {
+            Ok(())
+        } else {
+            Err(LwError::new(
+                ErrorCode::DependencyMissing,
+                format!("the engine doesn't support {what} on this machine"),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree_op(
+        &mut self,
+        op: RequestOp<'_>,
+        phase: ProgressPhase,
+        rules: EntryRules,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        let mut seen = TreeSummary::default();
+        let result: TreeResult = {
+            let mut handler = |event: Event| -> LwResult<()> {
+                match event {
+                    Event::Progress(p) => {
+                        progress.report(Progress {
+                            phase,
+                            files_done: p.files_done,
+                            files_total: p.files_total,
+                            bytes_done: p.bytes_done,
+                            bytes_total: p.bytes_total,
+                        });
+                        Ok(())
+                    }
+                    Event::Entry(e) => {
+                        let entry = convert_entry(e, rules)?;
+                        match entry.kind {
+                            TreeEntryKind::File => {
+                                seen.files += 1;
+                                seen.bytes = seen
+                                    .bytes
+                                    .checked_add(entry.size)
+                                    .ok_or_else(|| violation("file sizes overflow"))?;
+                            }
+                            TreeEntryKind::Dir => seen.dirs += 1,
+                            TreeEntryKind::Symlink => {}
+                        }
+                        on_entry(entry);
+                        Ok(())
+                    }
+                }
+            };
+            self.run(op, Some(cancel), &mut handler)?
+        };
+        if result.files != seen.files || result.dirs != seen.dirs || result.bytes != seen.bytes {
+            return Err(self.fail_contract("tree summary doesn't match the entries reported"));
+        }
+        Ok(seen)
+    }
+
+    /// Run `importFile` or `exportFile`: exactly one file entry, for `expected_path`, with a
+    /// hash, and a summary of 1 file of that size.
+    fn file_op(
+        &mut self,
+        op: RequestOp<'_>,
+        phase: ProgressPhase,
+        expected_path: &str,
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeEntry> {
+        let rules = EntryRules { hash_required: true, links_allowed: false };
+        let mut found: Option<TreeEntry> = None;
+        let result: TreeResult = {
+            let mut handler = |event: Event| -> LwResult<()> {
+                match event {
+                    Event::Progress(p) => {
+                        progress.report(Progress {
+                            phase,
+                            files_done: p.files_done,
+                            files_total: p.files_total,
+                            bytes_done: p.bytes_done,
+                            bytes_total: p.bytes_total,
+                        });
+                        Ok(())
+                    }
+                    Event::Entry(e) => {
+                        let entry = convert_entry(e, rules)?;
+                        if found.is_some() {
+                            return Err(violation("more than one entry for a single file"));
+                        }
+                        if entry.kind != TreeEntryKind::File || entry.path != expected_path {
+                            return Err(violation("the entry doesn't describe the requested file"));
+                        }
+                        found = Some(entry);
+                        Ok(())
+                    }
+                }
+            };
+            self.run(op, Some(cancel), &mut handler)?
+        };
+        match found {
+            Some(entry) if result.files == 1 && result.dirs == 0 && result.bytes == entry.size => Ok(entry),
+            Some(_) => Err(self.fail_contract("file summary doesn't match the entry reported")),
+            None => Err(self.fail_contract("no entry for the copied file")),
+        }
+    }
+
+    fn mount_inner(
+        &mut self,
+        vault: &VaultHandle,
+        target: &MountTarget,
+        mode: AccessMode,
+        volume_name: &str,
+        root: Option<&str>,
+    ) -> LwResult<MountInfo> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.mount, "mounting (no local mount provider is available)")?;
+        if root.is_some() {
+            self.require(self.info.capabilities.mount_root, "mounting a vault folder")?;
+        }
+        let mount_point = target.to_wire()?;
+        check_volume_name(volume_name)?;
+        if let Some(root) = root {
+            check_vault_path(root, "the mount root")?;
+        }
+        // A second mount of a mounted handle is refused here. If it reached the worker, its
+        // clean ITEM_BUSY answer must not make this engine forget the mount that exists.
+        if self.mounted.contains(vault.wire()) {
+            return Err(LwError::new(ErrorCode::ItemBusy, "the vault is already mounted"));
+        }
+        // Count the mount as possibly active before asking for it, so a stalled or broken
+        // request never leads to killing a worker that may be serving a mount.
+        self.mounted.insert(vault.wire().to_string());
+        let request = RequestOp::Mount {
+            handle: vault.wire(),
+            mount_point: &mount_point,
+            read_only: mode == AccessMode::ReadOnly,
+            volume_name,
+            root: root.map(InnerStr),
+        };
+        match self.run::<MountResult>(request, None, &mut reject_events) {
+            Ok(r) => Ok(MountInfo { mount_point: PathBuf::from(r.mount_point), provider: r.provider }),
+            Err(e) => {
+                if self.client.state() == ClientState::Ready && e.code != ErrorCode::ItemBusy {
+                    // A clean error answer: the worker says nothing was mounted. ITEM_BUSY
+                    // means the handle is mounted already, so it stays counted.
+                    self.mounted.remove(vault.wire());
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl VaultEngine for WorkerEngine {
+    fn hello(&mut self) -> LwResult<EngineInfo> {
+        let info = self.hello_inner(None)?;
+        self.info = info.clone();
+        Ok(info)
+    }
+
+    fn initialize(&mut self, vault_dir: &Path, password: &Secret) -> LwResult<EngineVaultId> {
+        self.require(self.info.capabilities.initialize, "creating vaults")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        check_password(password)?;
+        let r: InitializeResult =
+            self.run(RequestOp::Initialize { vault_dir, password: SecretStr(password) }, None, &mut reject_events)?;
+        Ok(r.engine_vault_id)
+    }
+
+    fn authenticate(&mut self, vault_dir: &Path, password: &Secret) -> LwResult<VaultHandle> {
+        self.require(self.info.capabilities.authenticate, "opening vaults")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        check_password(password)?;
+        let r: AuthenticateResult =
+            self.run(RequestOp::Authenticate { vault_dir, password: SecretStr(password) }, None, &mut reject_events)?;
+        if !is_valid_handle(&r.handle) {
+            return Err(self.fail_contract("handle isn't 32 lowercase hex digits"));
+        }
+        Ok(VaultHandle::new(r.handle, r.engine_vault_id, self.instance))
+    }
+
+    fn import_tree(
+        &mut self,
+        vault: &VaultHandle,
+        source_root: &Path,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.import_tree, "importing")?;
+        let source_root = absolute_utf8(source_root, "source folder")?;
+        let rules = EntryRules { hash_required: true, links_allowed: false };
+        self.tree_op(
+            RequestOp::ImportTree { handle: vault.wire(), source_root },
+            ProgressPhase::Encrypting,
+            rules,
+            on_entry,
+            progress,
+            cancel,
+        )
+    }
+
+    fn list_tree(
+        &mut self,
+        vault: &VaultHandle,
+        hashes: bool,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.list_tree, "listing")?;
+        let rules = EntryRules { hash_required: hashes, links_allowed: true };
+        let phase = if hashes {
+            ProgressPhase::Verifying
+        } else {
+            ProgressPhase::Enumerating
+        };
+        self.tree_op(RequestOp::ListTree { handle: vault.wire(), hashes }, phase, rules, on_entry, progress, cancel)
+    }
+
+    fn export_tree(
+        &mut self,
+        vault: &VaultHandle,
+        dest_root: &Path,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.export_tree, "exporting")?;
+        let dest_root = absolute_utf8(dest_root, "destination folder")?;
+        let rules = EntryRules { hash_required: true, links_allowed: false };
+        self.tree_op(
+            RequestOp::ExportTree { handle: vault.wire(), dest_root },
+            ProgressPhase::Decrypting,
+            rules,
+            on_entry,
+            progress,
+            cancel,
+        )
+    }
+
+    fn close(&mut self, vault: VaultHandle) -> LwResult<()> {
+        vault.check_owner(self.instance)?;
+        if self.mounted.contains(vault.wire()) {
+            return Err(LwError::new(ErrorCode::ItemBusy, "unmount the vault before closing it"));
+        }
+        let _: EmptyResult = self.run(RequestOp::Close { handle: vault.wire() }, None, &mut reject_events)?;
+        Ok(())
+    }
+
+    fn rewrap_stage(&mut self, vault_dir: &Path, op: OperationId, old: &Secret, new: &Secret) -> LwResult<()> {
+        self.require(self.info.capabilities.rewrap, "password changes")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        check_password(old)?;
+        check_password(new)?;
+        let request = RequestOp::RewrapStage {
+            vault_dir,
+            operation_id: op,
+            old_password: SecretStr(old),
+            new_password: SecretStr(new),
+        };
+        let _: EmptyResult = self.run(request, None, &mut reject_events)?;
+        Ok(())
+    }
+
+    fn rewrap_commit(&mut self, vault_dir: &Path, op: OperationId, new: &Secret) -> LwResult<()> {
+        self.require(self.info.capabilities.rewrap, "password changes")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        check_password(new)?;
+        let request = RequestOp::RewrapCommit { vault_dir, operation_id: op, new_password: SecretStr(new) };
+        let _: EmptyResult = self.run(request, None, &mut reject_events)?;
+        Ok(())
+    }
+
+    fn rewrap_finish(&mut self, vault_dir: &Path, op: OperationId, new: &Secret, old: &Secret) -> LwResult<bool> {
+        self.require(self.info.capabilities.rewrap, "password changes")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        check_password(new)?;
+        check_password(old)?;
+        let request = RequestOp::RewrapFinish {
+            vault_dir,
+            operation_id: op,
+            new_password: SecretStr(new),
+            old_password: SecretStr(old),
+        };
+        let r: RewrapFinishResult = self.run(request, None, &mut reject_events)?;
+        Ok(r.old_password_rejected)
+    }
+
+    fn rewrap_abort(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<()> {
+        self.require(self.info.capabilities.rewrap, "password changes")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        let _: EmptyResult =
+            self.run(RequestOp::RewrapAbort { vault_dir, operation_id: op }, None, &mut reject_events)?;
+        Ok(())
+    }
+
+    fn mount(
+        &mut self,
+        vault: &VaultHandle,
+        target: &MountTarget,
+        mode: AccessMode,
+        volume_name: &str,
+    ) -> LwResult<MountInfo> {
+        self.mount_inner(vault, target, mode, volume_name, None)
+    }
+
+    fn mount_with_root(
+        &mut self,
+        vault: &VaultHandle,
+        target: &MountTarget,
+        mode: AccessMode,
+        volume_name: &str,
+        root: Option<&str>,
+    ) -> LwResult<MountInfo> {
+        self.mount_inner(vault, target, mode, volume_name, root)
+    }
+
+    fn import_file(
+        &mut self,
+        vault: &VaultHandle,
+        source_file: &Path,
+        dest_path: &str,
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeEntry> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.import_file, "importing single files")?;
+        let source_file = absolute_utf8(source_file, "source file")?;
+        check_portable_vault_path(dest_path, "the destination path")?;
+        let request = RequestOp::ImportFile { handle: vault.wire(), source_file, dest_path: InnerStr(dest_path) };
+        self.file_op(request, ProgressPhase::Encrypting, dest_path, progress, cancel)
+    }
+
+    fn export_file(
+        &mut self,
+        vault: &VaultHandle,
+        src_path: &str,
+        dest_file: &Path,
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeEntry> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.export_file, "exporting single files")?;
+        check_vault_path(src_path, "the source path")?;
+        let dest_file = absolute_utf8(dest_file, "destination file")?;
+        let request = RequestOp::ExportFile { handle: vault.wire(), src_path: InnerStr(src_path), dest_file };
+        self.file_op(request, ProgressPhase::Decrypting, src_path, progress, cancel)
+    }
+
+    fn write_metadata(&mut self, vault: &VaultHandle, path: &str, json: &str) -> LwResult<()> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.metadata, "metadata")?;
+        check_metadata_path(path)?;
+        if let Some(problem) = metadata_json_problem(json) {
+            return Err(LwError::internal(format!("engine: metadata refused before sending: {problem}")));
+        }
+        let request = RequestOp::WriteMetadata { handle: vault.wire(), path: InnerStr(path), json: InnerStr(json) };
+        let _: EmptyResult = self.run(request, None, &mut reject_events)?;
+        Ok(())
+    }
+
+    fn read_metadata(&mut self, vault: &VaultHandle, path: &str) -> LwResult<Option<String>> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.metadata, "metadata")?;
+        check_metadata_path(path)?;
+        let r: ReadMetadataResult =
+            self.run(RequestOp::ReadMetadata { handle: vault.wire(), path: InnerStr(path) }, None, &mut reject_events)?;
+        match r.json {
+            // The worker checks the same rule, so this only fires if the two rules ever
+            // disagree. That's a damaged document from the caller's point of view, not a reason
+            // to stop trusting the worker.
+            Some(json) if metadata_json_problem(&json).is_some() => Err(LwError::new(
+                ErrorCode::UnsupportedFormat,
+                "engine: the metadata document isn't a valid JSON object",
+            )),
+            other => Ok(other),
+        }
+    }
+
+    fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
+        vault.check_owner(self.instance)?;
+        let r: UnmountResult = self.run(RequestOp::Unmount { handle: vault.wire() }, None, &mut reject_events)?;
+        let report = match r.status {
+            UnmountStatus::Clean => CloseReport::Clean,
+            UnmountStatus::OpenHandles => CloseReport::OpenHandles,
+            UnmountStatus::StorageUnavailable => CloseReport::StorageUnavailable,
+            UnmountStatus::Uncertain => CloseReport::Uncertain,
+        };
+        if report == CloseReport::Clean {
+            self.mounted.remove(vault.wire());
+        }
+        Ok(report)
+    }
+
+    fn shutdown(mut self: Box<Self>) -> LwResult<()> {
+        if self.client.state() != ClientState::Ready {
+            // Already broken, stalled or gone. Drop applies the kill rules.
+            if self.mount_possibly_active() {
+                return Err(LwError::new(
+                    ErrorCode::WriteOutcomeUnknown,
+                    "the engine stopped working while a mount may be active",
+                ));
+            }
+            return Ok(());
+        }
+        match self.run::<EmptyResult>(RequestOp::Shutdown, None, &mut reject_events) {
+            Ok(_) => {
+                self.mounted.clear();
+                self.mount_uncertain = false;
+                self.client.close_writer();
+                if wait_for_exit(&mut self.child, SHUTDOWN_EXIT_WAIT).is_none() {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+                self.finished = true;
+                Ok(())
+            }
+            Err(e) => {
+                if e.code == ErrorCode::OpenHandles {
+                    // The worker stays running and keeps retrying the unmount.
+                    self.mount_uncertain = true;
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for WorkerEngine {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.client.close_writer();
+        if wait_for_exit(&mut self.child, DROP_EXIT_WAIT).is_some() {
+            return;
+        }
+        if !self.mount_possibly_active() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        // With a mount possibly active the process is left running on purpose. It retries a
+        // graceful unmount every 10 seconds and exits by itself.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn discover_prefers_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let java = dir.path().join("custom-java");
+        let jar = dir.path().join("custom.jar");
+        touch(&java);
+        touch(&jar);
+        let exe_dir = dir.path().join("app");
+        let cfg = WorkerConfig::discover_from(
+            Some(java.clone().into_os_string()),
+            Some(jar.clone().into_os_string()),
+            Some(&exe_dir),
+            dir.path().join("err"),
+        )
+        .unwrap();
+        assert_eq!(cfg.java, java);
+        assert_eq!(cfg.jar, jar);
+        assert_eq!(cfg.op_inactivity_timeout, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn discover_falls_back_to_bundled_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("app");
+        let java = exe_dir.join("runtime").join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+        let jar = exe_dir.join("engine").join(WorkerConfig::JAR_FILE_NAME);
+        touch(&java);
+        touch(&jar);
+        let cfg =
+            WorkerConfig::discover_from(None, Some(OsString::new()), Some(&exe_dir), dir.path().join("err")).unwrap();
+        assert_eq!(cfg.java, java);
+        assert_eq!(cfg.jar, jar);
+    }
+
+    #[test]
+    fn discover_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("app");
+        let err = WorkerConfig::discover_from(None, None, Some(&exe_dir), dir.path().join("err")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DependencyMissing);
+        let err = WorkerConfig::discover_from(None, None, None, dir.path().join("err")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DependencyMissing);
+        // A set variable that points nowhere doesn't fall back to the bundled files.
+        let java = exe_dir.join("runtime").join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+        touch(&java);
+        let err = WorkerConfig::discover_from(
+            Some(dir.path().join("missing").into_os_string()),
+            None,
+            Some(&exe_dir),
+            dir.path().join("err"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DependencyMissing);
+        assert!(err.message.contains("LOCKWELL_JAVA"));
+        // Relative paths in the variables are refused.
+        let err =
+            WorkerConfig::discover_from(Some("java".into()), None, Some(&exe_dir), dir.path().join("err")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DependencyMissing);
+    }
+
+    #[test]
+    fn jvm_args_are_exactly_the_hardening_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let err_dir = dir.path().join("100% private");
+        let cfg = WorkerConfig::new(dir.path().join("java"), dir.path().join("w.jar"), &err_dir);
+        let args: Vec<String> = cfg.jvm_args().unwrap().into_iter().map(|a| a.into_string().unwrap()).collect();
+        let error_file = Path::new(&err_dir.to_str().unwrap().replace('%', "%%")).join("hs_err_%p.log");
+        let replay_file = Path::new(&err_dir.to_str().unwrap().replace('%', "%%")).join("replay_pid%p.log");
+        let expected = vec![
+            "-XX:+DisableAttachMechanism".to_string(),
+            "-XX:-CreateCoredumpOnCrash".to_string(),
+            "-XX:+DisplayVMOutputToStderr".to_string(),
+            "-Xlog:disable".to_string(),
+            "-Xlog:all=warning:stderr".to_string(),
+            format!("-XX:ErrorFile={}", error_file.display()),
+            // A JIT compiler crash also writes a replay file, by default into the working
+            // directory or the shared temp directory. It goes to the private directory too.
+            format!("-XX:ReplayDataFile={}", replay_file.display()),
+            "-Xmx512m".to_string(),
+            "-Xss2m".to_string(),
+            "-XX:+UseSerialGC".to_string(),
+            "--enable-native-access=ALL-UNNAMED".to_string(),
+            "-Dfile.encoding=UTF-8".to_string(),
+            "-Dstdout.encoding=UTF-8".to_string(),
+            "-jar".to_string(),
+            dir.path().join("w.jar").to_str().unwrap().to_string(),
+        ];
+        assert_eq!(args, expected);
+        assert!(args.iter().any(|a| a.starts_with("-XX:ErrorFile=") && a.contains("100%% private")));
+        // `-Xlog:disable` clears the default `all=warning:stdout` output, so it must come first.
+        let disable = args.iter().position(|a| a == "-Xlog:disable").unwrap();
+        let to_stderr = args.iter().position(|a| a == "-Xlog:all=warning:stderr").unwrap();
+        assert!(disable < to_stderr);
+        assert!(!args.iter().any(|a| a.contains("stdout") && a.starts_with("-Xlog")), "no JVM log goes to stdout");
+        let relative = WorkerConfig::new("java", "w.jar", "err");
+        assert_eq!(relative.jvm_args().unwrap_err().code, ErrorCode::DependencyMissing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn code_page_check_needs_an_exact_mapping() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStringExt;
+
+        use super::ansi::fits_code_page;
+        let fits = |cp: u32, s: &str| fits_code_page(cp, OsStr::new(s));
+        // Western European (1252).
+        assert!(fits(1252, r"C:\Program Files\Lockwell\runtime\bin\java.exe"));
+        assert!(fits(1252, r"C:\Users\Zoë\Café Müller\java.exe"));
+        assert!(fits(1252, ""));
+        assert!(!fits(1252, r"C:\Users\Łukasz\java.exe"), "Ł isn't in 1252");
+        assert!(!fits(1252, r"C:\データ\java.exe"));
+        assert!(!fits(1252, "C:\\Tresor \u{1F512}\\java.exe"));
+        // Best-fit mappings would name another path: fullwidth A becomes A, the Roman
+        // numeral twelve becomes XII.
+        assert!(!fits(1252, "C:\\\u{FF21}pps\\java.exe"));
+        assert!(!fits(1252, "C:\\Chapter \u{216B}\\java.exe"));
+        // Japanese (932).
+        assert!(fits(932, r"C:\データ\java.exe"));
+        assert!(!fits(932, "C:\\Tresor \u{1F512}\\java.exe"));
+        // UTF-8 (65001) takes every valid string, but not a lone surrogate.
+        assert!(fits(65001, "C:\\Tresor \u{1F512}\\\u{0141}ukasz"));
+        let lone = OsString::from_wide(&[u16::from(b'C'), 0xD800, u16::from(b'x')]);
+        assert!(!fits_code_page(65001, &lone));
+        assert!(!fits_code_page(1252, &lone));
+    }
+
+    #[test]
+    fn error_dir_is_created_and_links_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        prepare_error_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        prepare_error_dir(&nested).unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(prepare_error_dir(&file).unwrap_err().code, ErrorCode::PathUnsafe);
+        assert!(prepare_error_dir(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn stderr_ring_keeps_the_tail() {
+        let mut ring = StderrRing::default();
+        ring.push(&vec![b'a'; STDERR_RING_BYTES]);
+        assert!(!ring.truncated);
+        ring.push(b"tail");
+        assert!(ring.truncated);
+        assert_eq!(ring.bytes.len(), STDERR_RING_BYTES);
+        let v: Vec<u8> = ring.bytes.iter().copied().collect();
+        assert!(v.ends_with(b"aaaatail"));
+    }
+
+    #[test]
+    fn entry_validation() {
+        let hash = "0".repeat(64);
+        let file = |path: &str, sha: Option<&str>| EntryEvent {
+            path: path.into(),
+            kind: WireEntryKind::File,
+            size: 3,
+            mtime_ms: Some(5),
+            sha256: sha.map(str::to_string),
+        };
+        let strict = EntryRules { hash_required: true, links_allowed: false };
+        let lax = EntryRules { hash_required: false, links_allowed: true };
+        let ok = convert_entry(file("a/b", Some(&hash)), strict).unwrap();
+        assert_eq!(ok.kind, TreeEntryKind::File);
+        assert_eq!(ok.sha256, Some([0u8; 32]));
+        assert!(convert_entry(file("a/b", None), strict).is_err());
+        assert!(convert_entry(file("a/b", None), lax).is_ok());
+        assert!(convert_entry(file("../b", Some(&hash)), strict).is_err());
+        assert!(convert_entry(file("a/b", Some(&hash.to_uppercase().replace('0', "A"))), strict).is_err());
+        let link = EntryEvent { path: "l".into(), kind: WireEntryKind::Symlink, size: 0, mtime_ms: None, sha256: None };
+        assert!(convert_entry(link.clone(), strict).is_err());
+        assert_eq!(convert_entry(link, lax).unwrap().kind, TreeEntryKind::Symlink);
+        let dir_with_hash = EntryEvent {
+            path: "d".into(),
+            kind: WireEntryKind::Dir,
+            size: 9,
+            mtime_ms: None,
+            sha256: Some(hash.clone()),
+        };
+        assert!(convert_entry(dir_with_hash, lax).is_err());
+        let dir = EntryEvent { path: "d".into(), kind: WireEntryKind::Dir, size: 9, mtime_ms: None, sha256: None };
+        assert_eq!(convert_entry(dir, strict).unwrap().size, 0);
+        // Messages never repeat the (decrypted) path.
+        let err = convert_entry(file("secret-name/../x", Some(&hash)), strict).unwrap_err();
+        assert!(!err.message.contains("secret-name"));
+    }
+}

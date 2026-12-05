@@ -1,0 +1,941 @@
+//! Unlock into a mounted view and lock again (plan sections 6.3 and 6.4).
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use lockwell_coordinator::{self as coordination, ClaimIds, ClaimPurpose, ClaimStatus, HeldClaim, TxnMarker};
+use lockwell_core::secret::validate_existing_password;
+use lockwell_core::{AccessMode, EngineVaultId, ErrorCode, ItemKind, LwError, LwResult, PackageId, Secret, SessionId};
+use lockwell_descriptor::ResolvedPackage;
+use lockwell_engine_api::{CloseReport, FILE_CONTENT_DIR, MountTarget, TreeEntryKind, VaultEngine, VaultHandle};
+
+use crate::context::OpContext;
+use crate::item_meta::read_file_item;
+use crate::protect::authenticate;
+use crate::selection::check_directory_chain;
+
+/// The volume label every unlocked item is mounted with. The controller's stale claim check
+/// (`lockwell_controller::mounts`) tells Lockwell drives apart from other drives by it.
+pub const VOLUME_NAME: &str = "Lockwell";
+
+/// What a double-click needs to know before showing the password prompt. Read-only.
+#[derive(Debug, Clone)]
+pub struct ItemStatus {
+    pub launcher: PathBuf,
+    pub display_name: String,
+    pub kind: ItemKind,
+    pub package_id: PackageId,
+    pub engine_vault_id: EngineVaultId,
+    pub claim: ClaimStatus,
+    /// An incomplete operation from any client (shared marker).
+    pub pending_operation: Option<TxnMarker>,
+}
+
+/// Load and check a launcher without a password: descriptor, payload presence, claim and
+/// shared marker. Errors use the plan's codes (`INVALID_DESCRIPTOR`, `PAYLOAD_MISSING`,
+/// `PATH_UNSAFE`, `NETWORK_UNAVAILABLE`, ...).
+pub fn inspect_item(_ctx: &OpContext, launcher: &Path) -> LwResult<ItemStatus> {
+    let item = resolve_item(launcher)?;
+    Ok(ItemStatus {
+        launcher: item.launcher.path,
+        display_name: item.launcher.display_name,
+        kind: item.descriptor.kind,
+        package_id: item.descriptor.package_id,
+        engine_vault_id: item.descriptor.engine_vault_id,
+        claim: coordination::inspect(&item.layout.coordination_dir)?,
+        pending_operation: coordination::read_txn_marker(&item.layout.coordination_dir)?,
+    })
+}
+
+/// Plan 6.3 step 2: check that a local mount provider is available before anyone is asked
+/// for a password. Starts a worker, reads what it supports and stops it again. Nothing is
+/// authenticated or mounted. `DEPENDENCY_MISSING` when there's no provider, or the error
+/// that kept the worker from starting.
+pub fn check_mount_provider(ctx: &OpContext) -> LwResult<()> {
+    let mut engine = ctx.engines.spawn()?;
+    let info = engine.hello();
+    if let Err(error) = engine.shutdown() {
+        tracing::warn!(code = %error.code, "the engine didn't stop cleanly after the mount provider check");
+    }
+    if !info?.capabilities.mount {
+        return Err(no_mount_provider());
+    }
+    Ok(())
+}
+
+fn no_mount_provider() -> LwError {
+    LwError::new(ErrorCode::DependencyMissing, "no supported local mount provider is available")
+}
+
+pub(crate) fn resolve_item(launcher: &Path) -> LwResult<ResolvedPackage> {
+    let classified = lockwell_descriptor::classify(launcher)?;
+    check_directory_chain(&classified.parent)?;
+    lockwell_descriptor::load(&classified.path)
+}
+
+pub struct UnlockRequest {
+    pub launcher: PathBuf,
+    pub password: Secret,
+    pub mode: AccessMode,
+    /// Open the item once the mount is ready: a folder in the file manager, a protected file
+    /// with its default app (a program or script, or a file that isn't there, shows its
+    /// unlocked folder instead). False never starts anything (the CLI's `--no-launch`).
+    pub open_file_manager: bool,
+}
+
+/// A live unlock session. Owns the worker, the vault handle, the claim and the mount
+/// location. Dropping it without [`lock`] leaves the claim in place on purpose (a crash
+/// must not release it). The controller keeps these in its session registry.
+pub struct UnlockedSession {
+    pub session_id: SessionId,
+    pub package_id: PackageId,
+    pub engine_vault_id: EngineVaultId,
+    pub launcher: PathBuf,
+    pub display_name: String,
+    /// What the item is. A protected file's mount shows only its `content/` folder.
+    pub kind: ItemKind,
+    pub mount_point: PathBuf,
+    /// A protected file: the path of the file on the mount (`<mount point>/<original name>`)
+    /// when the vault's metadata names it and it is a regular file there. `None` for a folder,
+    /// or when the file isn't there any more (renamed or deleted through the mount): the
+    /// mount still shows everything else.
+    pub primary_file: Option<PathBuf>,
+    /// A message for the user about how the item was opened, for example that a program
+    /// wasn't started and its folder was shown instead. `None` when there's nothing to say.
+    pub notice: Option<String>,
+    pub mode: AccessMode,
+    pub unlocked_at: SystemTime,
+    pub(crate) engine: Option<Box<dyn VaultEngine>>,
+    pub(crate) handle: Option<VaultHandle>,
+    pub(crate) claim: Option<HeldClaim>,
+    pub(crate) target: MountTarget,
+    shutdown_uncertain: bool,
+}
+
+impl UnlockedSession {
+    /// What [`reopen_item`] needs, copied out so the session's owner can let go of it first.
+    pub fn reopen_target(&self) -> ReopenTarget {
+        ReopenTarget { kind: self.kind, mount_point: self.mount_point.clone(), primary_file: self.primary_file.clone() }
+    }
+
+    pub fn verify_claim(&self) -> LwResult<()> {
+        let claim = self
+            .claim
+            .as_ref()
+            .ok_or_else(|| LwError::new(ErrorCode::RecoveryRequired, "the session no longer holds a claim"))?;
+        coordination::verify_held(claim)
+    }
+}
+
+/// Unlock: inspect, refuse if a shared marker or another claim exists, acquire a session
+/// claim, authenticate (wrong password: release the claim, no mount), compare the engine
+/// vault ID with the descriptor (`VAULT_ID_MISMATCH`), allocate a private mount target,
+/// mount, verify the mount point is ready, optionally open the item. Any failure after the
+/// claim releases it only once nothing is mounted. Mount unavailable: `DEPENDENCY_MISSING`,
+/// never a plaintext fallback.
+///
+/// A protected file (plan section 10): the vault's `.lockwell/item.json` is read and parsed
+/// strictly (`UNSUPPORTED_FORMAT` when it's missing or damaged), and the vault is mounted with
+/// only its `content/` folder as the mount root, so `.lockwell/` is never visible to programs.
+/// [`UnlockedSession::primary_file`] is the file on the mount when the vault listing shows it
+/// as a regular file (never a link) directly in `content/`. With `open_file_manager`, that
+/// file opens with its default app. A program or script isn't started: its folder opens
+/// instead, with a [`UnlockedSession::notice`]. The engine must support mount roots and
+/// metadata, else `DEPENDENCY_MISSING`.
+pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSession> {
+    validate_existing_password(&request.password)
+        .map_err(|error| LwError::new(ErrorCode::AuthFailedOrKeyMetadataInvalid, error.to_string()))?;
+    let item = resolve_item(&request.launcher)?;
+    let kind = item.descriptor.kind;
+    require_no_transaction(&item)?;
+    let session_id = SessionId::new_random();
+    let claim = coordination::acquire(
+        &item.layout.coordination_dir,
+        ClaimPurpose::Session,
+        ClaimIds { session_id: Some(session_id), operation_id: None },
+        ctx.device_label.as_deref(),
+    )?;
+    let mut engine = None;
+    let mut target = None;
+    // Set right before the mount call. Until then nothing can be mounted.
+    let mut mount_requested = false;
+    let result = (|| {
+        let checked = resolve_item(&request.launcher)?;
+        if checked.descriptor != item.descriptor {
+            return Err(LwError::new(ErrorCode::VaultIdMismatch, "the launcher changed before the session started"));
+        }
+        require_no_transaction(&checked)?;
+        coordination::verify_held(&claim)?;
+        let worker = engine.insert(ctx.engines.spawn()?);
+        let capabilities = worker.hello()?.capabilities;
+        if !capabilities.mount {
+            return Err(no_mount_provider());
+        }
+        if kind == ItemKind::File && !(capabilities.mount_root && capabilities.metadata) {
+            return Err(LwError::new(
+                ErrorCode::DependencyMissing,
+                "the encryption engine is too old to open a protected file. Update Lockwell",
+            ));
+        }
+        let handle =
+            authenticate(worker.as_mut(), &item.layout.vault_dir, &request.password, item.descriptor.engine_vault_id)?;
+        // A protected file: which file to open, checked before anything is mounted. The
+        // handle stays open, so a failure here is closed with the engine below.
+        let primary = match kind {
+            ItemKind::Directory => None,
+            ItemKind::File => Some(find_primary(worker.as_mut(), &handle)?),
+        };
+        let allocated = target.insert(ctx.platform.allocate_mount(session_id)?);
+        let expected = PathBuf::from(allocated.to_wire()?);
+        mount_requested = true;
+        let root = (kind == ItemKind::File).then_some(FILE_CONTENT_DIR);
+        let mounted = worker.mount_with_root(&handle, allocated, request.mode, VOLUME_NAME, root)?;
+        if mounted.mount_point != expected || !std::fs::metadata(&expected).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(LwError::new(
+                ErrorCode::MountFailed,
+                "the decrypted view was not available at the allocated path",
+            ));
+        }
+        let primary_file = primary.flatten().map(|name| expected.join(name));
+        Ok((handle, expected, primary_file))
+    })();
+    let (handle, mount_point, primary_file) = match result {
+        Ok(mounted) => mounted,
+        Err(error) => {
+            // Once the mount was requested, a mount may exist until the engine stops cleanly,
+            // so the claim stays. Before that nothing can be mounted: a worker that doesn't
+            // stop cleanly is stopped when it's dropped, and the claim is released.
+            if let Some(engine) = engine
+                && let Err(failure) = engine.shutdown()
+            {
+                if mount_requested {
+                    return Err(should_recover("stopping a failed unlock", &failure));
+                }
+                tracing::warn!(code = %failure.code, "the engine didn't stop cleanly after a failed unlock without a mount");
+            }
+            if let Some(target) = target
+                && let Err(failure) = ctx.platform.release_mount(session_id, &target)
+            {
+                if mount_requested {
+                    return Err(should_recover("releasing the mount location", &failure));
+                }
+                tracing::warn!(code = %failure.code, "the unused mount location couldn't be released");
+            }
+            coordination::release(claim).map_err(|failure| should_recover("releasing the session claim", &failure))?;
+            return Err(error);
+        }
+    };
+    let notice = open_item(ctx, kind, &mount_point, primary_file.as_deref(), request.open_file_manager);
+    Ok(UnlockedSession {
+        session_id,
+        package_id: item.descriptor.package_id,
+        engine_vault_id: item.descriptor.engine_vault_id,
+        launcher: item.launcher.path,
+        display_name: item.launcher.display_name,
+        kind,
+        mount_point,
+        primary_file,
+        notice,
+        mode: request.mode,
+        unlocked_at: SystemTime::now(),
+        engine,
+        handle: Some(handle),
+        claim: Some(claim),
+        target: target.ok_or_else(|| LwError::internal("mounted session has no allocated location"))?,
+        shutdown_uncertain: false,
+    })
+}
+
+/// The protected file's name from its metadata, `Some` only when the vault holds it as a
+/// regular file directly in `content/`. A link, a folder or nothing there gives `None`: the
+/// mount still opens, so nothing the user saved is out of reach. Damaged or missing metadata
+/// is `UNSUPPORTED_FORMAT`, and a vault without `content/` is `PAYLOAD_MISSING`.
+fn find_primary(engine: &mut dyn VaultEngine, handle: &VaultHandle) -> LwResult<Option<String>> {
+    let item = read_file_item(engine, handle)?;
+    let wanted = item.content_path();
+    let mut content = None;
+    let mut primary = None;
+    engine.list_tree(
+        handle,
+        false,
+        &mut |entry| {
+            if entry.path == FILE_CONTENT_DIR {
+                content = Some(entry.kind);
+            } else if entry.path == wanted {
+                primary = Some(entry.kind);
+            }
+        },
+        &mut lockwell_core::NoProgress,
+        &lockwell_core::CancelToken::new(),
+    )?;
+    if content != Some(TreeEntryKind::Dir) {
+        return Err(LwError::new(ErrorCode::PayloadMissing, "the protected file's content folder is missing"));
+    }
+    Ok((primary == Some(TreeEntryKind::File)).then_some(item.primary_name))
+}
+
+/// What a protected file's notice says when the file itself isn't there.
+const PRIMARY_MISSING: &str = "The protected file isn't in its unlocked folder any more. It may have been renamed or \
+                               deleted there. The unlocked folder shows everything that's left.";
+
+/// Open what was unlocked, if asked, and return a notice for the user. Failures to open
+/// never fail the unlock. See [`show_item`] for the rules.
+fn open_item(
+    ctx: &OpContext,
+    kind: ItemKind,
+    mount_point: &Path,
+    primary_file: Option<&Path>,
+    open: bool,
+) -> Option<String> {
+    let (notice, shown) = show_item(ctx, kind, mount_point, primary_file, open);
+    if let Err(error) = shown {
+        tracing::warn!(code = %error.code, "could not open the mounted view in the file manager");
+    }
+    notice
+}
+
+/// What [`reopen_item`] needs from an unlocked session (see
+/// [`UnlockedSession::reopen_target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReopenTarget {
+    pub kind: ItemKind,
+    pub mount_point: PathBuf,
+    pub primary_file: Option<PathBuf>,
+}
+
+/// Open an item that is already unlocked again, for example on a second double-click, with
+/// the same rules as [`unlock`]. A protected file opens with its default app only while it's
+/// still a regular file on the mount, checked first without following a link. Otherwise its
+/// unlocked folder opens with a notice. Without `open` nothing starts. Returns the notice
+/// for the user. Unlike [`unlock`], a file manager that can't be started is an error here,
+/// because nothing else happened.
+pub fn reopen_item(ctx: &OpContext, target: &ReopenTarget, open: bool) -> LwResult<Option<String>> {
+    let primary = target
+        .primary_file
+        .as_deref()
+        .filter(|file| std::fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file()));
+    let (notice, shown) = show_item(ctx, target.kind, &target.mount_point, primary, open);
+    shown.map(|()| notice)
+}
+
+/// The rules [`open_item`] and [`reopen_item`] share. A folder opens in the file manager. A
+/// protected file opens with its default app. When that's refused (a program or script) or
+/// fails, or the file isn't there, its unlocked folder opens instead. Returns the notice for
+/// the user, and the file manager's result when it was started. Without `open` nothing
+/// starts.
+fn show_item(
+    ctx: &OpContext,
+    kind: ItemKind,
+    mount_point: &Path,
+    primary_file: Option<&Path>,
+    open: bool,
+) -> (Option<String>, LwResult<()>) {
+    let mut notice = (kind == ItemKind::File && primary_file.is_none()).then(|| PRIMARY_MISSING.to_string());
+    if !open {
+        return (notice, Ok(()));
+    }
+    if let Some(file) = primary_file {
+        match ctx.platform.open_file(file) {
+            Ok(()) => return (notice, Ok(())),
+            Err(error) => {
+                tracing::warn!(code = %error.code, "the protected file wasn't opened with its default app");
+                notice = Some(if error.code == ErrorCode::InvalidSelection {
+                    "Lockwell doesn't open programs or scripts automatically, so the unlocked folder is shown \
+                     instead. Open the file yourself if you trust it."
+                        .to_string()
+                } else {
+                    "The file couldn't be opened with its default app, so the unlocked folder is shown instead."
+                        .to_string()
+                });
+            }
+        }
+    }
+    (notice, ctx.platform.open_folder(mount_point))
+}
+
+/// Result of a lock attempt.
+pub enum LockResult {
+    /// Mount gone, handle closed, worker shut down, claim released, mount target released.
+    Locked { session_id: SessionId },
+    /// Open files or unsaved changes. The session is still unlocked and returned intact.
+    Busy { session: UnlockedSession, error: LwError },
+    /// Storage unavailable or write state unknown. The claim stays held. The session is
+    /// returned for a later retry or guided recovery.
+    NeedsAttention { session: UnlockedSession, error: LwError },
+}
+
+/// Lock: graceful unmount only, never forced (plan 6.4).
+pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
+    if session.shutdown_uncertain {
+        return LockResult::NeedsAttention {
+            session,
+            error: LwError::new(ErrorCode::RecoveryRequired, "the engine's previous shutdown could not be verified"),
+        };
+    }
+    if let (Some(engine), Some(handle)) = (session.engine.as_mut(), session.handle.as_ref()) {
+        match engine.unmount(handle) {
+            Ok(CloseReport::Clean) => {}
+            Ok(CloseReport::OpenHandles) => {
+                return LockResult::Busy {
+                    session,
+                    error: LwError::new(ErrorCode::OpenHandles, "close open files in the decrypted view and try again"),
+                };
+            }
+            Ok(CloseReport::StorageUnavailable) => {
+                return LockResult::NeedsAttention {
+                    session,
+                    error: LwError::new(ErrorCode::NetworkUnavailable, "the vault storage is unavailable"),
+                };
+            }
+            Ok(CloseReport::Uncertain) => {
+                return LockResult::NeedsAttention {
+                    session,
+                    error: LwError::new(
+                        ErrorCode::WriteOutcomeUnknown,
+                        "the engine could not verify unmount and flush",
+                    ),
+                };
+            }
+            Err(error) => return LockResult::NeedsAttention { session, error },
+        }
+        if let Some(handle) = session.handle.take()
+            && let Err(error) = engine.close(handle)
+        {
+            return LockResult::NeedsAttention { session, error };
+        }
+    }
+    if let Some(engine) = session.engine.take()
+        && let Err(error) = engine.shutdown()
+    {
+        session.shutdown_uncertain = true;
+        return LockResult::NeedsAttention { session, error };
+    }
+    if let Err(error) = ctx.platform.release_mount(session.session_id, &session.target) {
+        return LockResult::NeedsAttention { session, error };
+    }
+    if let Some(claim) = session.claim.take()
+        && let Err(failure) = coordination::try_release(claim)
+    {
+        session.claim = failure.claim;
+        if session.claim.is_none() {
+            session.shutdown_uncertain = true;
+        }
+        return LockResult::NeedsAttention { session, error: failure.error };
+    }
+    LockResult::Locked { session_id: session.session_id }
+}
+
+pub(crate) fn require_no_transaction(item: &ResolvedPackage) -> LwResult<()> {
+    if let Some(marker) = coordination::read_txn_marker(&item.layout.coordination_dir)? {
+        return Err(LwError::new(
+            ErrorCode::RecoveryRequired,
+            format!("operation {} is still pending", marker.operation_id),
+        ));
+    }
+    Ok(())
+}
+
+fn should_recover(action: &str, error: &LwError) -> LwError {
+    LwError::new(ErrorCode::RecoveryRequired, format!("{action} failed ({}): {}", error.code, error.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{BufWriter, Write};
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use lockwell_core::{CancelToken, NoProgress};
+    use lockwell_engine_api::{MockController, MockEngine, WorkerConfig};
+    use lockwell_platform::{AppDirs, MountTargetSpec};
+
+    use super::*;
+    use crate::context::{EngineFactory, FakePlatform, NoFaults, PlatformHooks, WorkerEngineFactory};
+    use crate::journal::Journal;
+    use crate::protect::{OriginalPolicy, ProtectRequest, protect_folder};
+
+    struct SharedMock(MockController);
+
+    impl EngineFactory for SharedMock {
+        fn spawn(&self) -> LwResult<Box<dyn VaultEngine>> {
+            Ok(Box::new(MockEngine::with_controller(self.0.clone())))
+        }
+    }
+
+    fn password() -> Secret {
+        Secret::from_string("test-only folder password".into())
+    }
+
+    /// A protected folder, an engine controller with a fake mount, and the context.
+    fn protected() -> (tempfile::TempDir, OpContext, MockController, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctl = MockController::new();
+        ctl.enable_fake_mount(true);
+        let root = test_root(&tmp);
+        let platform = Arc::new(FakePlatform::new(&root.join("app").join("mounts")));
+        let (ctx, launcher) = protect_sample(&root, Arc::new(SharedMock(ctl.clone())), platform);
+        (tmp, ctx, ctl, launcher)
+    }
+
+    fn test_root(tmp: &tempfile::TempDir) -> PathBuf {
+        #[cfg(unix)]
+        return fs::canonicalize(tmp.path()).unwrap();
+        #[cfg(not(unix))]
+        return tmp.path().to_path_buf();
+    }
+
+    /// Protects a synthetic folder under `root` with `engines` and returns the context and the
+    /// launcher.
+    fn protect_sample(
+        root: &Path,
+        engines: Arc<dyn EngineFactory>,
+        platform: Arc<dyn PlatformHooks>,
+    ) -> (OpContext, PathBuf) {
+        let source = root.join("share").join("Session data");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), b"synthetic sample bytes").unwrap();
+        let ctx = OpContext {
+            engines,
+            journal: Journal::open(&root.join("app").join("journal")).unwrap(),
+            platform,
+            faults: Arc::new(NoFaults),
+            scan_policy: Default::default(),
+            device_label: None,
+        };
+        let launcher = protect_folder(
+            &ctx,
+            ProtectRequest {
+                source,
+                password: password(),
+                confirmation: password(),
+                original: OriginalPolicy::Delete,
+                display_stem: None,
+                acknowledged_quiescence: true,
+            },
+            &mut NoProgress,
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .launcher;
+        (ctx, launcher)
+    }
+
+    fn request(launcher: &Path, password: Secret) -> UnlockRequest {
+        UnlockRequest {
+            launcher: launcher.to_path_buf(),
+            password,
+            mode: AccessMode::ReadWrite,
+            open_file_manager: false,
+        }
+    }
+
+    fn claim(ctx: &OpContext, launcher: &Path) -> ClaimStatus {
+        inspect_item(ctx, launcher).unwrap().claim
+    }
+
+    #[test]
+    fn unlock_and_lock_release_the_claim_only_after_a_clean_unmount() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(ref info) if info.purpose == ClaimPurpose::Session));
+        ctl.set_unmount_report(CloseReport::OpenHandles);
+        let LockResult::Busy { session, error } = lock(&ctx, session) else {
+            panic!("open files must keep it unlocked")
+        };
+        assert_eq!(error.code, ErrorCode::OpenHandles);
+        assert!(!claim(&ctx, &launcher).is_free());
+        ctl.set_unmount_report(CloseReport::StorageUnavailable);
+        let LockResult::NeedsAttention { session, error } = lock(&ctx, session) else { panic!("storage offline") };
+        assert_eq!(error.code, ErrorCode::NetworkUnavailable);
+        assert!(!claim(&ctx, &launcher).is_free());
+        ctl.set_unmount_report(CloseReport::Uncertain);
+        let LockResult::NeedsAttention { session, error } = lock(&ctx, session) else { panic!("uncertain flush") };
+        assert_eq!(error.code, ErrorCode::WriteOutcomeUnknown);
+        assert!(!claim(&ctx, &launcher).is_free());
+        ctl.set_unmount_report(CloseReport::Clean);
+        assert!(matches!(lock(&ctx, session), LockResult::Locked { .. }));
+        assert!(claim(&ctx, &launcher).is_free());
+    }
+
+    #[test]
+    fn wrong_password_releases_the_claim_even_if_the_engine_stops_badly() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let wrong = || Secret::from_string("not the folder password".into());
+        assert_eq!(
+            unlock(&ctx, request(&launcher, wrong())).err().unwrap().code,
+            ErrorCode::AuthFailedOrKeyMetadataInvalid
+        );
+        assert!(claim(&ctx, &launcher).is_free());
+        // Nothing was mounted, so a worker that doesn't stop cleanly can't hold a mount: the
+        // claim goes and the user still learns that the password was wrong.
+        ctl.fail_next("shutdown", ErrorCode::WriteOutcomeUnknown);
+        let error = unlock(&ctx, request(&launcher, wrong())).err().unwrap();
+        assert_eq!(error.code, ErrorCode::AuthFailedOrKeyMetadataInvalid, "{error}");
+        assert!(claim(&ctx, &launcher).is_free());
+        // Without a mount provider nothing is mounted either.
+        ctl.enable_fake_mount(false);
+        ctl.fail_next("shutdown", ErrorCode::WriteOutcomeUnknown);
+        let error = unlock(&ctx, request(&launcher, password())).err().unwrap();
+        assert_eq!(error.code, ErrorCode::DependencyMissing, "{error}");
+        assert!(claim(&ctx, &launcher).is_free());
+        assert_eq!(ctl.calls("mount"), 0);
+    }
+
+    #[test]
+    fn the_mount_provider_check_needs_no_password_and_takes_no_claim() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let authenticated = ctl.calls("authenticate");
+        check_mount_provider(&ctx).unwrap();
+        ctl.enable_fake_mount(false);
+        assert_eq!(check_mount_provider(&ctx).unwrap_err().code, ErrorCode::DependencyMissing);
+        // A worker that doesn't stop cleanly changes nothing: nothing was opened.
+        ctl.fail_next("shutdown", ErrorCode::WriteOutcomeUnknown);
+        assert_eq!(check_mount_provider(&ctx).unwrap_err().code, ErrorCode::DependencyMissing);
+        ctl.fail_next("hello", ErrorCode::Internal);
+        assert_eq!(check_mount_provider(&ctx).unwrap_err().code, ErrorCode::Internal);
+        assert!(claim(&ctx, &launcher).is_free());
+        assert_eq!(ctl.calls("authenticate"), authenticated, "no vault was opened");
+        assert_eq!(ctl.calls("mount"), 0);
+    }
+
+    #[test]
+    fn a_failed_mount_keeps_the_claim_while_a_mount_may_exist() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        // A clean mount failure and a clean engine stop: nothing is mounted.
+        ctl.fail_next("mount", ErrorCode::MountFailed);
+        assert_eq!(unlock(&ctx, request(&launcher, password())).err().unwrap().code, ErrorCode::MountFailed);
+        assert!(claim(&ctx, &launcher).is_free());
+        // The mount was asked for and the engine didn't stop cleanly: a mount may exist.
+        ctl.fail_next("mount", ErrorCode::MountFailed);
+        ctl.fail_next("shutdown", ErrorCode::OpenHandles);
+        assert_eq!(unlock(&ctx, request(&launcher, password())).err().unwrap().code, ErrorCode::RecoveryRequired);
+        assert!(!claim(&ctx, &launcher).is_free());
+    }
+
+    #[test]
+    fn unlock_refuses_a_pending_operation_without_taking_the_claim() {
+        let (_tmp, ctx, _ctl, launcher) = protected();
+        let item = resolve_item(&launcher).unwrap();
+        let op = lockwell_core::OperationId::new_random();
+        let marker = TxnMarker::new(
+            op,
+            lockwell_core::OperationKind::ChangePassword,
+            "staging",
+            Some(item.descriptor.package_id),
+        )
+        .unwrap();
+        coordination::write_txn_marker(&item.layout.coordination_dir, &marker).unwrap();
+        assert_eq!(unlock(&ctx, request(&launcher, password())).err().unwrap().code, ErrorCode::RecoveryRequired);
+        assert!(claim(&ctx, &launcher).is_free());
+    }
+
+    #[test]
+    fn a_busy_lock_keeps_the_session_whole_and_a_later_lock_succeeds() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let (session_id, mount_point, target) =
+            (session.session_id, session.mount_point.clone(), session.target.clone());
+        let (closes, shutdowns) = (ctl.calls("close"), ctl.calls("shutdown"));
+        ctl.set_unmount_report(CloseReport::OpenHandles);
+        let LockResult::Busy { session, error } = lock(&ctx, session) else {
+            panic!("open files must keep it unlocked")
+        };
+        assert_eq!(error.code, ErrorCode::OpenHandles);
+        assert_eq!((session.session_id, &session.mount_point, &session.target), (session_id, &mount_point, &target));
+        assert!(session.engine.is_some() && session.handle.is_some(), "the worker and the vault stay open");
+        session.verify_claim().unwrap();
+        assert!(!session.shutdown_uncertain);
+        assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes, shutdowns), "nothing was closed");
+        ctl.set_unmount_report(CloseReport::Clean);
+        assert!(matches!(lock(&ctx, session), LockResult::Locked { session_id: id } if id == session_id));
+        assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes + 1, shutdowns + 1));
+        assert!(claim(&ctx, &launcher).is_free());
+    }
+
+    // ------------------------------------------------------------ real worker and mount
+
+    /// Mount locations from `lockwell_platform`'s own allocation under a temporary base:
+    /// a free drive letter on Windows, a new private folder elsewhere. Everything is selectable.
+    struct TestMounts(AppDirs);
+
+    impl PlatformHooks for TestMounts {
+        fn check_selectable(&self, _path: &Path) -> LwResult<()> {
+            Ok(())
+        }
+
+        fn allocate_mount(&self, session: SessionId) -> LwResult<MountTarget> {
+            Ok(match self.0.allocate_mount_target(session)? {
+                MountTargetSpec::DriveLetter { letter, .. } => MountTarget::DriveLetter(letter),
+                MountTargetSpec::Directory { path, .. } => MountTarget::Directory(path),
+            })
+        }
+
+        fn release_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()> {
+            let spec = match target {
+                MountTarget::DriveLetter(letter) => {
+                    MountTargetSpec::DriveLetter { session_id: session, letter: *letter }
+                }
+                MountTarget::Directory(path) => MountTargetSpec::Directory { session_id: session, path: path.clone() },
+            };
+            self.0.release_mount_target(&spec)
+        }
+
+        fn open_folder(&self, _path: &Path) -> LwResult<()> {
+            Ok(())
+        }
+
+        /// Never starts a program from a test.
+        fn open_file(&self, _path: &Path) -> LwResult<()> {
+            Ok(())
+        }
+    }
+
+    /// The real worker, or `None` (after saying why) when this run doesn't mount for real.
+    fn real_mount_engines(test: &str, root: &Path) -> Option<Arc<dyn EngineFactory>> {
+        if std::env::var("LOCKWELL_EXPECT_MOUNT").as_deref() != Ok("1") {
+            eprintln!("{test}: skipped because LOCKWELL_EXPECT_MOUNT isn't 1");
+            return None;
+        }
+        let config = WorkerConfig::discover(root.join("crash")).expect("LOCKWELL_EXPECT_MOUNT=1 needs the real worker");
+        Some(Arc::new(WorkerEngineFactory { config }))
+    }
+
+    /// True while the mount is visible: the drive letter exists (Windows), or the folder is
+    /// there and shows the vault's files.
+    fn mount_visible(mount_point: &Path) -> bool {
+        if cfg!(windows) {
+            mount_point.exists()
+        } else {
+            fs::read_dir(mount_point).is_ok_and(|mut entries| entries.next().is_some())
+        }
+    }
+
+    fn assert_mount_gone(mount_point: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mount_visible(mount_point) {
+            assert!(Instant::now() < deadline, "{} is still there after lock", mount_point.display());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Locks a session that a failed test left behind. Graceful only, retried for about a minute.
+    fn lock_for_cleanup(ctx: &OpContext, mut session: UnlockedSession) {
+        for _ in 0..20 {
+            match lock(ctx, session) {
+                LockResult::Locked { .. } => return,
+                LockResult::Busy { session: s, error } | LockResult::NeedsAttention { session: s, error } => {
+                    eprintln!("cleanup lock: {error}, retrying");
+                    session = s;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        panic!("the test session couldn't be locked. Its worker keeps retrying the unmount until it exits.");
+    }
+
+    /// Plan 6.4 and AC-07 with the real worker and a real mount: a file held open with a write
+    /// still in the program's buffer makes lock answer `Busy` with `OPEN_HANDLES` and leaves the
+    /// session whole. Once the file is closed, lock succeeds, the drive is gone, and a new
+    /// unlock shows every change.
+    #[test]
+    fn real_worker_lock_is_busy_while_a_file_is_open() {
+        let test = "real_worker_lock_is_busy_while_a_file_is_open";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = test_root(&tmp);
+        let Some(engines) = real_mount_engines(test, &root) else { return };
+        let mounts = Arc::new(TestMounts(AppDirs::under_base(&root.join("app")).unwrap()));
+        let (ctx, launcher) = protect_sample(&root, engines, mounts);
+        let pending = b"still in the program's buffer when lock was asked for".repeat(400);
+
+        // Whatever happens in here, a session left in `slot` is locked below.
+        let mut slot: Option<UnlockedSession> = None;
+        let mut mount_points = Vec::new();
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            let session = slot.insert(unlock(&ctx, request(&launcher, password())).unwrap());
+            let mount_point = session.mount_point.clone();
+            mount_points.push(mount_point.clone());
+            assert_eq!(fs::read(mount_point.join("a.txt")).unwrap(), b"synthetic sample bytes");
+            fs::write(mount_point.join("added.txt"), b"written through the mount").unwrap();
+            let mut editor =
+                BufWriter::with_capacity(64 * 1024, fs::File::create(mount_point.join("pending.txt")).unwrap());
+            editor.write_all(&pending).unwrap();
+
+            let (session, error) = match lock(&ctx, slot.take().unwrap()) {
+                LockResult::Busy { session, error } => (slot.insert(session), error),
+                LockResult::NeedsAttention { session, error } => {
+                    slot = Some(session);
+                    panic!("lock needs attention: {error}");
+                }
+                LockResult::Locked { .. } => panic!("lock must refuse while a file is open"),
+            };
+            assert_eq!(error.code, ErrorCode::OpenHandles);
+            assert!(session.engine.is_some() && session.handle.is_some(), "the worker and the vault stay open");
+            session.verify_claim().unwrap();
+            assert!(mount_visible(&mount_point), "the mount stays in place");
+            assert_eq!(fs::read(mount_point.join("added.txt")).unwrap(), b"written through the mount");
+            assert!(!claim(&ctx, &launcher).is_free());
+
+            // The program saves and closes the file. Lock now succeeds.
+            let file = editor.into_inner().unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            let LockResult::Locked { .. } = lock(&ctx, slot.take().unwrap()) else {
+                panic!("lock must succeed once the file is closed")
+            };
+            assert_mount_gone(&mount_point);
+            assert!(claim(&ctx, &launcher).is_free());
+
+            // A new unlock shows every change, the buffered write included.
+            let session = slot.insert(unlock(&ctx, request(&launcher, password())).unwrap());
+            let mount_point = session.mount_point.clone();
+            mount_points.push(mount_point.clone());
+            assert_eq!(fs::read(mount_point.join("pending.txt")).unwrap(), pending);
+            assert_eq!(fs::read(mount_point.join("added.txt")).unwrap(), b"written through the mount");
+            let LockResult::Locked { .. } = lock(&ctx, slot.take().unwrap()) else { panic!("nothing is open") };
+            assert_mount_gone(&mount_point);
+        }));
+        if let Some(session) = slot.take() {
+            lock_for_cleanup(&ctx, session);
+        }
+        for mount_point in &mount_points {
+            assert_mount_gone(mount_point);
+        }
+        if let Err(failure) = outcome {
+            panic::resume_unwind(failure);
+        }
+        assert!(claim(&ctx, &launcher).is_free());
+    }
+
+    /// Plan section 10, AC-21, AC-22 and AC-24 with the real worker and a real mount: a
+    /// protected file unlocks with only its `content/` folder as the drive (`.lockwell/` isn't
+    /// there), an editor saves by writing a temp file and renaming it over the file and leaves
+    /// a lock file next to it, lock is refused while the file is open, and remove protection
+    /// gives back the saved bytes under the original name plus the lock file in
+    /// `<name>.lockwell-extra-files`. Nothing is launched: the test unlocks without opening.
+    #[test]
+    fn real_worker_protected_file_round_trip_through_a_mount() {
+        let test = "real_worker_protected_file_round_trip_through_a_mount";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = test_root(&tmp);
+        let Some(engines) = real_mount_engines(test, &root) else { return };
+        let mounts = Arc::new(TestMounts(AppDirs::under_base(&root.join("app")).unwrap()));
+        let share = root.join("share");
+        fs::create_dir_all(&share).unwrap();
+        let source = share.join("Quarterly report.docx");
+        fs::write(&source, b"synthetic report, first draft").unwrap();
+        let ctx = OpContext {
+            engines,
+            journal: Journal::open(&root.join("app").join("journal")).unwrap(),
+            platform: mounts,
+            faults: Arc::new(NoFaults),
+            scan_policy: Default::default(),
+            device_label: None,
+        };
+        let protected = crate::protect::protect_file(
+            &ctx,
+            crate::protect::ProtectFileRequest {
+                source: source.clone(),
+                password: password(),
+                confirmation: password(),
+                original: OriginalPolicy::Delete,
+                display_stem: Some("Work item".into()),
+                acknowledged_quiescence: true,
+            },
+            &mut NoProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let launcher = protected.launcher.clone();
+        assert_eq!(launcher, share.join("Work item.lwfile"));
+        assert!(!source.exists());
+        let saved = b"synthetic report, saved by the editor".repeat(100);
+
+        let mut slot: Option<UnlockedSession> = None;
+        let mut mount_points = Vec::new();
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            let session = slot.insert(unlock(&ctx, request(&launcher, password())).unwrap());
+            let mount_point = session.mount_point.clone();
+            mount_points.push(mount_point.clone());
+            assert_eq!(session.kind, ItemKind::File);
+            let file = session.primary_file.clone().expect("the file is on the mount");
+            assert_eq!(file, mount_point.join("Quarterly report.docx"));
+            assert!(fs::symlink_metadata(&file).unwrap().is_file());
+            assert_eq!(fs::read(&file).unwrap(), b"synthetic report, first draft");
+            // Only the content folder is mounted.
+            let names: Vec<String> =
+                fs::read_dir(&mount_point).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            assert_eq!(names, ["Quarterly report.docx"]);
+            assert!(!mount_point.join(".lockwell").exists());
+            assert!(!mount_point.join("..").join(".lockwell").join("item.json").exists());
+            // Nothing on an unlocked Lockwell drive can be protected again.
+            assert_eq!(lockwell_storage::fsx::volume_label(&file).unwrap().as_deref(), Some(VOLUME_NAME));
+            assert_eq!(
+                crate::selection::preflight_file(&ctx, &file).map(|_| ()).map_err(|e| e.code),
+                Err(ErrorCode::InvalidSelection),
+                "a file on the Lockwell drive"
+            );
+
+            // The editor's save: a temp file renamed over the file, and its lock file.
+            let temp = mount_point.join("~WRL0001.tmp");
+            fs::write(&temp, &saved).unwrap();
+            fs::rename(&temp, &file).unwrap();
+            fs::write(mount_point.join("~$Quarterly report.docx"), b"synthetic lock file").unwrap();
+            assert_eq!(fs::read(&file).unwrap(), saved);
+
+            // Lock is refused while the file is open.
+            let held = fs::File::open(&file).unwrap();
+            let (session, error) = match lock(&ctx, slot.take().unwrap()) {
+                LockResult::Busy { session, error } => (slot.insert(session), error),
+                LockResult::NeedsAttention { session, error } => {
+                    slot = Some(session);
+                    panic!("lock needs attention: {error}");
+                }
+                LockResult::Locked { .. } => panic!("lock must refuse while the file is open"),
+            };
+            assert_eq!(error.code, ErrorCode::OpenHandles);
+            session.verify_claim().unwrap();
+            assert!(mount_visible(&mount_point));
+            drop(held);
+            let LockResult::Locked { .. } = lock(&ctx, slot.take().unwrap()) else {
+                panic!("lock must succeed once the file is closed")
+            };
+            assert_mount_gone(&mount_point);
+            assert!(claim(&ctx, &launcher).is_free());
+        }));
+        if let Some(session) = slot.take() {
+            lock_for_cleanup(&ctx, session);
+        }
+        for mount_point in &mount_points {
+            assert_mount_gone(mount_point);
+        }
+        if let Err(failure) = outcome {
+            panic::resume_unwind(failure);
+        }
+
+        // Remove protection: the original name comes back from inside the vault.
+        let restored = crate::restore::remove_protection(
+            &ctx,
+            crate::restore::RemoveProtectionRequest {
+                launcher: launcher.clone(),
+                password: password(),
+                destination_name: None,
+                delete_package: true,
+                acknowledged_plaintext: true,
+            },
+            &mut NoProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(restored.restored, source);
+        assert_eq!(fs::read(&source).unwrap(), saved);
+        let extras = share.join("Quarterly report.docx.lockwell-extra-files");
+        assert_eq!(restored.extra_files.as_deref(), Some(extras.as_path()));
+        assert_eq!(fs::read(extras.join("~$Quarterly report.docx")).unwrap(), b"synthetic lock file");
+        let mut names: Vec<String> =
+            fs::read_dir(&share).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["Quarterly report.docx", "Quarterly report.docx.lockwell-extra-files"]);
+        assert!(ctx.journal.list().unwrap().is_empty());
+    }
+}

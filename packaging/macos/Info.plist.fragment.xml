@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeIconFile</key>
+			<string>ProtectedFolder.icns</string>
+			<key>CFBundleTypeName</key>
+			<string>Lockwell protected folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>app.lockwell.protected-folder</string>
+			</array>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeIconFile</key>
+			<string>ProtectedFile.icns</string>
+			<key>CFBundleTypeName</key>
+			<string>Lockwell protected file</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>app.lockwell.protected-file</string>
+			</array>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Lockwell protected folder</string>
+			<key>UTTypeIconFile</key>
+			<string>ProtectedFolder.icns</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.lockwell.protected-folder</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lwfolder</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-lockwell-folder</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Lockwell protected file</string>
+			<key>UTTypeIconFile</key>
+			<string>ProtectedFile.icns</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.lockwell.protected-file</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lwfile</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-lockwell-file</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

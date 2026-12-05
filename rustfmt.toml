@@ -1,0 +1,9 @@
+# rustfmt settings for the whole workspace. Stable options only, so the pinned stable
+# toolchain in rust-toolchain.toml applies them. The edition comes from Cargo.toml.
+#
+# The code base uses long lines. "Max" lets calls, struct literals and chains use the
+# full width before rustfmt wraps them. Long single-line if/else expressions stay
+# wrapped, because they're harder to scan.
+max_width = 120
+use_small_heuristics = "Max"
+single_line_if_else_max_width = 50

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lockwell.invalid/schemas/claim-v1.schema.json",
+  "title": "Lockwell coordination claim record, schema version 1",
+  "description": "The JSON in <package>/coordination/claim/claim.json. See docs/package-format-v1.md section 6.1. The reference reader and writer is crates/coordinator (lockwell_coordinator::ClaimInfo), and where this schema and that code disagree, the code wins. The claim itself is the claim/ folder, created with an exclusive create. This record only says who made it. A claim/ folder whose claim.json is missing, empty or doesn't match this schema still counts as held, by an unknown owner. A claim never expires: createdAtUnix is for people reading it, never for deciding ownership. Rules this schema can't express: the file is at most 16384 bytes of UTF-8, keys are unique, and deviceLabel has 1 to 64 Unicode scalar values and doesn't start or end with whitespace. The optional claim/heartbeat.json next to it is diagnostic only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "token", "purpose", "appVersion", "createdAtUnix"],
+  "properties": {
+    "schemaVersion": {
+      "description": "Claim record format version. This schema covers version 1 only.",
+      "type": "integer",
+      "const": 1
+    },
+    "token": {
+      "description": "Random 256-bit token, 64 lowercase hexadecimal characters. Proves which client created the claim. Not a secret: anyone who can read the share can read it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "purpose": {
+      "description": "session for an unlock session, maintenance for an operation on an existing package, conversion for the first conversion of a folder or file.",
+      "type": "string",
+      "enum": ["session", "maintenance", "conversion"]
+    },
+    "appVersion": {
+      "description": "Lockwell version that wrote the record.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9.+-]{1,64}$"
+    },
+    "createdAtUnix": {
+      "description": "Seconds since the Unix epoch when the claim was made. For people only, never used for expiry.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "deviceLabel": {
+      "description": "Optional user-chosen, non-secret label of the device holding the claim. No control characters, zero width characters, bidirectional controls or byte order marks.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F\\u200B-\\u200F\\u2028-\\u202E\\u2060-\\u2069\\uFEFF\\uFFF9-\\uFFFB]+$"
+    },
+    "sessionId": {
+      "description": "Optional ID of the local unlock session. A session claim usually has it. Never proves ownership.",
+      "$ref": "#/$defs/canonicalUuid"
+    },
+    "operationId": {
+      "description": "Optional ID of the operation. A maintenance or conversion claim usually has it. Never proves ownership.",
+      "$ref": "#/$defs/canonicalUuid"
+    }
+  },
+  "$defs": {
+    "canonicalUuid": {
+      "description": "Canonical UUID: 36 characters, lowercase hexadecimal, hyphens at offsets 8, 13, 18 and 23, not the nil UUID.",
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": { "const": "00000000-0000-0000-0000-000000000000" }
+    }
+  },
+  "examples": [
+    {
+      "schemaVersion": 1,
+      "token": "3f9c2b7e8a1d4c6f0b5e9a2d7c4f1e8b6a3d0c9f2e5b8a1d4c7f0e3b6a9d2c5f",
+      "purpose": "session",
+      "appVersion": "0.1.0",
+      "createdAtUnix": 1764849600,
+      "deviceLabel": "Office laptop",
+      "sessionId": "5d1f0b9e-7a3c-4e2d-8b6f-1c9a7e5d3b2f"
+    },
+    {
+      "schemaVersion": 1,
+      "token": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "purpose": "conversion",
+      "appVersion": "0.1.0",
+      "createdAtUnix": 1764849600,
+      "operationId": "11111111-2222-4333-8444-555555555555"
+    }
+  ]
+}

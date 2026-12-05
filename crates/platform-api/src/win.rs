@@ -1,0 +1,232 @@
+//! Small Windows helpers shared by the modules of this crate.
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs::Metadata;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use lockwell_core::{ErrorCode, LwError, LwResult};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetLongPathNameW};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+use windows_sys::core::{GUID, PWSTR};
+
+/// NUL-terminated UTF-16 copy of `s`. Fails with `PATH_UNSAFE` if `s` holds a NUL unit,
+/// because the API would silently cut the string there.
+pub(crate) fn to_wide(s: &OsStr) -> LwResult<Vec<u16>> {
+    let mut wide: Vec<u16> = s.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "path contains a NUL character"));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// NUL-terminated UTF-16 copy of a string constant built by this crate.
+pub(crate) fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Copy a NUL-terminated UTF-16 string. Returns an empty string for a null pointer.
+///
+/// # Safety
+/// `p` must be null or point to a readable NUL-terminated UTF-16 string.
+pub(crate) unsafe fn from_wide_ptr(p: *const u16) -> OsString {
+    if p.is_null() {
+        return OsString::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: the caller guarantees a NUL-terminated string, so every unit up to and
+    // including the terminator is readable, and `len` units before it form one slice.
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        OsString::from_wide(std::slice::from_raw_parts(p, len))
+    }
+}
+
+/// Path of a known folder, without checking that it exists (`KF_FLAG_DONT_VERIFY`, so
+/// redirected folders on a network don't cause a blocking network call).
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut raw: PWSTR = ptr::null_mut();
+    // SAFETY: `id` points to a valid GUID, a null token means the current user, and `raw`
+    // receives a CoTaskMemAlloc buffer that is freed below on every path.
+    let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, ptr::null_mut(), &mut raw) };
+    let result = if hr >= 0 && !raw.is_null() {
+        // SAFETY: on success `raw` is a NUL-terminated path string owned by this function.
+        let path = PathBuf::from(unsafe { from_wide_ptr(raw) });
+        if path.is_absolute() { Some(path) } else { None }
+    } else {
+        None
+    };
+    if !raw.is_null() {
+        // SAFETY: `raw` was allocated by SHGetKnownFolderPath and is freed exactly once.
+        unsafe { CoTaskMemFree(raw as *const c_void) };
+    }
+    result
+}
+
+/// Replace 8.3 short names (`PROGRA~1`) in an absolute path with long names, so that
+/// comparisons can't be dodged with an alias. Only runs when a `~` appears, so ordinary
+/// paths cause no I/O. The longest existing ancestor is expanded and the rest is kept.
+/// `None` when nothing could be expanded.
+pub(crate) fn expand_short_names(abs: &Path) -> Option<PathBuf> {
+    if !abs.as_os_str().to_string_lossy().contains('~') {
+        return None;
+    }
+    let mut existing = abs.to_path_buf();
+    let mut rest: Vec<OsString> = Vec::new();
+    loop {
+        if let Some(mut long) = long_path_name(&existing) {
+            for name in rest.iter().rev() {
+                long.push(name);
+            }
+            return Some(long);
+        }
+        rest.push(existing.file_name()?.to_os_string());
+        if !existing.pop() {
+            return None;
+        }
+    }
+}
+
+fn long_path_name(path: &Path) -> Option<PathBuf> {
+    let wide = to_wide(path.as_os_str()).ok()?;
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `wide` is NUL-terminated and `buf` is writable for its full length.
+        let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Some(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        if n > 65536 {
+            return None;
+        }
+        buf.resize(n, 0);
+    }
+}
+
+/// True when metadata read with `symlink_metadata` describes a symbolic link, junction or
+/// any other reparse point.
+pub(crate) fn is_link_or_reparse(md: &Metadata) -> bool {
+    md.file_type().is_symlink() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Give the directory at `path` a protected DACL that allows only the current user and
+/// SYSTEM, inherited by everything created inside it. The Windows counterpart of mode
+/// `0700`: the parent's ACL no longer applies, whatever it grants.
+///
+/// The directory is opened without following a reparse point, and the handle must be a
+/// plain directory (`PATH_UNSAFE` otherwise), so a swapped junction can't redirect the
+/// change. A volume without ACLs (FAT, exFAT) gives `PERMISSION_DENIED`.
+pub(crate) fn restrict_dir_to_user(path: &Path) -> LwResult<()> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+
+    struct LocalBuf(PSECURITY_DESCRIPTOR);
+    impl Drop for LocalBuf {
+        fn drop(&mut self) {
+            // SAFETY: the buffer came from ConvertStringSecurityDescriptorToSecurityDescriptorW
+            // and is freed exactly once.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateFileW and is closed exactly once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    let sid = crate::identity::user_identity()?;
+    let sddl = wide_str(&format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"));
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated. `sd` receives a LocalAlloc buffer owned by the guard.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut())
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(LwError::internal("couldn't build the private folder ACL"));
+    }
+    let sd = LocalBuf(sd);
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: `sd.0` is a valid self-relative descriptor. `dacl` points into it and is only
+    // used while the guard lives.
+    let ok = unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 || present == 0 || dacl.is_null() {
+        return Err(LwError::internal("the private folder ACL has no DACL"));
+    }
+
+    let wide = to_wide(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated. No security attributes or template. The handle is
+    // owned by the guard.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC | GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        let e = std::io::Error::last_os_error();
+        return Err(LwError::from_io(ErrorCode::PermissionDenied, "open private directory", &e));
+    }
+    let handle = Handle(raw);
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid. It's filled in below.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle.0` is open and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(LwError::from_io(ErrorCode::PermissionDenied, "read private directory", &e));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "private directory is a link or not a directory"));
+    }
+    // SAFETY: `handle.0` is open with WRITE_DAC and `dacl` is valid while `sd` lives. Owner,
+    // group and SACL aren't changed.
+    let rc = unsafe {
+        SetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        let e = std::io::Error::from_raw_os_error(rc as i32);
+        return Err(LwError::from_io(ErrorCode::PermissionDenied, "make the directory private to this user", &e));
+    }
+    Ok(())
+}

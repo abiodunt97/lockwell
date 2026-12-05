@@ -1,0 +1,78 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+# CI runs: cargo deny --all-features check advisories licenses sources bans
+#
+# Scope: this file covers the Rust workspace only. The Java worker in
+# engine/cryptomator-worker is a separate Maven build and a separate process. The AGPL-3.0
+# Cryptomator libraries (CryptoFS, cryptolib) live only there, never in a Rust crate.
+# Their licence route is an open product decision (plan section 3.2, ADR-002), tracked
+# with the Maven SBOM, not here. Don't add AGPL or GPL licences to the allow list below.
+
+[graph]
+all-features = true
+# Only the targets Lockwell builds for. Without this list cargo-deny checks the
+# dependencies of every platform Rust knows, including the Linux gtk and zbus crates that
+# Tauri needs there. The desktop app's Tauri dependencies are cfg(windows) only, so those
+# crates aren't in any of these graphs. Check with:
+#   cargo metadata --format-version 1 --all-features --locked --filter-platform <target>
+targets = [
+  "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+]
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Vulnerabilities and unsound advisories always fail. Unmaintained crates fail too, so
+# each one gets a deliberate decision.
+unmaintained = "all"
+yanked = "deny"
+# Add an entry only with a reason and an issue link, for example:
+# { id = "RUSTSEC-0000-0000", reason = "not reachable: we never call X, see #123" },
+# Only add an entry for a crate that stays in the graph of a target listed under [graph].
+ignore = [
+  # chrono 0.4.45, Windows graph only. It's an optional dependency of serde_with, which
+  # tauri-utils uses. cargo metadata lists it for x86_64-pc-windows-msvc, which cargo-deny
+  # reads, but `cargo tree --target all -i chrono` prints nothing: no target compiles it.
+  # If cargo-deny reports this entry as unused, delete it. Remove it too when chrono
+  # leaves Cargo.lock.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no known vulnerability) and only reaches the Windows graph as an optional serde_with dependency under tauri-utils that no target compiles" },
+]
+
+[licenses]
+version = 2
+# Permissive licences, plus MPL-2.0 (file-level copyleft, fine for unmodified use).
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+]
+confidence-threshold = 0.93
+# The list covers expected future crates too, so unused entries aren't an error.
+unused-allowed-license = "allow"
+# Workspace crates are `publish = false` and are Lockwell's own code under
+# AGPL-3.0-or-later (ADR-002). They aren't checked against the allow list.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between workspace crates have no version. That's fine for private
+# crates.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

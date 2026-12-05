@@ -1,0 +1,1088 @@
+//! Local SQLite catalogue (plan section 5.2).
+//!
+//! A cache of known items, recent operations and preferences. It's never authoritative:
+//! the launcher and package on disk are. A missing, corrupt or unusable catalogue never
+//! blocks opening a launcher. It's recreated (or replaced by a temporary in-memory one)
+//! and the problem is logged. It holds outer locations, which are sensitive, so it lives in
+//! the private per-user data folder, `secure_delete` is on, and it never holds passwords,
+//! keys, names from inside a vault or mount handles.
+//!
+//! Schema changes are numbered migrations recorded in `schema_migrations`. A catalogue made
+//! by a newer build isn't changed: this build then uses a temporary in-memory catalogue.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use lockwell_core::layout::DEFAULT_IDLE_TIMEOUT_SECS;
+use lockwell_core::{EngineVaultId, ErrorCode, ItemKind, LwError, LwResult, OperationId, PackageId};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::protocol::{KnownItem, LongOperation, SettingsUpdate};
+
+/// Newest schema version this build knows.
+pub const CATALOGUE_SCHEMA_VERSION: u32 = 1;
+/// Shortest idle timeout a user can choose.
+pub const MIN_IDLE_TIMEOUT_SECS: u64 = 60;
+/// Longest idle timeout a user can choose (24 hours).
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+/// Operation rows kept. Older ones are pruned.
+pub const MAX_OPERATION_ROWS: i64 = 500;
+
+const KEY_IDLE_TIMEOUT: &str = "idle_timeout_secs";
+const KEY_LOCK_ON_SESSION_LOCK: &str = "lock_on_session_lock";
+const KEY_KEEP_ORIGINAL: &str = "keep_original";
+
+/// Numbered migrations. Never edit one that shipped. Add a new one instead.
+const MIGRATIONS: &[(u32, &str)] = &[(
+    1,
+    "CREATE TABLE known_items (
+        id INTEGER PRIMARY KEY,
+        package_id TEXT NOT NULL,
+        engine_vault_id TEXT,
+        kind TEXT NOT NULL CHECK (kind IN ('directory', 'file')),
+        launcher_path TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        last_seen_unix INTEGER NOT NULL,
+        idle_timeout_secs INTEGER,
+        UNIQUE (package_id, launcher_path)
+    );
+    CREATE TABLE operations (
+        operation_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        package_id TEXT,
+        journal_operation_id TEXT,
+        phase TEXT NOT NULL,
+        started_at_unix INTEGER NOT NULL,
+        updated_at_unix INTEGER NOT NULL,
+        error_code TEXT,
+        schema_version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE preferences (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );",
+)];
+
+const TABLES: [&str; 3] = ["known_items", "operations", "preferences"];
+
+/// Global preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub idle_timeout_secs: u64,
+    pub lock_on_session_lock: bool,
+    /// Keep the unencrypted original after a lock instead of deleting it once the encrypted
+    /// copy is verified. Off by default (ADR-010). The dialogs pre-select from it and the CLI
+    /// follows it when no flag is given. The item isn't protected while a kept original exists.
+    pub keep_original: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS, lock_on_session_lock: true, keep_original: false }
+    }
+}
+
+/// What the controller learned about an item.
+#[derive(Debug, Clone, Copy)]
+pub struct ItemRecord<'a> {
+    pub package_id: PackageId,
+    pub engine_vault_id: Option<EngineVaultId>,
+    pub kind: ItemKind,
+    pub launcher: &'a Path,
+    pub display_name: &'a str,
+}
+
+/// How an operation ended, for its row.
+#[derive(Debug, Clone, Copy)]
+pub struct OperationEnd<'a> {
+    pub phase: &'a str,
+    pub package_id: Option<PackageId>,
+    pub journal_operation_id: Option<OperationId>,
+    pub error: Option<ErrorCode>,
+}
+
+/// A row of the `operations` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRow {
+    pub operation_id: OperationId,
+    pub kind: String,
+    pub package_id: Option<PackageId>,
+    pub journal_operation_id: Option<OperationId>,
+    pub phase: String,
+    pub started_at_unix: u64,
+    pub updated_at_unix: u64,
+    pub error_code: Option<String>,
+}
+
+enum OpenProblem {
+    /// Not a database, damaged, or missing tables: delete and recreate.
+    Corrupt(String),
+    /// Made by a newer build: leave the file alone.
+    Newer(u32),
+    /// Anything else (permissions, disk): leave the file alone.
+    Other(String),
+}
+
+/// The catalogue. Every method is synchronous and quick, call it from blocking context.
+pub struct Catalogue {
+    conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+    persistent: Mutex<bool>,
+}
+
+impl std::fmt::Debug for Catalogue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Catalogue").field("persistent", &self.is_persistent()).finish()
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn sql_code(e: &rusqlite::Error) -> String {
+    match e.sqlite_error_code() {
+        Some(code) => format!("{code:?}"),
+        None => "non-sqlite error".to_owned(),
+    }
+}
+
+fn is_corruption(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt) | Some(rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn db_error(context: &str, e: &rusqlite::Error) -> LwError {
+    LwError::internal(format!("catalogue {context} failed ({})", sql_code(e)))
+}
+
+impl Catalogue {
+    /// Open or create the catalogue at `path` (normally `AppDirs::catalogue_path`). The
+    /// parent folder is created private. Never fails: an unreadable file is deleted and
+    /// recreated, and if that isn't possible a temporary in-memory catalogue is used.
+    /// Either way the problem is logged.
+    pub fn open(path: &Path) -> Catalogue {
+        let conn = match open_file(path) {
+            Ok(conn) => Some(conn),
+            Err(OpenProblem::Corrupt(reason)) => {
+                tracing::warn!(reason = %reason, "the catalogue was unreadable and is recreated (it's only a cache)");
+                remove_db_files(path);
+                match open_file(path) {
+                    Ok(conn) => Some(conn),
+                    Err(problem) => {
+                        log_problem(&problem);
+                        None
+                    }
+                }
+            }
+            Err(problem) => {
+                log_problem(&problem);
+                None
+            }
+        };
+        match conn {
+            Some(conn) => {
+                Catalogue { conn: Mutex::new(conn), path: Some(path.to_path_buf()), persistent: Mutex::new(true) }
+            }
+            None => {
+                tracing::warn!("using a temporary in-memory catalogue until the controller restarts");
+                Self::memory_with_path(Some(path.to_path_buf()))
+            }
+        }
+    }
+
+    /// A catalogue that lives only in memory.
+    pub fn open_in_memory() -> Catalogue {
+        Self::memory_with_path(None)
+    }
+
+    fn memory_with_path(path: Option<PathBuf>) -> Catalogue {
+        let conn = open_memory().expect("an in-memory SQLite database can always be created");
+        Catalogue { conn: Mutex::new(conn), path, persistent: Mutex::new(false) }
+    }
+
+    /// True when the catalogue is stored on disk.
+    pub fn is_persistent(&self) -> bool {
+        *self.persistent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `f`. If the file turns out to be damaged, recreate it once and run `f` again.
+    fn with_conn<T>(&self, context: &str, f: impl Fn(&Connection) -> rusqlite::Result<T>) -> LwResult<T> {
+        let mut conn = self.lock();
+        match f(&conn) {
+            Ok(v) => Ok(v),
+            Err(e) if is_corruption(&e) && self.is_persistent() => {
+                tracing::warn!(sqlite = %sql_code(&e), "the catalogue became unreadable and is recreated");
+                self.reset_locked(&mut conn);
+                f(&conn).map_err(|e| db_error(context, &e))
+            }
+            Err(e) => Err(db_error(context, &e)),
+        }
+    }
+
+    /// Replace a damaged file with a fresh one (or memory). Caller holds the lock.
+    fn reset_locked(&self, conn: &mut Connection) {
+        // Close the file before deleting it.
+        *conn = open_memory().expect("an in-memory SQLite database can always be created");
+        let Some(path) = &self.path else { return };
+        remove_db_files(path);
+        match open_file(path) {
+            Ok(fresh) => *conn = fresh,
+            Err(problem) => {
+                log_problem(&problem);
+                *self.persistent.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            }
+        }
+    }
+
+    /// Highest applied migration.
+    pub fn schema_version(&self) -> LwResult<u32> {
+        self.with_conn("version read", current_version)
+    }
+
+    /// Insert or refresh an item. Rows are keyed by package ID plus launcher path, so
+    /// copies and aliases of a package stay separate. A missing vault ID keeps the known one.
+    pub fn note_item(&self, item: &ItemRecord<'_>) -> LwResult<()> {
+        let Some(launcher) = item.launcher.to_str() else {
+            tracing::warn!("a launcher path isn't valid Unicode, it isn't recorded in the catalogue");
+            return Ok(());
+        };
+        let vault = item.engine_vault_id.map(|v| v.to_canonical());
+        let now = now_unix();
+        self.with_conn("item update", |c| {
+            c.execute(
+                "INSERT INTO known_items (package_id, engine_vault_id, kind, launcher_path, display_name, last_seen_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (package_id, launcher_path) DO UPDATE SET
+                    engine_vault_id = COALESCE(excluded.engine_vault_id, known_items.engine_vault_id),
+                    kind = excluded.kind,
+                    display_name = excluded.display_name,
+                    last_seen_unix = excluded.last_seen_unix",
+                params![item.package_id.to_canonical(), vault, item.kind.as_str(), launcher, item.display_name, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Known items, most recently seen first. Rows that don't parse are skipped and logged.
+    pub fn list_items(&self) -> LwResult<Vec<KnownItem>> {
+        type Row = (String, Option<String>, String, String, String, i64, Option<i64>);
+        let rows: Vec<Row> = self.with_conn("item list", |c| {
+            let mut stmt = c.prepare(
+                "SELECT package_id, engine_vault_id, kind, launcher_path, display_name, last_seen_unix, idle_timeout_secs
+                 FROM known_items ORDER BY last_seen_unix DESC, id DESC",
+            )?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+            mapped.collect()
+        })?;
+        let mut items = Vec::with_capacity(rows.len());
+        for (package, vault, kind, launcher, display_name, seen, idle) in rows {
+            let parsed = (|| {
+                Some(KnownItem {
+                    package_id: PackageId::parse(&package).ok()?,
+                    engine_vault_id: match vault {
+                        Some(v) => Some(EngineVaultId::parse(&v).ok()?),
+                        None => None,
+                    },
+                    kind: parse_kind(&kind)?,
+                    launcher: PathBuf::from(launcher),
+                    display_name,
+                    last_seen_unix: u64::try_from(seen).unwrap_or(0),
+                    idle_timeout_secs: idle.and_then(|v| u64::try_from(v).ok()),
+                })
+            })();
+            match parsed {
+                Some(item) => items.push(item),
+                None => tracing::warn!("skipped a catalogue row that doesn't parse"),
+            }
+        }
+        Ok(items)
+    }
+
+    /// Remove every row of a package (after a verified delete). Returns the row count.
+    pub fn forget_package(&self, package_id: PackageId) -> LwResult<usize> {
+        self.with_conn("item delete", |c| {
+            c.execute("DELETE FROM known_items WHERE package_id = ?1", params![package_id.to_canonical()])
+        })
+    }
+
+    /// Set or clear the preferred idle timeout of a package. Returns the row count.
+    pub fn set_item_idle_timeout(&self, package_id: PackageId, secs: Option<u64>) -> LwResult<usize> {
+        if let Some(s) = secs {
+            check_idle_timeout(s)?;
+        }
+        let value = secs.map(|s| s as i64);
+        self.with_conn("item policy update", |c| {
+            c.execute(
+                "UPDATE known_items SET idle_timeout_secs = ?2 WHERE package_id = ?1",
+                params![package_id.to_canonical(), value],
+            )
+        })
+    }
+
+    /// Per-item idle timeouts. If copies of a package disagree, the shortest wins.
+    pub fn idle_overrides(&self) -> LwResult<HashMap<PackageId, u64>> {
+        let rows: Vec<(String, i64)> = self.with_conn("policy list", |c| {
+            let mut stmt = c.prepare(
+                "SELECT package_id, MIN(idle_timeout_secs) FROM known_items
+                 WHERE idle_timeout_secs IS NOT NULL GROUP BY package_id",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(p, s)| Some((PackageId::parse(&p).ok()?, u64::try_from(s).ok()?)))
+            .filter(|(_, s)| (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(s))
+            .collect())
+    }
+
+    /// Record the start of a long operation and prune old rows.
+    pub fn record_operation_started(
+        &self,
+        operation_id: OperationId,
+        kind: LongOperation,
+        package_id: Option<PackageId>,
+    ) -> LwResult<()> {
+        let now = now_unix();
+        self.with_conn("operation insert", |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO operations
+                    (operation_id, kind, package_id, phase, started_at_unix, updated_at_unix)
+                 VALUES (?1, ?2, ?3, 'running', ?4, ?4)",
+                params![operation_id.to_canonical(), kind.as_str(), package_id.map(|p| p.to_canonical()), now],
+            )?;
+            c.execute(
+                "DELETE FROM operations WHERE operation_id NOT IN
+                    (SELECT operation_id FROM operations ORDER BY started_at_unix DESC, rowid DESC LIMIT ?1)",
+                params![MAX_OPERATION_ROWS],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record how a long operation ended.
+    pub fn record_operation_finished(&self, operation_id: OperationId, end: &OperationEnd<'_>) -> LwResult<()> {
+        let now = now_unix();
+        self.with_conn("operation update", |c| {
+            c.execute(
+                "UPDATE operations SET phase = ?2,
+                    package_id = COALESCE(?3, package_id),
+                    journal_operation_id = COALESCE(?4, journal_operation_id),
+                    error_code = ?5, updated_at_unix = ?6
+                 WHERE operation_id = ?1",
+                params![
+                    operation_id.to_canonical(),
+                    end.phase,
+                    end.package_id.map(|p| p.to_canonical()),
+                    end.journal_operation_id.map(|p| p.to_canonical()),
+                    end.error.map(|e| e.as_str()),
+                    now
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Record a stale claim that guided recovery cleared (plan 7.2: the clear is recorded).
+    /// It's 1 step, so it's stored as an operation that is already complete, with the kind
+    /// `clearStaleClaim`.
+    pub fn record_claim_cleared(&self, package_id: PackageId) -> LwResult<()> {
+        let now = now_unix();
+        self.with_conn("claim clear record", |c| {
+            c.execute(
+                "INSERT INTO operations (operation_id, kind, package_id, phase, started_at_unix, updated_at_unix)
+                 VALUES (?1, 'clearStaleClaim', ?2, 'complete', ?3, ?3)",
+                params![OperationId::new_random().to_canonical(), package_id.to_canonical(), now],
+            )?;
+            c.execute(
+                "DELETE FROM operations WHERE operation_id NOT IN
+                    (SELECT operation_id FROM operations ORDER BY started_at_unix DESC, rowid DESC LIMIT ?1)",
+                params![MAX_OPERATION_ROWS],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Recent operations, newest first.
+    pub fn list_operations(&self) -> LwResult<Vec<OperationRow>> {
+        type Row = (String, String, Option<String>, Option<String>, String, i64, i64, Option<String>);
+        let rows: Vec<Row> = self.with_conn("operation list", |c| {
+            let mut stmt = c.prepare(
+                "SELECT operation_id, kind, package_id, journal_operation_id, phase, started_at_unix, updated_at_unix,
+                        error_code
+                 FROM operations ORDER BY started_at_unix DESC, rowid DESC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })?;
+            mapped.collect()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(op, kind, package, journal, phase, started, updated, error)| {
+                Some(OperationRow {
+                    operation_id: OperationId::parse(&op).ok()?,
+                    kind,
+                    package_id: package.and_then(|p| PackageId::parse(&p).ok()),
+                    journal_operation_id: journal.and_then(|j| OperationId::parse(&j).ok()),
+                    phase,
+                    started_at_unix: u64::try_from(started).unwrap_or(0),
+                    updated_at_unix: u64::try_from(updated).unwrap_or(0),
+                    error_code: error,
+                })
+            })
+            .collect())
+    }
+
+    /// Current preferences. Defaults for anything missing or unreadable. Never fails.
+    pub fn settings(&self) -> Settings {
+        self.read_settings().unwrap_or_else(|e| {
+            tracing::warn!(code = %e.code, "couldn't read preferences, defaults are used");
+            Settings::default()
+        })
+    }
+
+    /// Current preferences, for `getSettings`. Unlike [`Self::settings`], a read that fails
+    /// is an error, so the CLI and the dialogs ask what to do with an original instead of
+    /// deleting it by a default the user may have changed. A value that isn't valid (only a
+    /// damaged file has one) still counts as missing, like everywhere in this cache.
+    pub fn read_settings(&self) -> LwResult<Settings> {
+        let rows: Vec<(String, String)> = self.with_conn("preference read", |c| {
+            let mut stmt = c.prepare("SELECT key, value FROM preferences")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect()
+        })?;
+        let mut settings = Settings::default();
+        let switch = |value: &str| match value {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        for (key, value) in rows {
+            match key.as_str() {
+                KEY_IDLE_TIMEOUT => {
+                    if let Ok(v) = value.parse::<u64>()
+                        && check_idle_timeout(v).is_ok()
+                    {
+                        settings.idle_timeout_secs = v;
+                    }
+                }
+                KEY_LOCK_ON_SESSION_LOCK => {
+                    settings.lock_on_session_lock = switch(&value).unwrap_or(settings.lock_on_session_lock);
+                }
+                KEY_KEEP_ORIGINAL => settings.keep_original = switch(&value).unwrap_or(settings.keep_original),
+                _ => {}
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Change preferences. Fields left out keep their value.
+    pub fn update_settings(&self, update: &SettingsUpdate) -> LwResult<Settings> {
+        if let Some(secs) = update.idle_timeout_secs {
+            check_idle_timeout(secs)?;
+        }
+        self.with_conn("preference update", |c| {
+            let put = |key: &str, value: String| {
+                c.execute(
+                    "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+            };
+            if let Some(secs) = update.idle_timeout_secs {
+                put(KEY_IDLE_TIMEOUT, secs.to_string())?;
+            }
+            if let Some(lock) = update.lock_on_session_lock {
+                put(KEY_LOCK_ON_SESSION_LOCK, lock.to_string())?;
+            }
+            if let Some(keep) = update.keep_original {
+                put(KEY_KEEP_ORIGINAL, keep.to_string())?;
+            }
+            Ok(())
+        })?;
+        self.read_settings()
+    }
+
+    /// Delete the catalogue's location rows (known items and operations). Preferences stay.
+    /// Never touches protected packages, launchers or journals.
+    pub fn clear(&self) -> LwResult<()> {
+        self.with_conn("clear", |c| {
+            if let Err(e) = c.execute_batch("BEGIN; DELETE FROM known_items; DELETE FROM operations; COMMIT;") {
+                // A batch stops at the failing statement. Without this the transaction
+                // would stay open and swallow every later write on this connection.
+                if !c.is_autocommit() {
+                    let _ = c.execute_batch("ROLLBACK;");
+                }
+                return Err(e);
+            }
+            // secure_delete already overwrote the rows. VACUUM also drops the free pages.
+            if let Err(e) = c.execute_batch("VACUUM;") {
+                tracing::warn!(sqlite = %sql_code(&e), "couldn't compact the catalogue after clearing it");
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+impl Catalogue {
+    /// Make every later write fail, like a read-only or full disk does.
+    pub(crate) fn refuse_writes_for_tests(&self) {
+        self.lock().execute_batch("PRAGMA query_only = 1;").unwrap();
+    }
+}
+
+fn log_problem(problem: &OpenProblem) {
+    match problem {
+        OpenProblem::Corrupt(reason) => tracing::warn!(reason = %reason, "the recreated catalogue is still unreadable"),
+        OpenProblem::Newer(v) => {
+            tracing::warn!(version = v, "the catalogue was made by a newer Lockwell and is left unchanged")
+        }
+        OpenProblem::Other(reason) => tracing::warn!(reason = %reason, "the catalogue can't be opened"),
+    }
+}
+
+/// `INTERNAL` for an out of range timeout: the UI must only offer valid values.
+pub fn check_idle_timeout(secs: u64) -> LwResult<()> {
+    if (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(&secs) {
+        Ok(())
+    } else {
+        Err(LwError::internal(format!(
+            "the idle timeout must be between {MIN_IDLE_TIMEOUT_SECS} and {MAX_IDLE_TIMEOUT_SECS} seconds"
+        )))
+    }
+}
+
+fn parse_kind(text: &str) -> Option<ItemKind> {
+    match text {
+        "directory" => Some(ItemKind::Directory),
+        "file" => Some(ItemKind::File),
+        _ => None,
+    }
+}
+
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(2))?;
+    conn.pragma_update(None, "secure_delete", true)?;
+    Ok(())
+}
+
+fn open_memory() -> rusqlite::Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    configure(&conn)?;
+    migrate(&conn).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(conn)
+}
+
+fn open_file(path: &Path) -> Result<Connection, OpenProblem> {
+    let parent = path.parent().ok_or_else(|| OpenProblem::Other("the catalogue path has no parent".into()))?;
+    lockwell_platform::ensure_private_dir(parent).map_err(|e| OpenProblem::Other(e.code.to_string()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if !md.file_type().is_file() => {
+            return Err(OpenProblem::Corrupt("the catalogue path isn't a regular file".into()));
+        }
+        _ => {}
+    }
+    let conn = Connection::open(path).map_err(|e| classify(&e))?;
+    restrict_file(path);
+    configure(&conn).map_err(|e| classify(&e))?;
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| classify(&e))?;
+    if check != "ok" {
+        return Err(OpenProblem::Corrupt("integrity check failed".into()));
+    }
+    migrate(&conn)?;
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN (?1, ?2, ?3)",
+            params![TABLES[0], TABLES[1], TABLES[2]],
+            |r| r.get(0),
+        )
+        .map_err(|e| classify(&e))?;
+    if tables != TABLES.len() as i64 {
+        return Err(OpenProblem::Corrupt("tables are missing".into()));
+    }
+    Ok(conn)
+}
+
+fn classify(e: &rusqlite::Error) -> OpenProblem {
+    if is_corruption(e) {
+        OpenProblem::Corrupt(sql_code(e))
+    } else {
+        OpenProblem::Other(sql_code(e))
+    }
+}
+
+#[cfg(unix)]
+fn restrict_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(os_error = e.raw_os_error(), "couldn't restrict the catalogue file to the user");
+    }
+}
+
+#[cfg(windows)]
+fn restrict_file(_path: &Path) {
+    // The file inherits the ACL of the private data folder under %LOCALAPPDATA%.
+}
+
+fn current_version(conn: &Connection) -> rusqlite::Result<u32> {
+    let exists: Option<String> = conn
+        .query_row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if exists.is_none() {
+        return Ok(0);
+    }
+    let v: Option<i64> = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+    Ok(v.and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
+}
+
+fn migrate(conn: &Connection) -> Result<(), OpenProblem> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at_unix INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| classify(&e))?;
+    let current = current_version(conn).map_err(|e| classify(&e))?;
+    if current > CATALOGUE_SCHEMA_VERSION {
+        return Err(OpenProblem::Newer(current));
+    }
+    for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
+        let batch = format!(
+            "BEGIN; {sql} INSERT INTO schema_migrations (version, applied_at_unix) VALUES ({version}, {}); COMMIT;",
+            now_unix()
+        );
+        if let Err(e) = conn.execute_batch(&batch) {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(classify(&e));
+        }
+    }
+    Ok(())
+}
+
+fn remove_db_files(path: &Path) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let p = path.with_file_name(format!("{name}{suffix}"));
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(os_error = e.raw_os_error(), "couldn't remove an unreadable catalogue file"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data").join("catalogue.sqlite3");
+        (tmp, path)
+    }
+
+    fn item(launcher: &Path, package: PackageId) -> ItemRecord<'_> {
+        ItemRecord {
+            package_id: package,
+            engine_vault_id: None,
+            kind: ItemKind::Directory,
+            launcher,
+            display_name: "Personal",
+        }
+    }
+
+    #[test]
+    fn fresh_catalogue_is_migrated_with_defaults() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        assert!(cat.is_persistent());
+        assert!(path.is_file(), "created inside the missing private folder");
+        assert_eq!(cat.schema_version().unwrap(), CATALOGUE_SCHEMA_VERSION);
+        assert_eq!(
+            cat.settings(),
+            Settings { idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS, lock_on_session_lock: true, keep_original: false }
+        );
+        // The original is deleted after verification unless the user turns this on.
+        assert!(!cat.read_settings().unwrap().keep_original);
+        assert!(cat.list_items().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reopening_keeps_data_and_applies_migrations_once() {
+        let (_tmp, path) = temp();
+        let package = PackageId::new_random();
+        let launcher = PathBuf::from("/share/Personal.lwfolder");
+        {
+            let cat = Catalogue::open(&path);
+            cat.note_item(&item(&launcher, package)).unwrap();
+        }
+        let cat = Catalogue::open(&path);
+        assert_eq!(cat.list_items().unwrap().len(), 1);
+        let rows: i64 =
+            cat.with_conn("t", |c| c.query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn known_items_crud() {
+        let cat = Catalogue::open_in_memory();
+        assert!(!cat.is_persistent());
+        let package = PackageId::new_random();
+        let vault = EngineVaultId::new_random();
+        let a = PathBuf::from("/share/Personal.lwfolder");
+        let b = PathBuf::from("/share/Copy of Personal.lwfolder");
+        cat.note_item(&ItemRecord { engine_vault_id: Some(vault), ..item(&a, package) }).unwrap();
+        // A later sighting without the vault ID keeps it and updates the name.
+        cat.note_item(&ItemRecord { display_name: "Renamed", ..item(&a, package) }).unwrap();
+        // An alias of the same package is a separate row.
+        cat.note_item(&item(&b, package)).unwrap();
+        let other = PackageId::new_random();
+        cat.note_item(&ItemRecord { kind: ItemKind::File, ..item(Path::new("/x/a.pdf.lwfile"), other) }).unwrap();
+
+        let items = cat.list_items().unwrap();
+        assert_eq!(items.len(), 3);
+        let first = items.iter().find(|i| i.launcher == a).unwrap();
+        assert_eq!(first.engine_vault_id, Some(vault));
+        assert_eq!(first.display_name, "Renamed");
+        assert_eq!(items.iter().find(|i| i.package_id == other).unwrap().kind, ItemKind::File);
+
+        assert_eq!(cat.forget_package(package).unwrap(), 2);
+        let items = cat.list_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].package_id, other);
+    }
+
+    #[test]
+    fn idle_overrides_pick_the_shortest_valid_value() {
+        let cat = Catalogue::open_in_memory();
+        let package = PackageId::new_random();
+        cat.note_item(&item(Path::new("/a.lwfolder"), package)).unwrap();
+        cat.note_item(&item(Path::new("/b.lwfolder"), package)).unwrap();
+        assert!(cat.idle_overrides().unwrap().is_empty());
+        assert_eq!(cat.set_item_idle_timeout(package, Some(600)).unwrap(), 2);
+        assert_eq!(cat.idle_overrides().unwrap().get(&package), Some(&600));
+        assert_eq!(cat.set_item_idle_timeout(package, Some(1)).unwrap_err().code, ErrorCode::Internal);
+        cat.set_item_idle_timeout(package, None).unwrap();
+        assert!(cat.idle_overrides().unwrap().is_empty());
+        assert_eq!(cat.list_items().unwrap()[0].idle_timeout_secs, None);
+    }
+
+    #[test]
+    fn operation_rows() {
+        let cat = Catalogue::open_in_memory();
+        let op = OperationId::new_random();
+        let journal = OperationId::new_random();
+        let package = PackageId::new_random();
+        cat.record_operation_started(op, LongOperation::Protect, None).unwrap();
+        let rows = cat.list_operations().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].phase, "running");
+        assert_eq!(rows[0].kind, "protect");
+        cat.record_operation_finished(
+            op,
+            &OperationEnd {
+                phase: "failed",
+                package_id: Some(package),
+                journal_operation_id: Some(journal),
+                error: Some(ErrorCode::SourceChanged),
+            },
+        )
+        .unwrap();
+        let row = &cat.list_operations().unwrap()[0];
+        assert_eq!(row.phase, "failed");
+        assert_eq!(row.package_id, Some(package));
+        assert_eq!(row.journal_operation_id, Some(journal));
+        assert_eq!(row.error_code.as_deref(), Some("SOURCE_CHANGED"));
+    }
+
+    #[test]
+    fn a_cleared_claim_is_recorded_as_a_complete_operation() {
+        let cat = Catalogue::open_in_memory();
+        let package = PackageId::new_random();
+        cat.record_claim_cleared(package).unwrap();
+        let rows = cat.list_operations().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].kind.as_str(), rows[0].phase.as_str()), ("clearStaleClaim", "complete"));
+        assert_eq!(rows[0].package_id, Some(package));
+        assert_eq!(rows[0].journal_operation_id, None);
+    }
+
+    #[test]
+    fn operation_rows_are_pruned() {
+        let cat = Catalogue::open_in_memory();
+        for _ in 0..(MAX_OPERATION_ROWS + 5) {
+            cat.record_operation_started(OperationId::new_random(), LongOperation::Recover, None).unwrap();
+        }
+        assert_eq!(cat.list_operations().unwrap().len() as i64, MAX_OPERATION_ROWS);
+    }
+
+    #[test]
+    fn settings_update_and_bounds() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        let s = cat
+            .update_settings(&SettingsUpdate {
+                idle_timeout_secs: Some(900),
+                lock_on_session_lock: Some(false),
+                keep_original: None,
+            })
+            .unwrap();
+        assert_eq!(s, Settings { idle_timeout_secs: 900, lock_on_session_lock: false, keep_original: false });
+        let s =
+            cat.update_settings(&SettingsUpdate { lock_on_session_lock: Some(true), ..Default::default() }).unwrap();
+        assert_eq!(s, Settings { idle_timeout_secs: 900, lock_on_session_lock: true, keep_original: false });
+        for bad in [0, 59, MAX_IDLE_TIMEOUT_SECS + 1] {
+            let err = cat
+                .update_settings(&SettingsUpdate { idle_timeout_secs: Some(bad), ..Default::default() })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Internal);
+        }
+        drop(cat);
+        assert_eq!(Catalogue::open(&path).settings().idle_timeout_secs, 900);
+    }
+
+    #[test]
+    fn keep_original_is_stored_and_survives_a_reopen() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        let s = cat.update_settings(&SettingsUpdate { keep_original: Some(true), ..Default::default() }).unwrap();
+        assert!(s.keep_original);
+        assert_eq!(s.idle_timeout_secs, DEFAULT_IDLE_TIMEOUT_SECS, "the other settings keep their value");
+        drop(cat);
+        let cat = Catalogue::open(&path);
+        assert!(cat.read_settings().unwrap().keep_original);
+        let s = cat.update_settings(&SettingsUpdate { keep_original: Some(false), ..Default::default() }).unwrap();
+        assert!(!s.keep_original);
+        assert!(!Catalogue::open(&path).settings().keep_original);
+    }
+
+    #[test]
+    fn a_damaged_keep_original_value_counts_as_missing() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        cat.update_settings(&SettingsUpdate { keep_original: Some(true), ..Default::default() }).unwrap();
+        cat.lock().execute("UPDATE preferences SET value = 'yes' WHERE key = ?1", params![KEY_KEEP_ORIGINAL]).unwrap();
+        assert!(!cat.read_settings().unwrap().keep_original);
+        assert!(!cat.settings().keep_original);
+    }
+
+    #[test]
+    fn a_failed_preference_read_is_an_error_for_get_settings_only() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        cat.update_settings(&SettingsUpdate {
+            keep_original: Some(true),
+            idle_timeout_secs: Some(120),
+            ..Default::default()
+        })
+        .unwrap();
+        // Not damage that recreates the file: the table just can't be read.
+        cat.lock().execute_batch("ALTER TABLE preferences RENAME TO preferences_moved;").unwrap();
+        assert_eq!(cat.read_settings().unwrap_err().code, ErrorCode::Internal);
+        // The idle timer still runs, on the defaults.
+        assert_eq!(cat.settings(), Settings::default());
+    }
+
+    #[test]
+    fn clear_deletes_rows_only() {
+        let (tmp, path) = temp();
+        let payload = tmp.path().join(".lockwell-data").join("pkg");
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::write(payload.join("masterkey.cryptomator"), b"key").unwrap();
+        let cat = Catalogue::open(&path);
+        cat.note_item(&item(&payload, PackageId::new_random())).unwrap();
+        cat.record_operation_started(OperationId::new_random(), LongOperation::Protect, None).unwrap();
+        cat.update_settings(&SettingsUpdate { idle_timeout_secs: Some(120), ..Default::default() }).unwrap();
+        cat.clear().unwrap();
+        assert!(cat.list_items().unwrap().is_empty());
+        assert!(cat.list_operations().unwrap().is_empty());
+        assert_eq!(cat.settings().idle_timeout_secs, 120);
+        assert_eq!(std::fs::read(payload.join("masterkey.cryptomator")).unwrap(), b"key");
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn a_failed_clear_leaves_no_open_transaction_behind() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        cat.note_item(&item(Path::new("/before.lwfolder"), PackageId::new_random())).unwrap();
+        cat.refuse_writes_for_tests();
+        assert!(cat.clear().is_err());
+        assert!(cat.lock().is_autocommit(), "the failed clear left a transaction open");
+        cat.lock().execute_batch("PRAGMA query_only = 0;").unwrap();
+        // A later write must be committed, not held in a forgotten transaction.
+        cat.note_item(&item(Path::new("/after.lwfolder"), PackageId::new_random())).unwrap();
+        drop(cat);
+        let reopened = Catalogue::open(&path);
+        assert_eq!(reopened.list_items().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_file_is_recreated() {
+        let (_tmp, path) = temp();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0x5au8; 8192]).unwrap();
+        let cat = Catalogue::open(&path);
+        assert!(cat.is_persistent());
+        assert_eq!(cat.schema_version().unwrap(), CATALOGUE_SCHEMA_VERSION);
+        cat.note_item(&item(Path::new("/p.lwfolder"), PackageId::new_random())).unwrap();
+        drop(cat);
+        let header = std::fs::read(&path).unwrap();
+        assert!(header.starts_with(b"SQLite format 3\0"));
+        assert_eq!(Catalogue::open(&path).list_items().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn database_without_tables_is_recreated() {
+        let (_tmp, path) = temp();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_unix INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, 0);",
+            )
+            .unwrap();
+        }
+        let cat = Catalogue::open(&path);
+        assert!(cat.is_persistent());
+        assert!(cat.list_items().unwrap().is_empty());
+    }
+
+    #[test]
+    fn newer_schema_is_left_alone() {
+        let (_tmp, path) = temp();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_unix INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (99, 0);
+                 CREATE TABLE future (x);",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let cat = Catalogue::open(&path);
+        assert!(!cat.is_persistent());
+        // The temporary catalogue still works.
+        cat.note_item(&item(Path::new("/p.lwfolder"), PackageId::new_random())).unwrap();
+        assert_eq!(cat.list_items().unwrap().len(), 1);
+        drop(cat);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn directory_at_the_catalogue_path_falls_back_to_memory() {
+        let (_tmp, path) = temp();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("keep.txt"), b"x").unwrap();
+        let cat = Catalogue::open(&path);
+        assert!(!cat.is_persistent());
+        assert_eq!(cat.settings(), Settings::default());
+        assert!(path.join("keep.txt").exists(), "nothing of the user's is removed");
+    }
+
+    /// Text SIDs of every ACE in the DACL of `path`, and whether the DACL is protected.
+    #[cfg(windows)]
+    fn file_dacl(path: &Path) -> (bool, Vec<String>) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
+            PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        };
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated. `dacl` points into `sd`, freed below.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(rc, 0, "GetNamedSecurityInfoW failed");
+        assert!(!dacl.is_null(), "no DACL means everyone has access");
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: `sd` is the valid descriptor returned above.
+        assert_ne!(unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) }, 0);
+        let mut sids = Vec::new();
+        // SAFETY: `dacl` is a valid ACL inside `sd`.
+        for i in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut ace: *mut std::ffi::c_void = ptr::null_mut();
+            // SAFETY: `i` is below the ACE count.
+            assert_ne!(unsafe { GetAce(dacl, i, &mut ace) }, 0);
+            // SAFETY: allowed and denied ACEs share this layout: header, mask, then the SID.
+            let sid = unsafe { &(*(ace as *const ACCESS_ALLOWED_ACE)).SidStart as *const u32 as *mut std::ffi::c_void };
+            let mut text: *mut u16 = ptr::null_mut();
+            // SAFETY: `sid` points to the SID inside the ACE. `text` is freed with LocalFree.
+            assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+            // SAFETY: `text` is NUL-terminated, from ConvertSidToStringSidW.
+            let len = (0..).take_while(|&n| unsafe { *text.add(n) } != 0).count();
+            // SAFETY: `text` holds `len` UTF-16 units before the NUL.
+            sids.push(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) }));
+            // SAFETY: allocated by ConvertSidToStringSidW, freed once.
+            unsafe { LocalFree(text.cast()) };
+        }
+        // SAFETY: allocated by GetNamedSecurityInfoW, freed once.
+        unsafe { LocalFree(sd) };
+        (control & SE_DACL_PROTECTED != 0, sids)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalogue_file_is_private_on_windows() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        cat.note_item(&item(Path::new("C:\\share\\Personal.lwfolder"), PackageId::new_random())).unwrap();
+        let me = lockwell_platform::user_identity().unwrap();
+        for checked in [path.parent().unwrap(), path.as_path()] {
+            let (protected, sids) = file_dacl(checked);
+            assert!(sids.contains(&me), "{}: {sids:?}", checked.display());
+            for sid in &sids {
+                assert!(sid == &me || sid == "S-1-5-18", "{} grants access to {sid}", checked.display());
+            }
+            if checked == path.parent().unwrap() {
+                assert!(protected, "the private folder must not inherit its parent's ACL");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalogue_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, path) = temp();
+        let _cat = Catalogue::open(&path);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}

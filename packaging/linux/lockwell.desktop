@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Lockwell
+GenericName=Protected folder and file opener
+Comment=Unlock and open password protected folders and files
+Exec=lockwell open %f
+TryExec=lockwell
+Icon=lockwell
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=encrypt;password;lock;protect;folder;file;
+MimeType=application/x-lockwell-folder;application/x-lockwell-file;

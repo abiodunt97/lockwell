@@ -1,0 +1,43 @@
+# Disposable Samba share for Lockwell SMB tests. Synthetic test data only.
+#
+#   cd tests/smb
+#   export LOCKWELL_SMB_PASSWORD='<throwaway test password>'    # PowerShell: $env:LOCKWELL_SMB_PASSWORD = '...'
+#   docker compose up -d
+#   docker compose down -v      # stop and delete the share and all its data
+#
+# See README.md for mounting it from Windows, Linux and macOS.
+#
+# Image: dockurr/samba (Alpine with Samba 4.23, maintained, multi-arch). It reads USER and
+# PASS, creates that account in the "smb" group, and uses the smb.conf mounted below.
+#
+# PIN THE DIGEST before results count as evidence. The tag below can be re-pushed. On
+# 2026-12-04 Docker Hub listed this digest for the tag:
+#   dockurr/samba:4.23.10@sha256:2a0452a12b7a244a22f18d0f233101bb8d4952b5500ae263905e3b9dad3bf2ae
+# Check it with `docker buildx imagetools inspect dockurr/samba:4.23.10`, then use the
+# tag@digest form as the image value.
+
+name: lockwell-smb-test
+
+services:
+  samba:
+    image: dockurr/samba:4.23.10
+    container_name: lockwell-smb-test
+    environment:
+      USER: ${LOCKWELL_SMB_USER:-lockwelltest}
+      # A throwaway password for this disposable share. Never reuse a real password.
+      # Compose refuses to start when it isn't set, so no default password exists.
+      PASS: ${LOCKWELL_SMB_PASSWORD:?set LOCKWELL_SMB_PASSWORD to a throwaway test password}
+    ports:
+      # Localhost on port 1445 by default, so the share isn't reachable from the network.
+      # For Windows clients (port 445 only) run this on a separate Linux test host with
+      # LOCKWELL_SMB_BIND=<that host's test-network IP> and LOCKWELL_SMB_PORT=445.
+      - "${LOCKWELL_SMB_BIND:-127.0.0.1}:${LOCKWELL_SMB_PORT:-1445}:445"
+    volumes:
+      - ./smb.conf:/etc/samba/smb.conf:ro
+      # Named volume: the Docker host filesystem keeps xattrs, which streams_xattr needs.
+      - lockwelltest-data:/shared
+    restart: "no"
+    stop_grace_period: 10s
+
+volumes:
+  lockwelltest-data:

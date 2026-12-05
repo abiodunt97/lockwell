@@ -1,0 +1,20 @@
+[package]
+name = "lockwell-core"
+description = "Lockwell domain types: identifiers, item kinds, error taxonomy, state machine, secrets and layout constants."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

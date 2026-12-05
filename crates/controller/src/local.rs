@@ -1,0 +1,1564 @@
+//! The real [`Backend`]: workflows from `lockwell-operations` plus the session registry.
+//!
+//! The registry lock is never held while a worker runs. An unlock (password check, mount)
+//! or a lock (unmount, flush) of one item can take long on slow or lost network storage,
+//! and must not hold back locking, opening or listing other items. While an unlock runs the
+//! package is marked as opening, and while a lock runs the session is marked as locking, so
+//! a second request for the same item gets `ITEM_BUSY` instead of racing it.
+//!
+//! Before a locked item asks for its password, a worker is started once to check that a
+//! mount provider exists (plan 6.3 step 2). The answer is kept for [`MOUNT_CHECK_TTL`], so
+//! repeated double-clicks don't start a worker each time.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use lockwell_coordinator::ClaimStatus;
+use lockwell_core::{AccessMode, ErrorCode, LwError, LwResult, PackageId, ProgressSink, SessionId};
+use lockwell_operations::protect::{
+    OriginalDisposition, OriginalPolicy, ProtectFileRequest, ProtectOutcome, ProtectRequest, protect_file,
+    protect_folder,
+};
+use lockwell_operations::restore::{PackageDisposition, RemoveProtectionRequest, remove_protection};
+use lockwell_operations::rewrap::{ChangePasswordRequest, change_password};
+use lockwell_operations::selection::{ProtectPreflight, preflight_file, preflight_folder};
+use lockwell_operations::session::{
+    ItemStatus, LockResult, UnlockRequest, UnlockedSession, check_mount_provider, inspect_item, lock, reopen_item,
+    unlock,
+};
+use lockwell_operations::stale_claim::{ClearClaimRequest, LocalSession, LocalUse, inspect_stale_claim};
+use lockwell_operations::{OpContext, RecoveryDecision, list_pending, recover};
+
+use crate::backend::{Backend, OpenOutcome, OperationRegistry, PendingList, RunningOperation, SessionActivity};
+use crate::catalogue::{Catalogue, ItemRecord};
+use crate::mounts::MountScan;
+use crate::protocol::{
+    ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClaimState, ClaimView, ClearStaleClaimArgs, ItemView,
+    MAX_WARNINGS, MarkerView, OpenArgs, OriginalView, PackageView, PasswordChangedView, PendingView, PreflightView,
+    ProtectArgs, ProtectedView, RecoverArgs, RecoveredView, RecoveryChoice, RemoveProtectionArgs, RemovedView,
+    SessionView, UnreadableRecordView,
+};
+
+/// How long the answer of the mount provider check is reused.
+pub const MOUNT_CHECK_TTL: Duration = Duration::from_secs(30);
+
+pub struct LocalBackend {
+    context: OpContext,
+    catalogue: Arc<Catalogue>,
+    operations: OperationRegistry,
+    registry: Mutex<Registry>,
+    /// The last mount provider check and when it ran. Held while a check runs, so 2
+    /// double-clicks at once start 1 worker.
+    mount_check: Mutex<Option<(Instant, LwResult<()>)>>,
+    /// Lists Lockwell mounts on this computer for the stale claim recovery.
+    mount_scan: MountScan,
+}
+
+#[derive(Default)]
+struct Registry {
+    sessions: HashMap<SessionId, Active>,
+    /// Packages with an unlock running.
+    opening: HashSet<PackageId>,
+    /// Sessions with a lock attempt running, as they were when it started.
+    locking: HashMap<SessionId, (SessionView, Instant)>,
+}
+
+impl Registry {
+    fn busy_with(&self, package_id: PackageId) -> Option<&'static str> {
+        if self.opening.contains(&package_id) {
+            Some("this item is being unlocked right now")
+        } else if self.locking.values().any(|(view, _)| view.package_id == package_id) {
+            Some("a lock attempt for this item is running right now")
+        } else {
+            None
+        }
+    }
+}
+
+/// Clears an `opening` or `locking` mark when the work ends, also on a panic.
+enum Mark {
+    Opening(PackageId),
+    Locking(SessionId),
+}
+
+struct MarkGuard<'a> {
+    registry: &'a Mutex<Registry>,
+    mark: Mark,
+}
+
+impl Drop for MarkGuard<'_> {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.mark {
+            Mark::Opening(package_id) => {
+                registry.opening.remove(&package_id);
+            }
+            Mark::Locking(session_id) => {
+                registry.locking.remove(&session_id);
+            }
+        }
+    }
+}
+
+struct Active {
+    session: UnlockedSession,
+    last_activity: Instant,
+    needs_attention: Option<ErrorCode>,
+    /// The mount is in place and usable. A lock attempt that found open files keeps this
+    /// (the item is simply still unlocked). One that left the storage or the write state
+    /// in doubt clears it, and the session then can't be reopened until it's sorted out.
+    healthy: bool,
+}
+
+impl Active {
+    fn view(&self) -> SessionView {
+        let session = &self.session;
+        SessionView {
+            session_id: session.session_id,
+            package_id: session.package_id,
+            kind: session.kind,
+            launcher: session.launcher.clone(),
+            display_name: session.display_name.clone(),
+            mount_point: session.mount_point.clone(),
+            primary_file: session.primary_file.clone(),
+            notice: session.notice.clone(),
+            read_only: session.mode == AccessMode::ReadOnly,
+            unlocked_at_unix: session.unlocked_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            idle_secs: self.last_activity.elapsed().as_secs(),
+            locking: false,
+            needs_attention: self.needs_attention,
+        }
+    }
+}
+
+impl LocalBackend {
+    pub fn new(context: OpContext, catalogue: Arc<Catalogue>) -> Self {
+        Self {
+            context,
+            catalogue,
+            operations: OperationRegistry::new(),
+            registry: Mutex::default(),
+            mount_check: Mutex::default(),
+            mount_scan: crate::mounts::default_scan(),
+        }
+    }
+
+    /// Use `scan` instead of looking at this computer's drives (tests).
+    pub fn with_mount_scan(mut self, scan: MountScan) -> Self {
+        self.mount_scan = scan;
+        self
+    }
+
+    /// Plan 6.3 step 2: is a mount provider there? A ready provider and a missing one are
+    /// remembered for [`MOUNT_CHECK_TTL`]. Other failures (a worker that didn't answer)
+    /// aren't, so the next double-click tries again.
+    fn mount_provider_ready(&self) -> LwResult<()> {
+        let mut cached = self.mount_check.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, answer)) = cached.as_ref()
+            && at.elapsed() < MOUNT_CHECK_TTL
+        {
+            return answer.clone();
+        }
+        let answer = check_mount_provider(&self.context);
+        *cached = match &answer {
+            Ok(()) => Some((Instant::now(), Ok(()))),
+            Err(error) if error.code == ErrorCode::DependencyMissing => Some((Instant::now(), answer.clone())),
+            Err(_) => None,
+        };
+        answer
+    }
+
+    /// Plan 6.6: maintenance needs the item locked. A session of this controller on the
+    /// same package (same parent folder) is locked first, through the normal graceful lock.
+    /// If that finds open files (`OPEN_HANDLES`) or anything else, the session stays
+    /// unlocked, the error is returned and the maintenance doesn't start. A claim of
+    /// another device is left alone: the maintenance claim then gives `ITEM_BUSY`.
+    fn lock_own_session(&self, status: &ItemStatus) -> LwResult<()> {
+        let session_id = {
+            let registry = self.registry();
+            if let Some(reason) = registry.busy_with(status.package_id) {
+                return Err(LwError::new(ErrorCode::ItemBusy, reason));
+            }
+            registry
+                .sessions
+                .values()
+                .find(|active| {
+                    active.session.package_id == status.package_id
+                        && active.session.launcher.parent() == status.launcher.parent()
+                })
+                .map(|active| active.session.session_id)
+        };
+        match session_id {
+            Some(session_id) => self.lock(session_id),
+            None => Ok(()),
+        }
+    }
+
+    /// What this controller uses, and the Lockwell drives on this computer that none of
+    /// its sessions accounts for, for the stale claim recovery. The drives are looked at
+    /// after the registry lock is let go, because a drive may take a while to answer. The
+    /// mounts of this controller's own sessions are skipped, never queried.
+    fn local_use(&self) -> LocalUse {
+        let (sessions, own_mounts) = {
+            let registry = self.registry();
+            let mut sessions = Vec::new();
+            let mut own_mounts = Vec::new();
+            for active in registry.sessions.values() {
+                let session = &active.session;
+                sessions.push(LocalSession { package_id: session.package_id, session_id: Some(session.session_id) });
+                own_mounts.push(session.mount_point.clone());
+            }
+            for (view, _) in registry.locking.values() {
+                sessions.push(LocalSession { package_id: view.package_id, session_id: Some(view.session_id) });
+                own_mounts.push(view.mount_point.clone());
+            }
+            for package_id in &registry.opening {
+                sessions.push(LocalSession { package_id: *package_id, session_id: None });
+            }
+            (sessions, own_mounts)
+        };
+        LocalUse { sessions, unexplained_mounts: (self.mount_scan)(&own_mounts) }
+    }
+
+    /// The registry. A panic elsewhere never leaves it half changed (every change is 1
+    /// map operation), so a poisoned lock is still used: live sessions must not be lost.
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The view of a finished protect, for a folder or a file. The new item is noted in the
+    /// catalogue on the way.
+    fn protected(&self, op: &RunningOperation, outcome: ProtectOutcome) -> ProtectedView {
+        if let Ok(info) = self.inspect_item(&outcome.launcher) {
+            self.note_item(&info);
+        }
+        ProtectedView {
+            operation_id: op.id,
+            journal_operation_id: outcome.operation_id,
+            launcher: outcome.launcher,
+            package_id: outcome.package_id,
+            engine_vault_id: outcome.engine_vault_id,
+            files: outcome.files,
+            dirs: outcome.dirs,
+            bytes: outcome.bytes,
+            original: match outcome.original {
+                OriginalDisposition::Deleted => OriginalView::Deleted {},
+                OriginalDisposition::Retained { path } => OriginalView::Retained { path },
+            },
+            warnings_total: outcome.warnings.len() as u64,
+            warnings: outcome.warnings.into_iter().take(MAX_WARNINGS).collect(),
+        }
+    }
+
+    fn note_item(&self, info: &ItemView) {
+        if let Err(error) = self.catalogue.note_item(&ItemRecord {
+            package_id: info.package_id,
+            engine_vault_id: None,
+            kind: info.kind,
+            launcher: &info.launcher,
+            display_name: &info.display_name,
+        }) {
+            tracing::warn!(code = %error.code, "could not update the local catalogue");
+        }
+    }
+}
+
+impl Backend for LocalBackend {
+    fn operations(&self) -> &OperationRegistry {
+        &self.operations
+    }
+
+    fn preflight_protect(&self, path: &Path) -> LwResult<PreflightView> {
+        preflight_folder(&self.context, path).map(preflight_view)
+    }
+
+    fn protect_folder(
+        &self,
+        op: &RunningOperation,
+        args: ProtectArgs,
+        progress: &mut dyn ProgressSink,
+    ) -> LwResult<ProtectedView> {
+        let outcome = protect_folder(
+            &self.context,
+            ProtectRequest {
+                source: args.path,
+                password: args.password,
+                confirmation: args.confirmation,
+                display_stem: args.display_stem,
+                acknowledged_quiescence: args.acknowledged_quiescence,
+                original: original_policy(args.keep_original),
+            },
+            progress,
+            &op.cancel,
+        )?;
+        Ok(self.protected(op, outcome))
+    }
+
+    fn preflight_protect_file(&self, path: &Path) -> LwResult<PreflightView> {
+        preflight_file(&self.context, path).map(preflight_view)
+    }
+
+    fn protect_file(
+        &self,
+        op: &RunningOperation,
+        args: ProtectArgs,
+        progress: &mut dyn ProgressSink,
+    ) -> LwResult<ProtectedView> {
+        let outcome = protect_file(
+            &self.context,
+            ProtectFileRequest {
+                source: args.path,
+                password: args.password,
+                confirmation: args.confirmation,
+                display_stem: args.display_stem,
+                acknowledged_quiescence: args.acknowledged_quiescence,
+                original: original_policy(args.keep_original),
+            },
+            progress,
+            &op.cancel,
+        )?;
+        Ok(self.protected(op, outcome))
+    }
+
+    fn inspect_item(&self, path: &Path) -> LwResult<ItemView> {
+        let status = inspect_item(&self.context, path)?;
+        let registry = self.registry();
+        let current = registry
+            .sessions
+            .values()
+            .find(|active| active.session.package_id == status.package_id)
+            .map(|active| active.session.session_id)
+            .or_else(|| {
+                registry
+                    .locking
+                    .values()
+                    .find(|(view, _)| view.package_id == status.package_id)
+                    .map(|(v, _)| v.session_id)
+            });
+        Ok(item_view(status, current))
+    }
+
+    fn open_item(&self, args: OpenArgs) -> LwResult<OpenOutcome> {
+        // Read the launcher and the share before taking the registry lock: storage can be slow.
+        let status = inspect_item(&self.context, &args.path)?;
+        if status.pending_operation.is_some() {
+            return Err(LwError::new(
+                ErrorCode::RecoveryRequired,
+                "finish the pending operation before opening the item",
+            ));
+        }
+        let mut registry = self.registry();
+        if let Some(active) = registry.sessions.values_mut().find(|entry| entry.session.package_id == status.package_id)
+        {
+            // Another copy may carry the same UUID. Require the same physical package
+            // location before reusing the current session.
+            if active.session.launcher.parent() != status.launcher.parent() {
+                return Err(LwError::new(ErrorCode::ItemBusy, "this package ID is already open from another location"));
+            }
+            if active.session.engine_vault_id != status.engine_vault_id {
+                return Err(LwError::new(
+                    ErrorCode::VaultIdMismatch,
+                    "launcher differs from the active authenticated vault",
+                ));
+            }
+            active.session.verify_claim()?;
+            if !active.healthy || !std::fs::metadata(&active.session.mount_point).is_ok_and(|meta| meta.is_dir()) {
+                return Err(LwError::new(
+                    ErrorCode::RecoveryRequired,
+                    "the local mount needs attention before it can be reopened",
+                ));
+            }
+            active.last_activity = Instant::now();
+            let mut view = active.view();
+            let target = active.session.reopen_target();
+            // Opening asks the mount and starts a program, so the registry isn't held for
+            // it. A lock that wins the race leaves nothing to open, which is only logged.
+            drop(registry);
+            view.notice = reopen_item(&self.context, &target, args.launch)?;
+            return Ok(OpenOutcome::AlreadyUnlocked(view));
+        }
+        if let Some(reason) = registry.busy_with(status.package_id) {
+            return Err(LwError::new(ErrorCode::ItemBusy, reason));
+        }
+        if !status.claim.is_free() {
+            return Err(LwError::new(ErrorCode::ItemBusy, status.claim.describe()));
+        }
+        let info = item_view(status, None);
+        let Some(password) = args.password else {
+            // A password is only asked for when it can be used: the check starts a worker,
+            // so the registry isn't held for it. The unlock checks again with its own worker.
+            drop(registry);
+            self.mount_provider_ready()?;
+            return Ok(OpenOutcome::NeedsPassword(info));
+        };
+        registry.opening.insert(info.package_id);
+        drop(registry);
+        let _opening = MarkGuard { registry: &self.registry, mark: Mark::Opening(info.package_id) };
+        let session = unlock(
+            &self.context,
+            UnlockRequest {
+                launcher: args.path,
+                password,
+                mode: if args.read_only {
+                    AccessMode::ReadOnly
+                } else {
+                    AccessMode::ReadWrite
+                },
+                open_file_manager: args.launch,
+            },
+        )?;
+        let active = Active { session, last_activity: Instant::now(), needs_attention: None, healthy: true };
+        let view = active.view();
+        {
+            let mut registry = self.registry();
+            registry.opening.remove(&info.package_id);
+            registry.sessions.insert(view.session_id, active);
+        }
+        self.note_item(&info);
+        Ok(OpenOutcome::Unlocked(view))
+    }
+
+    fn lock(&self, session_id: SessionId) -> LwResult<()> {
+        let active = {
+            let mut registry = self.registry();
+            if registry.locking.contains_key(&session_id) {
+                return Err(LwError::new(ErrorCode::ItemBusy, "a lock attempt for this item is running right now"));
+            }
+            let active = registry
+                .sessions
+                .remove(&session_id)
+                .ok_or_else(|| LwError::new(ErrorCode::InvalidSelection, "there is no such unlocked session"))?;
+            let mut view = active.view();
+            view.locking = true;
+            registry.locking.insert(session_id, (view, active.last_activity));
+            active
+        };
+        let _locking = MarkGuard { registry: &self.registry, mark: Mark::Locking(session_id) };
+        let last_activity = active.last_activity;
+        let (session, error, healthy) = match lock(&self.context, active.session) {
+            LockResult::Locked { .. } => return Ok(()),
+            LockResult::Busy { session, error } => (session, error, true),
+            LockResult::NeedsAttention { session, error } => (session, error, false),
+        };
+        let mut registry = self.registry();
+        registry.locking.remove(&session_id);
+        registry
+            .sessions
+            .insert(session_id, Active { session, last_activity, needs_attention: Some(error.code), healthy });
+        Err(error)
+    }
+
+    fn list_sessions(&self) -> Vec<SessionView> {
+        let registry = self.registry();
+        let mut list: Vec<_> = registry
+            .sessions
+            .values()
+            .map(Active::view)
+            .chain(registry.locking.values().map(|(view, _)| view.clone()))
+            .collect();
+        list.sort_by_key(|view| view.session_id);
+        list
+    }
+
+    fn session_activity(&self) -> Vec<SessionActivity> {
+        let registry = self.registry();
+        let unlocked = registry.sessions.values().map(|active| SessionActivity {
+            session_id: active.session.session_id,
+            package_id: active.session.package_id,
+            last_activity: active.last_activity,
+            locking: false,
+        });
+        let locking = registry.locking.values().map(|(view, last_activity)| SessionActivity {
+            session_id: view.session_id,
+            package_id: view.package_id,
+            last_activity: *last_activity,
+            locking: true,
+        });
+        unlocked.chain(locking).collect()
+    }
+
+    fn change_password(
+        &self,
+        op: &RunningOperation,
+        args: ChangePasswordArgs,
+        progress: &mut dyn ProgressSink,
+    ) -> LwResult<PasswordChangedView> {
+        let request = ChangePasswordRequest {
+            launcher: args.path,
+            old: args.old,
+            new: args.new,
+            confirmation: args.confirmation,
+        };
+        // A request that can't succeed never locks the item.
+        lockwell_operations::rewrap::check_request(&request)?;
+        self.lock_own_session(&inspect_item(&self.context, &request.launcher)?)?;
+        let outcome = change_password(&self.context, request, progress, &op.cancel)?;
+        Ok(PasswordChangedView {
+            operation_id: op.id,
+            journal_operation_id: outcome.operation_id,
+            old_password_rejected: outcome.old_password_rejected,
+        })
+    }
+
+    fn remove_protection(
+        &self,
+        op: &RunningOperation,
+        args: RemoveProtectionArgs,
+        progress: &mut dyn ProgressSink,
+    ) -> LwResult<RemovedView> {
+        let request = RemoveProtectionRequest {
+            launcher: args.path,
+            password: args.password,
+            destination_name: args.destination_name,
+            delete_package: args.delete_package,
+            acknowledged_plaintext: args.acknowledged_plaintext,
+        };
+        // A request that can't succeed never locks the item.
+        lockwell_operations::restore::check_request(&request)?;
+        let status = inspect_item(&self.context, &request.launcher)?;
+        let package_id = status.package_id;
+        self.lock_own_session(&status)?;
+        let outcome = remove_protection(&self.context, request, progress, &op.cancel)?;
+        let package = match outcome.package {
+            PackageDisposition::Deleted => {
+                if let Err(error) = self.catalogue.forget_package(package_id) {
+                    tracing::warn!(code = %error.code, "could not remove a catalogue item");
+                }
+                PackageView::Deleted {}
+            }
+            PackageDisposition::Retained { launcher, package_dir } => PackageView::Retained { launcher, package_dir },
+        };
+        Ok(RemovedView {
+            operation_id: op.id,
+            journal_operation_id: outcome.operation_id,
+            package_id: Some(package_id),
+            restored: outcome.restored,
+            package,
+            extra_files: outcome.extra_files,
+        })
+    }
+
+    fn list_pending(&self) -> LwResult<PendingList> {
+        let report = list_pending(&self.context)?;
+        Ok(PendingList {
+            operations: report
+                .operations
+                .into_iter()
+                .map(|entry| PendingView {
+                    operation_id: entry.operation_id,
+                    kind: entry.kind,
+                    phase: entry.phase,
+                    parent: entry.parent,
+                    description: entry.description,
+                    needs_password: entry.needs_password,
+                    last_error: entry.last_error,
+                })
+                .collect(),
+            unreadable: report
+                .unreadable
+                .into_iter()
+                .map(|record| UnreadableRecordView {
+                    path: record.path,
+                    code: record.error.code,
+                    message: record.error.message,
+                })
+                .collect(),
+        })
+    }
+
+    fn recover(
+        &self,
+        op: &RunningOperation,
+        args: RecoverArgs,
+        progress: &mut dyn ProgressSink,
+    ) -> LwResult<RecoveredView> {
+        let decision = match args.decision {
+            RecoveryChoice::Automatic => RecoveryDecision::Automatic,
+            RecoveryChoice::RollBack => RecoveryDecision::RollBack,
+            RecoveryChoice::RollForward => RecoveryDecision::RollForward,
+        };
+        let result = if let Some(replacement) = args.replacement_password.as_ref() {
+            if args.decision != RecoveryChoice::Automatic {
+                return Err(LwError::new(
+                    ErrorCode::InvalidSelection,
+                    "password change recovery selects the safe action automatically",
+                ));
+            }
+            let original = args
+                .password
+                .as_ref()
+                .ok_or_else(|| LwError::new(ErrorCode::InvalidSelection, "enter the original password as well"))?;
+            lockwell_operations::rewrap::recover_password_change(
+                &self.context,
+                args.operation_id,
+                original,
+                replacement,
+                progress,
+                &op.cancel,
+            )?
+        } else {
+            recover(&self.context, args.operation_id, args.password.as_ref(), decision, progress, &op.cancel)?
+        };
+        Ok(RecoveredView {
+            operation_id: op.id,
+            journal_operation_id: result.operation_id,
+            state: result.state,
+            message: result.message,
+        })
+    }
+
+    fn inspect_claim(&self, path: &Path) -> LwResult<ClaimRecoveryView> {
+        let report = inspect_stale_claim(&self.context, path, &self.local_use())?;
+        Ok(ClaimRecoveryView {
+            launcher: report.launcher,
+            display_name: report.display_name,
+            package_id: report.package_id,
+            description: report.claim.describe(),
+            claim: report.claim.into(),
+        })
+    }
+
+    fn clear_stale_claim(&self, args: ClearStaleClaimArgs) -> LwResult<ClaimClearedView> {
+        let request =
+            ClearClaimRequest { launcher: args.path, observed: args.observed.into(), confirmed: args.confirmed };
+        let outcome = lockwell_operations::stale_claim::clear_stale_claim(&self.context, request, &self.local_use())?;
+        if outcome.cleared
+            && let Err(error) = self.catalogue.record_claim_cleared(outcome.report.package_id)
+        {
+            tracing::warn!(code = %error.code, "could not record the cleared claim in the local catalogue");
+        }
+        Ok(ClaimClearedView {
+            launcher: outcome.report.launcher,
+            display_name: outcome.report.display_name,
+            package_id: outcome.report.package_id,
+            cleared: outcome.cleared,
+        })
+    }
+}
+
+fn original_policy(keep_original: bool) -> OriginalPolicy {
+    if keep_original {
+        OriginalPolicy::Keep
+    } else {
+        OriginalPolicy::Delete
+    }
+}
+
+fn preflight_view(result: ProtectPreflight) -> PreflightView {
+    PreflightView {
+        source: result.source,
+        parent: result.parent,
+        name: result.name,
+        kind: result.kind,
+        files: result.inventory.files,
+        dirs: result.inventory.dirs,
+        bytes: result.inventory.bytes,
+        warnings: result.warnings.iter().take(MAX_WARNINGS).map(ToString::to_string).collect(),
+        warnings_total: result.warnings.len() as u64,
+        required_bytes: result.required_bytes,
+        available_bytes: result.available_bytes,
+        is_network: result.is_network,
+    }
+}
+
+fn item_view(status: ItemStatus, unlocked_session: Option<SessionId>) -> ItemView {
+    let (state, purpose) = match &status.claim {
+        ClaimStatus::Free => (ClaimState::Free, None),
+        ClaimStatus::Held(info) => (ClaimState::Held, Some(info.purpose)),
+        ClaimStatus::Incomplete => (ClaimState::Incomplete, None),
+        ClaimStatus::Unreadable(_) => (ClaimState::Unreadable, None),
+    };
+    ItemView {
+        launcher: status.launcher,
+        display_name: status.display_name,
+        kind: status.kind,
+        package_id: status.package_id,
+        claim: ClaimView { state, purpose, description: status.claim.describe() },
+        pending_operation: status.pending_operation.map(|marker| MarkerView {
+            operation_id: marker.operation_id,
+            kind: marker.kind,
+            phase: marker.phase,
+        }),
+        unlocked_session,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Condvar;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use lockwell_core::{CancelToken, EngineVaultId, ItemKind, NoProgress, OperationId, Secret};
+    use lockwell_engine_api::{
+        CloseReport, EngineInfo, MockController, MockEngine, MountInfo, MountTarget, TreeEntry, TreeSummary,
+        VaultEngine, VaultHandle,
+    };
+    use lockwell_operations::context::FakePlatform;
+    use lockwell_operations::{EngineFactory, Journal, NoFaults};
+
+    use super::*;
+    use crate::protocol::{LongOperation, ObservedClaim};
+
+    const PASSWORD: &str = "synthetic backend test password";
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn password() -> Secret {
+        Secret::from_string(PASSWORD.to_owned())
+    }
+
+    /// A one-shot trap: once armed, the next thread to pass is held until released.
+    #[derive(Default)]
+    struct Trap {
+        state: Mutex<TrapState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct TrapState {
+        armed: bool,
+        caught: bool,
+        released: bool,
+    }
+
+    impl Trap {
+        fn arm(&self) {
+            *self.state.lock().unwrap() = TrapState { armed: true, ..TrapState::default() };
+        }
+
+        fn pass(&self) {
+            let mut state = self.state.lock().unwrap();
+            if !state.armed {
+                return;
+            }
+            state.armed = false;
+            state.caught = true;
+            self.changed.notify_all();
+            while !state.released {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+
+        fn wait_caught(&self) {
+            let state = self.state.lock().unwrap();
+            let (state, _) = self.changed.wait_timeout_while(state, WAIT, |s| !s.caught).unwrap();
+            assert!(state.caught, "nothing reached the trap");
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().released = true;
+            self.changed.notify_all();
+        }
+    }
+
+    struct Factory {
+        engine: MockController,
+        spawn: Arc<Trap>,
+        unmount: Arc<Trap>,
+    }
+
+    impl EngineFactory for Factory {
+        fn spawn(&self) -> LwResult<Box<dyn VaultEngine>> {
+            self.spawn.pass();
+            Ok(Box::new(TrappedEngine {
+                inner: MockEngine::with_controller(self.engine.clone()),
+                unmount: Arc::clone(&self.unmount),
+            }))
+        }
+    }
+
+    /// The mock engine, with a trap in front of `unmount`.
+    struct TrappedEngine {
+        inner: MockEngine,
+        unmount: Arc<Trap>,
+    }
+
+    impl VaultEngine for TrappedEngine {
+        fn hello(&mut self) -> LwResult<EngineInfo> {
+            self.inner.hello()
+        }
+        fn initialize(&mut self, vault_dir: &Path, password: &Secret) -> LwResult<EngineVaultId> {
+            self.inner.initialize(vault_dir, password)
+        }
+        fn authenticate(&mut self, vault_dir: &Path, password: &Secret) -> LwResult<VaultHandle> {
+            self.inner.authenticate(vault_dir, password)
+        }
+        fn import_tree(
+            &mut self,
+            vault: &VaultHandle,
+            source_root: &Path,
+            on_entry: &mut dyn FnMut(TreeEntry),
+            progress: &mut dyn ProgressSink,
+            cancel: &CancelToken,
+        ) -> LwResult<TreeSummary> {
+            self.inner.import_tree(vault, source_root, on_entry, progress, cancel)
+        }
+        fn list_tree(
+            &mut self,
+            vault: &VaultHandle,
+            hashes: bool,
+            on_entry: &mut dyn FnMut(TreeEntry),
+            progress: &mut dyn ProgressSink,
+            cancel: &CancelToken,
+        ) -> LwResult<TreeSummary> {
+            self.inner.list_tree(vault, hashes, on_entry, progress, cancel)
+        }
+        fn export_tree(
+            &mut self,
+            vault: &VaultHandle,
+            dest_root: &Path,
+            on_entry: &mut dyn FnMut(TreeEntry),
+            progress: &mut dyn ProgressSink,
+            cancel: &CancelToken,
+        ) -> LwResult<TreeSummary> {
+            self.inner.export_tree(vault, dest_root, on_entry, progress, cancel)
+        }
+        fn close(&mut self, vault: VaultHandle) -> LwResult<()> {
+            self.inner.close(vault)
+        }
+        fn rewrap_stage(&mut self, vault_dir: &Path, op: OperationId, old: &Secret, new: &Secret) -> LwResult<()> {
+            self.inner.rewrap_stage(vault_dir, op, old, new)
+        }
+        fn rewrap_commit(&mut self, vault_dir: &Path, op: OperationId, new: &Secret) -> LwResult<()> {
+            self.inner.rewrap_commit(vault_dir, op, new)
+        }
+        fn rewrap_finish(&mut self, vault_dir: &Path, op: OperationId, new: &Secret, old: &Secret) -> LwResult<bool> {
+            self.inner.rewrap_finish(vault_dir, op, new, old)
+        }
+        fn rewrap_abort(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<()> {
+            self.inner.rewrap_abort(vault_dir, op)
+        }
+        fn mount(
+            &mut self,
+            vault: &VaultHandle,
+            target: &MountTarget,
+            mode: AccessMode,
+            volume_name: &str,
+        ) -> LwResult<MountInfo> {
+            self.inner.mount(vault, target, mode, volume_name)
+        }
+        fn mount_with_root(
+            &mut self,
+            vault: &VaultHandle,
+            target: &MountTarget,
+            mode: AccessMode,
+            volume_name: &str,
+            root: Option<&str>,
+        ) -> LwResult<MountInfo> {
+            self.inner.mount_with_root(vault, target, mode, volume_name, root)
+        }
+        fn import_file(
+            &mut self,
+            vault: &VaultHandle,
+            source_file: &Path,
+            dest_path: &str,
+            progress: &mut dyn ProgressSink,
+            cancel: &CancelToken,
+        ) -> LwResult<TreeEntry> {
+            self.inner.import_file(vault, source_file, dest_path, progress, cancel)
+        }
+        fn export_file(
+            &mut self,
+            vault: &VaultHandle,
+            src_path: &str,
+            dest_file: &Path,
+            progress: &mut dyn ProgressSink,
+            cancel: &CancelToken,
+        ) -> LwResult<TreeEntry> {
+            self.inner.export_file(vault, src_path, dest_file, progress, cancel)
+        }
+        fn write_metadata(&mut self, vault: &VaultHandle, path: &str, json: &str) -> LwResult<()> {
+            self.inner.write_metadata(vault, path, json)
+        }
+        fn read_metadata(&mut self, vault: &VaultHandle, path: &str) -> LwResult<Option<String>> {
+            self.inner.read_metadata(vault, path)
+        }
+        fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
+            self.unmount.pass();
+            self.inner.unmount(vault)
+        }
+        fn shutdown(self: Box<Self>) -> LwResult<()> {
+            Box::new(self.inner).shutdown()
+        }
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        engine: MockController,
+        /// Records what was opened, and never starts anything.
+        platform: Arc<FakePlatform>,
+        spawn: Arc<Trap>,
+        unmount: Arc<Trap>,
+        backend: Arc<LocalBackend>,
+        /// What the fake mount scan reports as Lockwell drives on this computer.
+        foreign_mounts: Arc<Mutex<Vec<PathBuf>>>,
+        /// The mount points each scan was told to skip.
+        scans: Arc<Mutex<Vec<Vec<PathBuf>>>>,
+    }
+
+    fn fixture(catalogue: impl FnOnce(&Path) -> Catalogue) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let engine = MockController::new();
+        engine.enable_fake_mount(true);
+        let spawn = Arc::new(Trap::default());
+        let unmount = Arc::new(Trap::default());
+        let platform = Arc::new(FakePlatform::new(&root.join("mounts")));
+        let context = OpContext {
+            engines: Arc::new(Factory {
+                engine: engine.clone(),
+                spawn: Arc::clone(&spawn),
+                unmount: Arc::clone(&unmount),
+            }),
+            journal: Journal::open(&root.join("journal")).unwrap(),
+            platform: platform.clone(),
+            faults: Arc::new(NoFaults),
+            scan_policy: Default::default(),
+            device_label: None,
+        };
+        let catalogue = Arc::new(catalogue(&root));
+        let foreign_mounts = Arc::new(Mutex::new(Vec::new()));
+        let scans = Arc::new(Mutex::new(Vec::new()));
+        let scan: MountScan = {
+            let (foreign_mounts, scans) = (Arc::clone(&foreign_mounts), Arc::clone(&scans));
+            Arc::new(move |skip: &[PathBuf]| {
+                scans.lock().unwrap().push(skip.to_vec());
+                foreign_mounts.lock().unwrap().clone()
+            })
+        };
+        let backend = Arc::new(LocalBackend::new(context, catalogue).with_mount_scan(scan));
+        Fixture { _tmp: tmp, root, engine, platform, spawn, unmount, backend, foreign_mounts, scans }
+    }
+
+    impl Fixture {
+        /// Protect a new synthetic folder and return its launcher.
+        fn protect(&self, name: &str) -> PathBuf {
+            let source = self.root.join(name);
+            std::fs::create_dir(&source).unwrap();
+            std::fs::write(source.join("fixture.txt"), b"synthetic fixture bytes").unwrap();
+            let op = self.backend.operations().begin(OperationId::new_random(), LongOperation::Protect).unwrap();
+            let args = ProtectArgs {
+                path: source,
+                password: password(),
+                confirmation: password(),
+                keep_original: false,
+                display_stem: None,
+                acknowledged_quiescence: true,
+            };
+            let view = self.backend.protect_folder(&op, args, &mut NoProgress).unwrap();
+            self.backend.operations().finish(op.id);
+            view.launcher
+        }
+
+        /// Protect a new synthetic file and return its launcher.
+        fn protect_file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let source = self.root.join(name);
+            std::fs::write(&source, bytes).unwrap();
+            let op = self.backend.operations().begin(OperationId::new_random(), LongOperation::Protect).unwrap();
+            let args = ProtectArgs {
+                path: source,
+                password: password(),
+                confirmation: password(),
+                keep_original: false,
+                display_stem: None,
+                acknowledged_quiescence: true,
+            };
+            let view = self.backend.protect_file(&op, args, &mut NoProgress).unwrap();
+            self.backend.operations().finish(op.id);
+            view.launcher
+        }
+
+        /// What the mount of an unlocked file shows: the mock mount shows nothing, a real one
+        /// shows the file.
+        fn show_on_mount(&self, session: &SessionView) -> PathBuf {
+            let file = session.primary_file.clone().expect("a protected file names its file");
+            std::fs::write(&file, b"synthetic content on the mount").unwrap();
+            file
+        }
+
+        fn opened(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+            (self.platform.opened.lock().unwrap().clone(), self.platform.opened_files.lock().unwrap().clone())
+        }
+
+        fn package_id(&self, launcher: &Path) -> PackageId {
+            self.backend.inspect_item(launcher).unwrap().package_id
+        }
+
+        /// Open without launching anything, like every test.
+        fn open(&self, launcher: &Path, password: Option<Secret>) -> LwResult<OpenOutcome> {
+            self.open_with(launcher, password, false)
+        }
+
+        fn open_with(&self, launcher: &Path, password: Option<Secret>, launch: bool) -> LwResult<OpenOutcome> {
+            self.backend.open_item(OpenArgs { path: launcher.to_path_buf(), password, read_only: false, launch })
+        }
+
+        fn reopen(&self, launcher: &Path, launch: bool) -> SessionView {
+            match self.open_with(launcher, None, launch).unwrap() {
+                OpenOutcome::AlreadyUnlocked(session) => session,
+                other => panic!("expected the existing session, got {other:?}"),
+            }
+        }
+
+        fn unlock(&self, launcher: &Path) -> SessionView {
+            match self.open(launcher, Some(password())).unwrap() {
+                OpenOutcome::Unlocked(session) => session,
+                other => panic!("expected a fresh unlock, got {other:?}"),
+            }
+        }
+
+        fn change_password(&self, launcher: &Path, old: &str, new: &str) -> LwResult<PasswordChangedView> {
+            let op = self.backend.operations().begin(OperationId::new_random(), LongOperation::ChangePassword).unwrap();
+            let secret = |text: &str| Secret::from_string(text.to_owned());
+            let args = ChangePasswordArgs {
+                path: launcher.to_path_buf(),
+                old: secret(old),
+                new: secret(new),
+                confirmation: secret(new),
+            };
+            let result = self.backend.change_password(&op, args, &mut NoProgress);
+            self.backend.operations().finish(op.id);
+            result
+        }
+
+        fn restore(&self, launcher: &Path, destination: &str) -> LwResult<RemovedView> {
+            self.restore_as(launcher, Some(destination))
+        }
+
+        fn restore_as(&self, launcher: &Path, destination: Option<&str>) -> LwResult<RemovedView> {
+            let op =
+                self.backend.operations().begin(OperationId::new_random(), LongOperation::RemoveProtection).unwrap();
+            let args = RemoveProtectionArgs {
+                path: launcher.to_path_buf(),
+                password: password(),
+                destination_name: destination.map(str::to_owned),
+                delete_package: false,
+                acknowledged_plaintext: true,
+            };
+            let result = self.backend.remove_protection(&op, args, &mut NoProgress);
+            self.backend.operations().finish(op.id);
+            result
+        }
+
+        fn pending(&self) -> usize {
+            let list = self.backend.list_pending().unwrap();
+            list.operations.len() + list.unreadable.len()
+        }
+
+        /// What a controller that stopped while the item was unlocked leaves behind: the
+        /// session's claim on the share, and nothing in this controller's registry.
+        fn leave_stale_claim(&self, launcher: &Path) {
+            let request = UnlockRequest {
+                launcher: launcher.to_path_buf(),
+                password: password(),
+                mode: AccessMode::ReadWrite,
+                open_file_manager: false,
+            };
+            drop(unlock(&self.backend.context, request).unwrap());
+        }
+
+        fn clear_claim(&self, launcher: &Path, observed: ObservedClaim, confirmed: bool) -> LwResult<ClaimClearedView> {
+            self.backend.clear_stale_claim(ClearStaleClaimArgs { path: launcher.to_path_buf(), observed, confirmed })
+        }
+    }
+
+    #[test]
+    fn a_claim_left_by_a_stopped_controller_is_cleared_after_confirmation() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Left behind");
+        f.leave_stale_claim(&launcher);
+        assert_eq!(f.open(&launcher, None).unwrap_err().code, ErrorCode::ItemBusy, "every open says busy");
+        let view = f.backend.inspect_claim(&launcher).unwrap();
+        assert_eq!(view.display_name, "Left behind");
+        let ObservedClaim::Held { record } = &view.claim else { panic!("expected a held claim, got {view:?}") };
+        assert_eq!(record.purpose, lockwell_coordinator::ClaimPurpose::Session);
+        assert!(view.description.contains("for an unlock session"), "{}", view.description);
+
+        let refused = f.clear_claim(&launcher, view.claim.clone(), false).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidSelection, "{refused}");
+        assert_eq!(f.open(&launcher, None).unwrap_err().code, ErrorCode::ItemBusy, "nothing was cleared");
+
+        let cleared = f.clear_claim(&launcher, view.claim.clone(), true).unwrap();
+        assert!(cleared.cleared);
+        assert_eq!((cleared.package_id, cleared.display_name.as_str()), (view.package_id, "Left behind"));
+        assert!(matches!(f.open(&launcher, None).unwrap(), OpenOutcome::NeedsPassword(_)));
+        let session = f.unlock(&launcher);
+        f.backend.lock(session.session_id).unwrap();
+        // The clear is recorded in the local operation history.
+        let rows = f.backend.catalogue.list_operations().unwrap();
+        assert!(
+            rows.iter().any(|row| row.kind == "clearStaleClaim"
+                && row.package_id == Some(view.package_id)
+                && row.phase == "complete"),
+            "{rows:?}"
+        );
+        // Nothing left to clear.
+        let again = f.backend.inspect_claim(&launcher).unwrap();
+        assert_eq!(again.claim, ObservedClaim::Free {});
+        assert!(!f.clear_claim(&launcher, again.claim, true).unwrap().cleared);
+    }
+
+    #[test]
+    fn this_controllers_own_session_keeps_its_claim() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Open here");
+        let session = f.unlock(&launcher);
+        let error = f.backend.inspect_claim(&launcher).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains("lockwell lock"), "{error}");
+        // The exact claim, confirmed: still refused.
+        let layout = lockwell_core::PackageLayout::new(launcher.parent().unwrap(), session.package_id);
+        let observed = ObservedClaim::from(lockwell_coordinator::inspect(&layout.coordination_dir).unwrap());
+        assert_eq!(f.clear_claim(&launcher, observed, true).unwrap_err().code, ErrorCode::ItemBusy);
+        assert_eq!(f.backend.list_sessions().len(), 1, "the item stays unlocked");
+        f.backend.lock(session.session_id).unwrap();
+        assert_eq!(f.backend.inspect_claim(&launcher).unwrap().claim, ObservedClaim::Free {});
+    }
+
+    #[test]
+    fn a_lockwell_drive_this_controller_cant_account_for_stops_the_clear() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Orphaned drive");
+        let other = f.protect("Open here");
+        let own = f.unlock(&other);
+        f.leave_stale_claim(&launcher);
+        let drive = PathBuf::from(r"W:\");
+        f.foreign_mounts.lock().unwrap().push(drive.clone());
+        let error = f.backend.inspect_claim(&launcher).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains(&drive.display().to_string()), "{error}");
+        // The scan was told to skip this controller's own mount, and only that.
+        assert_eq!(f.scans.lock().unwrap().last().unwrap(), &vec![own.mount_point.clone()]);
+        let observed = ObservedClaim::from(
+            lockwell_coordinator::inspect(
+                &lockwell_core::PackageLayout::new(launcher.parent().unwrap(), f.package_id(&launcher))
+                    .coordination_dir,
+            )
+            .unwrap(),
+        );
+        assert_eq!(f.clear_claim(&launcher, observed.clone(), true).unwrap_err().code, ErrorCode::ItemBusy);
+        // Once the drive is gone the claim can go.
+        f.foreign_mounts.lock().unwrap().clear();
+        assert!(f.clear_claim(&launcher, observed, true).unwrap().cleared);
+        f.backend.lock(own.session_id).unwrap();
+    }
+
+    const NEW_PASSWORD: &str = "synthetic replacement backend password";
+
+    #[test]
+    fn open_checks_the_mount_provider_before_asking_for_a_password() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("No driver");
+        f.engine.enable_fake_mount(false);
+        let hellos = f.engine.calls("hello");
+        for _ in 0..2 {
+            assert_eq!(f.open(&launcher, None).unwrap_err().code, ErrorCode::DependencyMissing);
+        }
+        assert_eq!(f.engine.calls("hello") - hellos, 1, "a second double-click reuses the answer");
+        assert!(f.backend.inspect_item(&launcher).unwrap().claim.state == ClaimState::Free);
+        assert!(f.backend.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn a_ready_mount_provider_still_gets_the_password_prompt_and_an_open_item_stays_reachable() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Driver");
+        assert!(matches!(f.open(&launcher, None).unwrap(), OpenOutcome::NeedsPassword(_)));
+        let session = f.unlock(&launcher);
+        // Already unlocked: the existing view opens without any check or prompt.
+        f.engine.enable_fake_mount(false);
+        let hellos = f.engine.calls("hello");
+        match f.open(&launcher, None).unwrap() {
+            OpenOutcome::AlreadyUnlocked(view) => assert_eq!(view.session_id, session.session_id),
+            other => panic!("expected the existing session, got {other:?}"),
+        }
+        assert_eq!(f.engine.calls("hello"), hellos);
+        f.backend.lock(session.session_id).unwrap();
+    }
+
+    #[test]
+    fn change_password_and_restore_lock_this_controllers_session_first() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Maintained");
+        f.unlock(&launcher);
+        f.change_password(&launcher, PASSWORD, NEW_PASSWORD).unwrap();
+        assert!(f.backend.list_sessions().is_empty(), "the session was locked first");
+        assert!(f.backend.inspect_item(&launcher).unwrap().unlocked_session.is_none());
+        let session = match f.open(&launcher, Some(Secret::from_string(NEW_PASSWORD.into()))).unwrap() {
+            OpenOutcome::Unlocked(session) => session,
+            other => panic!("expected a fresh unlock, got {other:?}"),
+        };
+        f.backend.lock(session.session_id).unwrap();
+        f.change_password(&launcher, NEW_PASSWORD, PASSWORD).unwrap();
+
+        f.unlock(&launcher);
+        let restored = f.restore(&launcher, "Restored").unwrap();
+        assert!(restored.restored.join("fixture.txt").is_file());
+        assert!(f.backend.list_sessions().is_empty(), "the session was locked first");
+    }
+
+    #[test]
+    fn open_files_stop_change_password_and_restore_before_anything_changes() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Busy files");
+        let session = f.unlock(&launcher);
+        f.engine.set_unmount_report(CloseReport::OpenHandles);
+        assert_eq!(f.change_password(&launcher, PASSWORD, NEW_PASSWORD).unwrap_err().code, ErrorCode::OpenHandles);
+        assert_eq!(f.restore(&launcher, "Restored").unwrap_err().code, ErrorCode::OpenHandles);
+        assert!(!f.root.join("Restored").exists(), "nothing was restored");
+        assert_eq!(f.pending(), 0, "no operation was started");
+        let listed = f.backend.list_sessions();
+        assert_eq!(listed.len(), 1, "the item stays unlocked");
+        assert_eq!(listed[0].needs_attention, Some(ErrorCode::OpenHandles));
+        // The password is unchanged: the old one still unlocks the item.
+        f.engine.set_unmount_report(CloseReport::Clean);
+        f.backend.lock(session.session_id).unwrap();
+        f.unlock(&launcher);
+    }
+
+    #[test]
+    fn a_request_that_cant_succeed_leaves_the_open_item_unlocked() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Still open");
+        let session = f.unlock(&launcher);
+        let op = f.backend.operations().begin(OperationId::new_random(), LongOperation::ChangePassword).unwrap();
+        let secret = |text: &str| Secret::from_string(text.to_owned());
+        let mismatched = ChangePasswordArgs {
+            path: launcher.clone(),
+            old: password(),
+            new: secret(NEW_PASSWORD),
+            confirmation: secret("a different synthetic confirmation"),
+        };
+        let error = f.backend.change_password(&op, mismatched, &mut NoProgress).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSelection);
+        let unacknowledged = RemoveProtectionArgs {
+            path: launcher.clone(),
+            password: password(),
+            destination_name: None,
+            delete_package: false,
+            acknowledged_plaintext: false,
+        };
+        let error = f.backend.remove_protection(&op, unacknowledged, &mut NoProgress).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSelection);
+        f.backend.operations().finish(op.id);
+        let listed = f.backend.list_sessions();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].session_id, listed[0].needs_attention), (session.session_id, None));
+        f.backend.lock(session.session_id).unwrap();
+    }
+
+    #[test]
+    fn another_devices_claim_still_makes_change_password_and_restore_busy() {
+        use lockwell_coordinator::{ClaimIds, ClaimPurpose};
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Elsewhere");
+        let package_id = f.backend.inspect_item(&launcher).unwrap().package_id;
+        let layout = lockwell_core::PackageLayout::new(launcher.parent().unwrap(), package_id);
+        let other = lockwell_coordinator::acquire(
+            &layout.coordination_dir,
+            ClaimPurpose::Session,
+            ClaimIds { session_id: Some(SessionId::new_random()), operation_id: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(f.change_password(&launcher, PASSWORD, NEW_PASSWORD).unwrap_err().code, ErrorCode::ItemBusy);
+        assert_eq!(f.restore(&launcher, "Restored").unwrap_err().code, ErrorCode::ItemBusy);
+        assert!(!f.root.join("Restored").exists());
+        assert_eq!(f.pending(), 0);
+        lockwell_coordinator::release(other).unwrap();
+    }
+
+    /// Run `work` on another thread and fail if it doesn't finish in time. `on_timeout`
+    /// runs first, so blocked threads can end.
+    fn finishes_in_time<T: Send + 'static>(
+        what: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+        on_timeout: impl FnOnce(),
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(value) => value,
+            Err(_) => {
+                on_timeout();
+                panic!("{what} was held back by work on another item");
+            }
+        }
+    }
+
+    #[test]
+    fn busy_lock_leaves_the_item_open_and_reopenable() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Busy");
+        let session = f.unlock(&launcher);
+        f.engine.set_unmount_report(CloseReport::OpenHandles);
+        assert_eq!(f.backend.lock(session.session_id).unwrap_err().code, ErrorCode::OpenHandles);
+        // Still unlocked with a healthy mount: a double-click opens the existing view.
+        match f.open(&launcher, None).unwrap() {
+            OpenOutcome::AlreadyUnlocked(view) => {
+                assert_eq!(view.session_id, session.session_id);
+                assert_eq!(view.needs_attention, Some(ErrorCode::OpenHandles));
+            }
+            other => panic!("expected the existing session, got {other:?}"),
+        }
+        f.engine.set_unmount_report(CloseReport::Clean);
+        f.backend.lock(session.session_id).unwrap();
+        assert!(matches!(f.open(&launcher, None).unwrap(), OpenOutcome::NeedsPassword(_)));
+    }
+
+    #[test]
+    fn uncertain_lock_keeps_the_session_but_refuses_to_reopen_it() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect("Uncertain");
+        let session = f.unlock(&launcher);
+        f.engine.set_unmount_report(CloseReport::Uncertain);
+        assert_eq!(f.backend.lock(session.session_id).unwrap_err().code, ErrorCode::WriteOutcomeUnknown);
+        assert_eq!(f.open(&launcher, None).unwrap_err().code, ErrorCode::RecoveryRequired);
+        let listed = f.backend.list_sessions();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].needs_attention, Some(ErrorCode::WriteOutcomeUnknown));
+        f.engine.set_unmount_report(CloseReport::Clean);
+        f.backend.lock(session.session_id).unwrap();
+        assert!(f.backend.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn a_slow_unlock_doesnt_hold_back_other_items() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let first = f.protect("First");
+        let second = f.protect("Second");
+        let unlocked = f.unlock(&first);
+        f.spawn.arm();
+        let backend = Arc::clone(&f.backend);
+        let path = second.clone();
+        let slow = std::thread::spawn(move || {
+            backend.open_item(OpenArgs { path, password: Some(password()), read_only: false, launch: false })
+        });
+        f.spawn.wait_caught();
+        let release = || f.spawn.release();
+
+        let backend = Arc::clone(&f.backend);
+        let listed = finishes_in_time("listing sessions", move || backend.list_sessions(), release);
+        assert_eq!(listed.len(), 1);
+        let backend = Arc::clone(&f.backend);
+        let path = second.clone();
+        let again = finishes_in_time(
+            "a second unlock of the same item",
+            move || backend.open_item(OpenArgs { path, password: Some(password()), read_only: false, launch: false }),
+            release,
+        );
+        assert_eq!(again.unwrap_err().code, ErrorCode::ItemBusy);
+        let backend = Arc::clone(&f.backend);
+        let id = unlocked.session_id;
+        finishes_in_time("locking another item", move || backend.lock(id), release).unwrap();
+
+        f.spawn.release();
+        assert!(matches!(slow.join().unwrap().unwrap(), OpenOutcome::Unlocked(_)));
+        assert_eq!(f.backend.list_sessions().len(), 1);
+        assert!(f.backend.registry().opening.is_empty());
+    }
+
+    #[test]
+    fn a_slow_lock_doesnt_hold_back_other_items() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let first = f.protect("First");
+        let second = f.protect("Second");
+        let a = f.unlock(&first);
+        let b = f.unlock(&second);
+        f.unmount.arm();
+        let backend = Arc::clone(&f.backend);
+        let slow = std::thread::spawn(move || backend.lock(a.session_id));
+        f.unmount.wait_caught();
+        let release = || f.unmount.release();
+
+        let backend = Arc::clone(&f.backend);
+        let listed = finishes_in_time("listing sessions", move || backend.list_sessions(), release);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|view| view.session_id == a.session_id && view.locking));
+        let backend = Arc::clone(&f.backend);
+        let activity = finishes_in_time("the idle check", move || backend.session_activity(), release);
+        assert!(activity.iter().any(|entry| entry.session_id == a.session_id && entry.locking));
+        let backend = Arc::clone(&f.backend);
+        let path = first.clone();
+        let reopen = finishes_in_time(
+            "opening the item being locked",
+            move || backend.open_item(OpenArgs { path, password: None, read_only: false, launch: false }),
+            release,
+        );
+        assert_eq!(reopen.unwrap_err().code, ErrorCode::ItemBusy);
+        let backend = Arc::clone(&f.backend);
+        let twice = finishes_in_time("a second lock of the same item", move || backend.lock(a.session_id), release);
+        assert_eq!(twice.unwrap_err().code, ErrorCode::ItemBusy);
+        let backend = Arc::clone(&f.backend);
+        let inspected = finishes_in_time("inspecting the item", move || backend.inspect_item(&first), release);
+        assert_eq!(inspected.unwrap().unlocked_session, Some(a.session_id));
+        let backend = Arc::clone(&f.backend);
+        finishes_in_time("locking another item", move || backend.lock(b.session_id), release).unwrap();
+
+        f.unmount.release();
+        slow.join().unwrap().unwrap();
+        assert!(f.backend.list_sessions().is_empty());
+        assert!(f.backend.registry().locking.is_empty());
+    }
+
+    #[test]
+    fn a_failing_catalogue_never_blocks_protecting_or_opening() {
+        let f = fixture(|root| {
+            let catalogue = Catalogue::open(&root.join("data").join("catalogue.sqlite3"));
+            catalogue.refuse_writes_for_tests();
+            catalogue
+        });
+        let launcher = f.protect("Catalogue");
+        let session = f.unlock(&launcher);
+        assert!(f.backend.catalogue.list_items().unwrap().is_empty(), "the write should have failed");
+        assert!(matches!(f.open(&launcher, None).unwrap(), OpenOutcome::AlreadyUnlocked(_)));
+        f.backend.lock(session.session_id).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_protected_unlocked_and_opened_again_by_its_rules() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let source = f.root.join("Tax return 2025.pdf");
+        std::fs::write(&source, b"synthetic tax return").unwrap();
+        let preflight = f.backend.preflight_protect_file(&source).unwrap();
+        assert_eq!((preflight.kind, preflight.files, preflight.bytes), (ItemKind::File, 1, 20));
+        assert_eq!(preflight.name, "Tax return 2025.pdf");
+        assert!(f.backend.preflight_protect(&source).is_err(), "a file isn't a folder");
+        assert!(f.backend.preflight_protect_file(&f.root).is_err(), "a folder isn't a file");
+        std::fs::remove_file(&source).unwrap();
+        let launcher = f.protect_file("Tax return 2025.pdf", b"synthetic tax return");
+        assert_eq!(launcher, f.root.join("Tax return 2025.pdf.lwfile"));
+        assert!(!source.exists(), "the original goes once the copy is verified");
+        let item = f.backend.inspect_item(&launcher).unwrap();
+        assert_eq!((item.kind, item.display_name.as_str()), (ItemKind::File, "Tax return 2025.pdf"));
+        let known = f.backend.catalogue.list_items().unwrap();
+        assert_eq!(known.iter().map(|known| known.kind).collect::<Vec<_>>(), [ItemKind::File]);
+        assert!(
+            matches!(f.open(&launcher, None).unwrap(), OpenOutcome::NeedsPassword(item) if item.kind == ItemKind::File)
+        );
+
+        // Unlocked without launching: nothing starts, and the view names the file.
+        let session = f.unlock(&launcher);
+        assert_eq!(session.kind, ItemKind::File);
+        let primary = session.mount_point.join("Tax return 2025.pdf");
+        assert_eq!(session.primary_file.as_ref(), Some(&primary));
+        assert_eq!(session.notice, None);
+        assert_eq!(f.opened(), (vec![], vec![]));
+
+        // Opened again: the file opens with its default app, and nothing else does.
+        f.show_on_mount(&session);
+        let again = f.reopen(&launcher, true);
+        assert_eq!((again.session_id, again.notice.as_deref()), (session.session_id, None));
+        assert_eq!(again.primary_file.as_ref(), Some(&primary));
+        assert_eq!(f.opened(), (vec![], vec![primary.clone()]));
+        // Without launching, nothing starts.
+        f.reopen(&launcher, false);
+        assert_eq!(f.opened(), (vec![], vec![primary.clone()]));
+        // Renamed through the mount: the folder opens instead, with a notice.
+        std::fs::remove_file(&primary).unwrap();
+        let moved = f.reopen(&launcher, true);
+        assert!(moved.notice.as_deref().is_some_and(|notice| notice.contains("isn't in its unlocked folder")));
+        assert_eq!(f.opened(), (vec![session.mount_point.clone()], vec![primary.clone()]));
+        assert_eq!(f.backend.list_sessions()[0].kind, ItemKind::File);
+        f.backend.lock(session.session_id).unwrap();
+        assert!(f.backend.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn a_program_or_script_never_starts_and_a_folder_opens_by_the_launch_flag() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect_file("install.cmd", b"synthetic script");
+        let session = match f.open_with(&launcher, Some(password()), true).unwrap() {
+            OpenOutcome::Unlocked(session) => session,
+            other => panic!("expected a fresh unlock, got {other:?}"),
+        };
+        assert!(session.notice.as_deref().is_some_and(|notice| notice.contains("programs or scripts")));
+        assert_eq!(f.opened(), (vec![session.mount_point.clone()], vec![]));
+        let script = f.show_on_mount(&session);
+        let again = f.reopen(&launcher, true);
+        assert!(again.notice.as_deref().is_some_and(|notice| notice.contains("programs or scripts")));
+        assert_eq!(f.opened(), (vec![session.mount_point.clone(); 2], vec![]));
+        std::fs::remove_file(script).unwrap();
+        f.backend.lock(session.session_id).unwrap();
+
+        let folder = f.protect("Folder");
+        let session = f.unlock(&folder);
+        assert_eq!(
+            (session.kind, session.primary_file.as_ref(), session.notice.as_ref()),
+            (ItemKind::Directory, None, None)
+        );
+        let before = f.opened().0.len();
+        f.reopen(&folder, false);
+        assert_eq!(f.opened().0.len(), before, "nothing starts without launching");
+        let again = f.reopen(&folder, true);
+        assert_eq!(again.notice, None);
+        assert_eq!(f.opened().0.last(), Some(&session.mount_point));
+        f.backend.lock(session.session_id).unwrap();
+    }
+
+    #[test]
+    fn a_file_keeps_its_password_rules_and_restores_with_its_extra_files() {
+        let f = fixture(|_| Catalogue::open_in_memory());
+        let launcher = f.protect_file("Notes.txt", b"synthetic notes");
+        f.unlock(&launcher);
+        f.change_password(&launcher, PASSWORD, NEW_PASSWORD).unwrap();
+        assert!(f.backend.list_sessions().is_empty(), "the session was locked first");
+        let error = f.open(&launcher, Some(password())).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthFailedOrKeyMetadataInvalid);
+        let session = match f.open(&launcher, Some(Secret::from_string(NEW_PASSWORD.into()))).unwrap() {
+            OpenOutcome::Unlocked(session) => session,
+            other => panic!("expected a fresh unlock, got {other:?}"),
+        };
+        f.backend.lock(session.session_id).unwrap();
+        f.change_password(&launcher, NEW_PASSWORD, PASSWORD).unwrap();
+
+        // An editor left a file next to it in the unlocked folder.
+        let vault = lockwell_core::PackageLayout::new(&f.root, f.package_id(&launcher)).vault_dir;
+        let mut engine = MockEngine::new();
+        let handle = engine.authenticate(&vault, &password()).unwrap();
+        engine.write_vault_file(&handle, "content/~$Notes.txt", b"synthetic sidecar").unwrap();
+        engine.close(handle).unwrap();
+        f.unlock(&launcher);
+        let removed = f.restore_as(&launcher, None).unwrap();
+        assert!(f.backend.list_sessions().is_empty(), "the session was locked first");
+        assert_eq!(removed.restored, f.root.join("Notes.txt"));
+        assert_eq!(std::fs::read(&removed.restored).unwrap(), b"synthetic notes");
+        let extra = removed.extra_files.clone().expect("the sidecar has its own folder");
+        assert_eq!(extra, f.root.join("Notes.txt.lockwell-extra-files"));
+        assert_eq!(std::fs::read(extra.join("~$Notes.txt")).unwrap(), b"synthetic sidecar");
+        assert!(matches!(removed.package, PackageView::Retained { .. }));
+
+        // Without extra files there's no folder for them.
+        let single = f.protect_file("Single.txt", b"synthetic file");
+        let removed = f.restore_as(&single, Some("Single copy.txt")).unwrap();
+        assert_eq!(removed.extra_files, None);
+        assert!(!f.root.join("Single copy.txt.lockwell-extra-files").exists());
+    }
+
+    #[test]
+    fn the_catalogue_never_holds_a_password() {
+        let f = fixture(|root| Catalogue::open(&root.join("data").join("catalogue.sqlite3")));
+        let launcher = f.protect("Secretive");
+        let session = f.unlock(&launcher);
+        f.backend.lock(session.session_id).unwrap();
+        let items = f.backend.catalogue.list_items().unwrap();
+        assert_eq!(items.len(), 1, "the item should be recorded");
+        let data = f.root.join("data");
+        let utf16: Vec<u8> = PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&data).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            checked += 1;
+            for needle in [PASSWORD.as_bytes(), &utf16[..]] {
+                assert!(!bytes.windows(needle.len()).any(|window| window == needle), "a password in the catalogue");
+            }
+        }
+        assert!(checked >= 1);
+    }
+}

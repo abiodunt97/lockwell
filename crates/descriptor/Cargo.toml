@@ -1,0 +1,20 @@
+[package]
+name = "lockwell-descriptor"
+description = "Lockwell launcher descriptors: strict parsing, canonical writing, launcher classification, no-follow payload resolution, no-replace publishing and alias discovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lockwell-core.workspace = true
+lockwell-storage.workspace = true
+serde.workspace = true
+# `raw_value` keeps each top-level value's exact JSON text, so the parser can tell an
+# integer literal from a float and find duplicate keys before any value is interpreted.
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

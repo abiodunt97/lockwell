@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lockwell.invalid/schemas/descriptor-v1.schema.json",
+  "title": "Lockwell launcher descriptor, schema version 1",
+  "description": "The JSON inside a .lwfolder or .lwfile launcher. See docs/package-format-v1.md section 4. The reference reader is crates/descriptor (lockwell_descriptor::parse), and where this schema and that code disagree, the code wins. Rules this schema can't express: the file is at most 16384 bytes of UTF-8 without a byte order mark, it holds exactly 1 JSON object, keys are unique after unescaping, schemaVersion is written as an integer literal (1, never 1.0 or 1e0), and kind matches the launcher extension (directory for .lwfolder, file for .lwfile). Error codes: a schemaVersion integer above 1 or another non-empty engine string is UNSUPPORTED_FORMAT, anything else that fails is INVALID_DESCRIPTOR.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["magic", "schemaVersion", "kind", "packageId", "engine", "engineVaultId"],
+  "properties": {
+    "magic": {
+      "description": "Marks the file as a Lockwell descriptor.",
+      "type": "string",
+      "const": "Lockwell"
+    },
+    "schemaVersion": {
+      "description": "Descriptor format version. This schema covers version 1 only.",
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "description": "What the package holds. directory for a .lwfolder launcher, file for a .lwfile launcher.",
+      "type": "string",
+      "enum": ["directory", "file"]
+    },
+    "packageId": {
+      "description": "Names the payload directory <launcher parent>/.lockwell-data/<packageId>.",
+      "$ref": "#/$defs/canonicalUuid"
+    },
+    "engine": {
+      "description": "Vault format family. Only cryptomator-v8 exists in version 1.",
+      "type": "string",
+      "const": "cryptomator-v8"
+    },
+    "engineVaultId": {
+      "description": "The vault ID the engine is expected to report after the password is verified (the jti claim of vault/vault.cryptomator). Only an expectation until then.",
+      "$ref": "#/$defs/canonicalUuid"
+    }
+  },
+  "$defs": {
+    "canonicalUuid": {
+      "description": "Canonical UUID: 36 characters, lowercase hexadecimal, hyphens at offsets 8, 13, 18 and 23, not the nil UUID.",
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": { "const": "00000000-0000-0000-0000-000000000000" }
+    }
+  },
+  "examples": [
+    {
+      "magic": "Lockwell",
+      "schemaVersion": 1,
+      "kind": "directory",
+      "packageId": "8c3e7ab9-5f94-4b76-a0a5-786cba9888bd",
+      "engine": "cryptomator-v8",
+      "engineVaultId": "b5d77645-c6e4-4b1a-9b75-292837438940"
+    }
+  ]
+}

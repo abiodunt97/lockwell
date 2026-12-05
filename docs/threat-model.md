@@ -1,0 +1,259 @@
+# Threat model
+
+Status: draft for review. Written from plan sections 4.1 to 4.4, 5, 6 and 7 and the
+contracts in `crates/core`, `crates/storage` and
+[engine-worker-protocol.md](engine-worker-protocol.md). Release gate 3 in the plan needs
+a security review of this model and of the implementation. That review hasn't happened.
+
+Many mitigations below are requirements for code that's still being written (WP1) or is
+planned for later work packages. The **Status** column says which.
+
+## 1. Scope
+
+Lockwell adds password protection to folders and files on a local disk or an
+OS-mounted SMB share, for example a UGREEN NAS reached over Tailscale. Encryption happens
+on the client. The NAS only ever stores ciphertext for a locked item. The password is
+checked by cryptography (the engine has to unwrap the key), not by an entry in a local
+database.
+
+The security goal is **confidentiality of locked contents and inner names** against
+people who can read the stored data but don't have the password. Lockwell doesn't
+promise availability, doesn't detect every kind of tampering and doesn't hide all
+metadata.
+
+## 2. Assets
+
+| ID | Asset | Where it lives |
+| --- | --- | --- |
+| A1 | Contents of protected files | Encrypted in `vault/d/` on the share. Decrypted only in the mounted view and in apps that open files |
+| A2 | Inner file and folder names, and the folder structure inside an item | Encrypted in `vault/d/` |
+| A3 | Passwords | Typed by the user. In memory only, for the length of 1 request |
+| A4 | Raw master keys | Only in the worker process memory while an item is open |
+| A5 | Wrapped master keys | `masterkey.cryptomator` and, during a password change, `lockwell-new-` and `lockwell-old-` key files |
+| A6 | Recovery keys (planned) | Wherever the user stores an export |
+| A7 | Original plaintext during conversion and remove protection | The source folder, `*.lockwell-retired-*` and `*.lockwell-restoring-*` on the share |
+| A8 | Integrity and availability of the ciphertext | The package on the share |
+| A9 | The decrypted mount while unlocked | A local mount on the client |
+| A10 | Location metadata in the local catalogue and journals | Per-user app data on the client |
+
+## 3. Actors
+
+| ID | Actor | Trust |
+| --- | --- | --- |
+| U | The owner, using Lockwell on their own client | Trusted |
+| C | The owner's other devices running Lockwell | Trusted to follow the coordination rules. Can crash or lose the network |
+| R | Other ordinary NAS users with read access to the share | Untrusted |
+| W | Anyone with write access to the share: other users with write permission, a NAS administrator, malware on another device | Untrusted. Can delete, replace, roll back or rename anything on the share |
+| T | Someone who steals NAS disks, backup media or snapshots | Untrusted. Sees what R sees, at the time of the copy |
+| N | Someone watching network traffic between client and NAS | Untrusted. Sees at most what R sees. SMB and Tailscale handle transport security |
+| L | Other OS user accounts on the same client | Untrusted |
+| X | Independent tools on the vault, such as upstream Cryptomator | Not coordinated. Not hostile, but can cause conflicts |
+| S | Other processes running as the same OS user as U | Out of scope (section 7) |
+| M | Malware or an attacker with admin rights on the client | Out of scope (section 7) |
+
+## 4. Trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph Client["Client device (trusted while not compromised)"]
+    UI["Prompt and UI"] -->|local IPC, same user| CT["Controller"]
+    LA["Launcher / shell extension"] -->|local IPC, same user| CT
+    CT -->|stdin and stdout pipes| WK["Engine worker (JVM)"]
+    WK --> MT["Decrypted mount, this user only"]
+  end
+  subgraph Share["Shared storage (untrusted)"]
+    PK["Launcher, vault, coordination files"]
+  end
+  CT -->|SMB or local filesystem| PK
+  WK -->|SMB or local filesystem| PK
+```
+
+| ID | Boundary | What crosses it | Rule |
+| --- | --- | --- | --- |
+| TB1 | Client and shared storage | Descriptors, claims, markers, vault metadata, ciphertext | Everything read from the share is untrusted input. Validate it, bound its size, never follow links in it, never run anything it names |
+| TB2 | Controller and engine worker | Requests with paths and passwords, results, events | Child process over pipes only. Secrets go over stdin, never in arguments or environment variables. Lines bounded at 1 MiB |
+| TB3 | Launcher, UI or shell extension and controller | Typed commands, paths, passwords | Per-user named pipe (Windows) or Unix-domain socket (macOS, Linux). Peer identity checked. Enumerated commands only. Frames bounded at 64 KiB |
+| TB4 | Decrypted mount and other local users | Plaintext files | Mount restricted to the logged-in user. No `allow_other`, no network or WebDAV endpoint |
+| TB5 | Lockwell and upstream components | Library calls into CryptoFS, mount drivers | Pinned, reviewed versions. Format work delegated to upstream |
+| TB6 | User and prompt | Password | Native password control, no secret in window titles or accessibility labels |
+
+## 5. Threats and mitigations (in scope)
+
+Status values: **Contract** means the rule is fixed in a written contract (core code,
+storage API docs or the worker protocol) and is being implemented in WP1. **Done** means
+it exists in finished code in `crates/core`. **Planned** means a later work package.
+
+### 5.1 Confidentiality of stored data
+
+| ID | Threat | Mitigation | Status |
+| --- | --- | --- | --- |
+| T1 | R, T or N reads ciphertext and wants contents or names | Client-side encryption with Cryptomator vault format 8 (cipher combo `SIV_GCM`) through the upstream library. Names are encrypted too | Contract (worker) |
+| T2 | Offline password guessing against `masterkey.cryptomator` | scrypt with upstream parameters and a random salt. New passwords need 12 or more characters. The UI recommends a long unique passphrase. Interactive retries are rate-limited locally | Done (policy in core). KDF: Contract. Rate limit: Planned |
+| T3 | Keys reused between items, so 1 password or key opens several items | Every item gets a new 512-bit master key from the strong random generator. Keys are never derived from paths or IDs. The same password on 2 items still gives independent keys | Contract (worker) |
+| T4 | A wrong password produces a readable mount or partial plaintext | The worker authenticates the key file and the signed vault configuration before opening anything. Mounting needs a handle that only a successful `authenticate` returns. Unauthenticated plaintext is never returned | Contract (worker), state machine Done |
+| T5 | Plaintext left on the share after conversion | Verified cleanup of the retired original through a bounded no-follow traversal, by default for folders and files ([ADR-010](adr/ADR-010-original-cleanup-default.md)). Lockwell never reports an item as protected while the original exists. If cleanup fails, the status is `PLAINTEXT_CLEANUP_INCOMPLETE`. A user can keep the original (a setting with a disclaimer, or `--keep-original`). That copy is unprotected plaintext, see section 6.6 | Done (operations, Windows local disk). SMB Planned |
+| T6 | The decrypted mount is visible to other local users or the network | Only local, single-user mount providers. No FUSE `allow_other`, no WebDAV, no localhost server. Mount access checked after mounting | Contract (worker), check Planned (WP3) |
+
+### 5.2 Secrets in transit and at rest on the client
+
+| ID | Threat | Mitigation | Status |
+| --- | --- | --- | --- |
+| T7 | Password leaks through command-line arguments, environment variables, logs, journals, the catalogue, crash reports or the clipboard | Passwords travel only in IPC messages and on the worker's stdin. The `Secret` type has redacted `Debug` output, no `Clone`, `Display` or serde support, and is wiped on drop. Error messages never carry secrets | Done (`Secret`), Contract (worker) |
+| T8 | Secrets survive in worker memory or crash files | The worker parses the password into a `char[]`, wipes it and the request buffer after use. The JVM runs with `-XX:+DisableAttachMechanism`, `-XX:-CreateCoredumpOnCrash` and a private `-XX:ErrorFile` path. The master key copy is destroyed on `close` | Contract (worker) |
+| T9 | Another local user talks to the controller | Per-user IPC endpoint, peer identity check, enumerated commands, size limits and timeouts. Paths in requests are validated again by the controller | Planned (controller) |
+| T10 | Path strings turn into shell commands | Processes are started with argument arrays or OS APIs only. No shell strings anywhere | Contract (all crates) |
+
+### 5.3 Hostile input from shared storage
+
+| ID | Threat | Mitigation | Status |
+| --- | --- | --- | --- |
+| T11 | A crafted descriptor points Lockwell at other data (traversal, absolute path, URL, program name) | The descriptor holds no paths. The payload path is computed from the launcher's parent and a canonical UUID. Descriptor limited to 16 KiB. Kind must match the extension | Done (layout, IDs), Contract (descriptor) |
+| T12 | A crafted key file makes scrypt use huge memory or CPU | The worker checks `scryptCostParam` (2^14 to 2^17) and `scryptBlockSize` (1 to 8) before running scrypt. Key and config files are read with a 64 KiB bound | Contract (worker) |
+| T13 | W swaps a folder for a symbolic link, junction or reparse point so Lockwell copies or deletes something else | Scanning, reading and deleting never follow links. Each entry is checked again with a no-follow stat right before it's deleted. Cleanup compares the tree with the verified inventory first and stops on any difference | Contract (storage) |
+| T14 | W plants a launcher whose data belongs to another item | After authentication the vault ID from the signed vault configuration must equal `engineVaultId` in the launcher, else `VAULT_ID_MISMATCH` | Contract (descriptor, worker) |
+| T15 | W edits coordination files to make Lockwell delete data | Claims and markers are hints, never authority to delete. Lockwell never deletes an unfamiliar staging directory because it looks like an app file. Destructive recovery needs the user to authenticate again | Planned (operations, coordinator) |
+| T16 | An old or unknown format makes Lockwell misread data | Unknown `schemaVersion` or `engine` values are refused. No automatic vault format upgrades | Contract (descriptor), Planned (updates) |
+
+### 5.4 Data safety
+
+| ID | Threat | Mitigation | Status |
+| --- | --- | --- | --- |
+| T17 | A crash, power loss or network drop during conversion destroys the only good copy | Build a staged vault, verify it by reading every file back through the engine and comparing SHA-256 hashes with the source, journal every phase, keep the original until the encrypted package is committed and verified. Uncertain outcomes go to `RecoveryRequired` | Contract (storage, worker), Planned (operations, WP2) |
+| T18 | A rename or copy overwrites existing data | No-replace renames and `CREATE_NEW` everywhere. If the storage can't guarantee no-replace semantics, writable use is refused with `UNSUPPORTED_FS`. Never a check-then-rename fallback | Contract (storage, worker) |
+| T19 | 2 cooperating clients write the same vault at once | 1 exclusive claim per package, taken with a server-mediated atomic directory create. No automatic expiry or takeover | Contract (layout), Planned (coordinator) |
+| T20 | A password change is interrupted and leaves the vault unopenable | Stage the new key file, keep a copy of the old one, replace atomically, verify the new password works and the old one fails before deleting the backup | Contract (worker) |
+| T21 | An inactivity timer kills a worker with unsaved data | Locking is a graceful unmount only. Busy mounts stay unlocked and say so. No force unmount in v1 | Contract (worker), Planned (controller) |
+
+### 5.5 Supply chain
+
+| ID | Threat | Mitigation | Status |
+| --- | --- | --- | --- |
+| T22 | A dependency is compromised or vulnerable | Versions pinned (`Cargo.lock`, pinned toolchain, pinned worker dependencies). SBOM, vulnerability scanning and signed releases are release requirements | Partly done (pins), Planned (SBOM, scanning, signing) |
+
+## 6. Residual risks
+
+These remain after every mitigation above. Users and reviewers should know them.
+
+### 6.1 Metadata leakage
+
+Anyone who can read the share sees: the launcher name, that an item exists, its package
+and vault IDs, the number of encrypted files and folders, how many entries each folder
+has, approximate file sizes, approximate name lengths, ciphertext timestamps and which
+files change over time. Claim and marker files show a device label, app version, times
+and operation kinds. Local journals may hold outer folder paths. The full list is in
+[package-format-v1.md](package-format-v1.md), section 10.
+
+The launcher name may itself be sensitive (`Personal`, `Tax 2025`). Users can rename it
+to something neutral.
+
+### 6.2 Filename swapping within a directory
+
+Cryptomator format 8 binds an encrypted name to its parent directory, but the content of
+a file isn't bound to its name. Someone with write access can swap 2 encrypted files in
+the same directory, so `a.pdf` shows the contents of `b.pdf`. Authenticated encryption
+doesn't detect this. Upstream lists this as an accepted risk of the format.
+
+### 6.3 Rollback and deletion
+
+Nothing authenticates the list of files in a vault or the vault as a whole. Someone with
+write access can:
+
+- put back an older valid copy of the whole vault, which still opens with the password
+  that was valid for that copy
+- put back older encrypted copies of single files
+- delete encrypted files or the whole package
+
+Lockwell doesn't detect these. Confidentiality holds, integrity of the file set and
+availability don't. Backups are the defence against deletion, not encryption.
+
+A related case: if 2 items were protected with the same password, someone who swaps both
+the launcher and the vault of 1 item for those of the other gets a matching pair that
+opens without error. The vault ID check can't catch a swap of a complete matching pair.
+
+### 6.4 TOCTOU against hostile share writers
+
+Lockwell checks paths without following links and checks each entry again right before
+deleting it. On SMB it can't always use handle-relative operations, so there's still a
+short window between check and use. A writer with access to the share can also change the
+source folder during conversion. Renaming a folder on SMB doesn't prove that no other
+client still holds a writable handle.
+
+Mitigations reduce the window: the quiescence requirement, inventory comparison before
+cleanup, a fresh no-follow check per entry, and stopping on any difference. They don't
+close it. Conversion assumes nobody else writes to the source until cleanup ends.
+Lockwell can't enforce that against other applications or SMB clients.
+
+### 6.5 Transient copies made by the OS and applications
+
+While an item is unlocked, and during conversion and remove protection, plaintext exists
+on the client. Thumbnails, editor temporary and backup files, search indexes, recent
+file lists, swap or page files, hibernation files, crash dumps of other applications and
+copies the user makes are outside Lockwell's control. The JVM and the OS may keep
+transient copies of secrets in memory that Lockwell can't wipe. Full-disk encryption on
+every client is strongly recommended.
+
+### 6.6 Other residual risks
+
+- **Original data on the share before protection.** Deleting the original after
+  conversion isn't secure erasure. SSD wear levelling, copy-on-write filesystems, NAS
+  snapshots, NAS recycle bins and backups can keep the old plaintext. Lockwell never
+  purges snapshots or backups.
+- **A kept original.** With the keep-original setting on, or with `--keep-original`, the
+  unencrypted original stays next to the launcher as
+  `<name>.lockwell-retired-<operationId>` after the encrypted copy is verified. It's
+  unprotected plaintext: anyone who can open the parent folder can read it, over the
+  share too, and the item isn't protected until the user deletes it. The setting is off
+  by default and shows a disclaimer, protect prints the policy before the password
+  prompt, and Lockwell reports the copy as unprotected. A recreated catalogue turns the
+  setting off again ([ADR-010](adr/ADR-010-original-cleanup-default.md)).
+- **Old key files after a password change.** Backups, snapshots and exports of the vault
+  made before the change still open with the old password. Upstream Cryptomator
+  releases may also keep backup copies of key files when they open a vault. Real
+  revocation after a password leak needs a new, independently keyed vault.
+- **Wrong password or damaged key file.** The engine can't always tell these apart. The
+  error says so instead of guessing.
+- **Advisory coordination.** Claims coordinate Lockwell clients only. Upstream
+  Cryptomator, other tools and hostile writers ignore them. A stale engine that resumes
+  writing after someone clears its claim by hand isn't fenced off.
+- **Weak passwords.** Local rate limiting doesn't stop offline guessing against a copied
+  key file.
+- **hs_err files.** If the JVM crashes, its error file goes to a private per-user
+  directory. Such files can hold fragments of process memory. Core dumps are disabled.
+
+## 7. Out of scope
+
+Lockwell doesn't protect against these. Saying so is part of the product, not a gap to
+hide.
+
+- A compromised or privileged client: malware, an administrator or root on the device
+- Other processes running as the same OS user while an item is unlocked. IPC checks don't
+  protect against the same user
+- Keyloggers, screenshots, screen sharing and memory dumps
+- OS or application temporary files, caches and backups (section 6.5)
+- Passwords the user shares or reuses elsewhere
+- Deletion, ransomware and loss of availability on the share
+- Rollback of a whole valid older vault (section 6.3)
+- Physical attacks on an unlocked client
+- A NAS administrator with write access deleting, replacing or rolling back ciphertext
+- Concurrent use of the same package through other tools
+
+## 8. Recovery and secrets
+
+- Each item's key is wrapped by its own password. There's no global master password, no
+  escrow and no backdoor. Without the password or recovery material, recovery isn't
+  possible.
+- An explicit **Export recovery key** action is planned. It will need the password again,
+  warn that the export unlocks the item on its own, and recommend offline storage outside
+  the protected share. Nothing is ever sent anywhere.
+- A damaged package is handled on a copy with upstream tools, never by automatic
+  destructive repair. See [recovery-runbook.md](recovery-runbook.md).
+
+## 9. Open questions for review
+
+- Can the chosen mount providers be verified to deny other local users on all 3 OSes?
+- Which SMB servers give real exclusive create and no-replace rename? The storage
+  capability probe tests this per location (ADR-003), but the supported list isn't
+  decided.
+- Should Lockwell ever offer read-only use on storage that fails the probe?
+- What recovery key format will be used, and how is it tested with upstream tools?
+- How are JVM error files cleaned up, and should they be disabled entirely?

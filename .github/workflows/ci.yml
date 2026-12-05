@@ -1,0 +1,289 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+# Action pinning
+# --------------
+# Every action is pinned to a full 40-character commit SHA. Tags and branches can be
+# moved to other code, SHAs can't. The comment after each SHA names the tag or branch it
+# pointed to when it was resolved with `git ls-remote` on 2026-12-04.
+# dtolnay/rust-toolchain has no release tags, so its master branch is pinned by SHA.
+# Before every release: re-resolve each SHA, review the action source at that SHA, and
+# keep SHAs (never switch back to a tag or branch name).
+
+jobs:
+  build-test:
+    name: build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml is the single source of truth for the Rust version.
+      - name: Read Rust toolchain version
+        id: toolchain
+        run: |
+          channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::no channel found in rust-toolchain.toml"
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.toolchain.outputs.channel }}
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-04
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - name: Install JDK 25 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # v7.1.0, not the newer v7.2.0: that one was 2 days old on 2026-12-04, and every
+      # dependency must be at least 14 days old (see docs/dev-setup.md, section 2b).
+      - name: Install Node.js 22
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # The desktop crate embeds apps/desktop/dist at compile time, and tauri-codegen
+      # panics when it's missing (it's gitignored). So on Windows this must run before
+      # every cargo step below. macOS and Linux build a stub that doesn't need it.
+      - name: Build and test the Windows desktop frontend
+        if: runner.os == 'Windows'
+        run: |
+          npm --prefix apps/desktop ci
+          npm --prefix apps/desktop run build
+          npm --prefix apps/desktop test
+
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.channel }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.channel }}-
+
+      - name: Show tool versions
+        run: |
+          rustc --version
+          cargo --version
+          java -version
+          mvn -v
+          python --version
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      # --locked fails the build when Cargo.lock doesn't match Cargo.toml.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Build and test the Java worker
+        working-directory: engine/cryptomator-worker
+        run: mvn -B -ntp verify
+
+      # Absolute native paths to the JDK and the jar Maven just built. On Windows they're
+      # converted to backslash form, because the Rust side starts java with them directly.
+      - name: Locate the worker
+        id: worker
+        run: |
+          jar="$GITHUB_WORKSPACE/engine/cryptomator-worker/target/lockwell-worker.jar"
+          if [ ! -f "$jar" ]; then
+            echo "::error::worker jar not found: $jar"
+            exit 1
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            java="$(cygpath -w "$JAVA_HOME")\\bin\\java.exe"
+            jar="$(cygpath -w "$jar")"
+            "$(cygpath -u "$java")" -version
+          else
+            java="$JAVA_HOME/bin/java"
+            "$java" -version
+          fi
+          echo "java=$java" >> "$GITHUB_OUTPUT"
+          echo "jar=$jar" >> "$GITHUB_OUTPUT"
+
+      # The real-worker tests check that the worker's hello reports a mount provider
+      # exactly when LOCKWELL_EXPECT_MOUNT=1. Whether a runner image ships one isn't up
+      # to us (the Linux provider counts as available as soon as fusermount3 runs), so
+      # ask the worker itself. No test mounts anything either way.
+      - name: Ask the worker for its mount providers
+        id: mount
+        env:
+          LW_JAVA: ${{ steps.worker.outputs.java }}
+          LW_JAR: ${{ steps.worker.outputs.jar }}
+        run: |
+          expect="$(python -I scripts/worker_hello.py --expect-mount "$LW_JAVA" "$LW_JAR")"
+          case "$expect" in
+            0) ;;
+            1) echo "::notice::the worker found a local mount provider on this runner, so LOCKWELL_EXPECT_MOUNT=1" ;;
+            *) echo "::error::unexpected answer from scripts/worker_hello.py: $expect"; exit 1 ;;
+          esac
+          echo "expect=$expect" >> "$GITHUB_OUTPUT"
+
+      # LOCKWELL_REQUIRE_WORKER=1 turns "worker not found" into a test failure instead
+      # of a skip, so real-worker tests can't be skipped silently in CI.
+      - name: Test (Rust, with the real worker)
+        env:
+          LOCKWELL_JAVA: ${{ steps.worker.outputs.java }}
+          LOCKWELL_WORKER_JAR: ${{ steps.worker.outputs.jar }}
+          LOCKWELL_REQUIRE_WORKER: "1"
+          LOCKWELL_EXPECT_MOUNT: ${{ steps.mount.outputs.expect }}
+        run: cargo test --workspace --all-features --locked
+
+      - name: Test the fixture generator
+        run: |
+          python -m unittest discover -s tests/fixtures -v
+          python scripts/make_fixtures.py --out "$RUNNER_TEMP/fixtures-small" --profile small --seed 1
+          python scripts/make_fixtures.py --verify "$RUNNER_TEMP/fixtures-small/tree" "$RUNNER_TEMP/fixtures-small/manifest.json"
+
+  cargo-deny:
+    name: cargo-deny (advisories, licences, sources, bans)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Settings live in deny.toml. This covers Rust crates only. The Java worker's
+      # dependencies are covered by the Maven SBOM below.
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features --locked
+          command-arguments: advisories licenses sources bans
+
+  dependency-age:
+    name: dependency age (every locked dependency 14 days old or more)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # Publish dates never change, so a cache saved for an older lock file is still
+      # right. It only saves requests: without it the first run makes about 600 (1 per
+      # second to crates.io).
+      - name: Cache publish dates
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dep-ages
+          key: dep-ages-v1-${{ hashFiles('Cargo.lock', 'apps/desktop/package-lock.json') }}
+          restore-keys: |
+            dep-ages-v1-
+
+      - name: Test the dependency age check (offline)
+        run: python -B -m unittest discover -s scripts -p "test_*.py" -v
+
+      # Reads Cargo.lock and apps/desktop/package-lock.json and fails listing every
+      # entry published less than 14 days ago that scripts/dep-age-exceptions.toml
+      # doesn't allow. See docs/dev-setup.md, section 2b.
+      - name: Check dependency ages
+        run: python -B -I scripts/check_dep_ages.py --cache "$RUNNER_TEMP/dep-ages/publish-dates.json"
+
+  sbom:
+    name: SBOM (allowed to fail until configured)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Allowed to fail until SBOM generation is configured and reviewed (plan sections 4.4
+    # and 15). Remove both continue-on-error lines then, so a broken SBOM fails CI.
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        run: |
+          channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.toolchain.outputs.channel }}
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-04
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Install JDK 25 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Rust SBOM (cargo-cyclonedx)
+        continue-on-error: true
+        run: |
+          cargo install --locked cargo-cyclonedx --version 0.5.10
+          cargo cyclonedx --all-features --format json
+          mkdir -p sbom/rust
+          find . \( -name '*.cdx.json' -o -name 'bom.json' \) -not -path './target/*' -not -path './sbom/*' \
+            -not -path './engine/*' -exec cp --parents {} sbom/rust/ \;
+          find sbom/rust -type f | grep -q . || { echo "::warning::cargo cyclonedx wrote no SBOM files"; exit 1; }
+
+      - name: Java worker SBOM (CycloneDX Maven plugin)
+        continue-on-error: true
+        working-directory: engine/cryptomator-worker
+        run: mvn -B -ntp org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeBom -DoutputFormat=json
+
+      - name: Upload SBOMs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: |
+            sbom/
+            engine/cryptomator-worker/target/bom.json
+          if-no-files-found: warn

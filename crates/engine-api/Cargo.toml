@@ -1,0 +1,55 @@
+[package]
+name = "lockwell-engine-api"
+description = "Lockwell engine boundary: the VaultEngine trait, the Rust client of the engine worker protocol and a test-only mock engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# In-memory MockEngine and the fake worker binary used by tests. Debug builds only:
+# enabling it in a release build is a compile error.
+mock = ["dep:sha2", "dep:getrandom"]
+
+[dependencies]
+lockwell-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+unicode-normalization.workspace = true
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+
+# The worker start checks the runtime and jar paths against the active ANSI code page.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Globalization"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+# tests/real_worker.rs hashes source files on its own to check the worker's hashes.
+sha2.workspace = true
+
+# Tests create directory junctions (no administrator rights needed, unlike symlinks).
+# tests/real_worker.rs also reads the worker's peak working set and finds a free drive letter
+# for its mount test, and tests/worker_process.rs reads the active ANSI code page.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+# Stand-in for the Java worker, used by tests/worker_process.rs to drive WorkerEngine
+# through a real child process. Built only with the `mock` feature.
+[[bin]]
+name = "lockwell-fake-worker"
+path = "src/bin/fake_worker.rs"
+required-features = ["mock"]
+test = false
+doc = false

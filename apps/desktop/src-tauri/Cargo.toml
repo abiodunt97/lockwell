@@ -1,0 +1,28 @@
+[package]
+name = "lockwell-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "=2.12.7", features = ["custom-protocol"] }
+# Not used directly. Pins the webview crate under tauri-runtime-wry to a release that was
+# at least 14 days old (0.57.4 wasn't). default-features = false leaves wry's features
+# exactly as tauri sets them.
+wry = { version = "=0.57.3", default-features = false }
+tauri-plugin-single-instance = "=2.5.5"
+rfd = { version = "=0.18.0", default-features = false }
+serde.workspace = true
+lockwell-controller.workspace = true
+lockwell-core.workspace = true
+lockwell-platform.workspace = true
+lockwell-engine-api.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-build = "=2.7.6"
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
