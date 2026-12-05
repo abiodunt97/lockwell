@@ -1,0 +1,347 @@
+crates/operations/src/lib.rs
+  s_4e3da85ebfc4dc::t_a2a2337577a0b1 28
+apps/launcher/Cargo.toml
+  s_4e3da85ebfc4dc::t_aa21981c156c7f 16,26-27
+  s_4e3da85ebfc4dc::t_1b2cd0d456ecbd 23
+  s_4e3da85ebfc4dc::t_a82dafc4d1dd28 28
+crates/platform-api/src/identity.rs
+  s_4e3da85ebfc4dc::t_b4219ccac1b8c7 86-138,141,168-173
+  s_4e3da85ebfc4dc::t_c8fd8b2d6f7b13 139-140
+  s_4e3da85ebfc4dc::t_866c611c999125 174
+crates/engine-api/src/lib.rs
+  s_4e3da85ebfc4dc::t_0d846b5a5f8205 27-29
+  s_4e3da85ebfc4dc::t_11e46aebc5bb8a 30
+crates/operations/src/maintenance.rs
+  s_4e3da85ebfc4dc::t_b731c11178ea36 155-158,162
+crates/core/src/layout.rs
+  s_4e3da85ebfc4dc::t_3af9c5d5397ffc 39-41
+crates/engine-api/src/mock.rs
+  s_4e3da85ebfc4dc::t_7d7eed9b8b50bf 388,403,456-460,510-513,1250-1253,1495-1498
+  s_4e3da85ebfc4dc::t_fb13a6a64d8eb0 48,50
+  s_4e3da85ebfc4dc::t_201d58fa395a8d 1939-1940,1945
+  s_4e3da85ebfc4dc::t_2ff1f0e74407cc 86-87,1001,1005-1015,1023-1024,1033-1034
+  s_4e3da85ebfc4dc::t_f0cf52e504425f 514,1499,1959-1986
+  s_4e3da85ebfc4dc::t_61ccb99bbeb57a 52,1002-1004
+  s_4e3da85ebfc4dc::t_da5277cbb8f238 62,80-81,124-130,387,401-402,461-466,507-509,576-584,1265-1283,1311-1312,1485-1494
+  s_4e3da85ebfc4dc::t_661880988f30dc 49
+  s_4e3da85ebfc4dc::t_7dab8712636627 51
+  s_4e3da85ebfc4dc::t_85786ff26d09f7 1500
+  s_4e3da85ebfc4dc::t_91ce8f675d31e4 1958
+crates/engine-api/src/engine.rs
+  s_4e3da85ebfc4dc::t_b460075100beaa 491,501,503-510
+  s_4e3da85ebfc4dc::t_7c8c46d317c925 488-490
+  s_4e3da85ebfc4dc::t_9c6af61d0cdeca 492-494,498-500
+  s_4e3da85ebfc4dc::t_9e95192d2a8b99 502
+  s_4e3da85ebfc4dc::t_1d8b1bc986e8cc 15,148-151,205-225,479-487,495-497
+crates/platform-api/src/sync.rs
+  s_4e3da85ebfc4dc::t_987a2cf7c67c04 118-120,124-126
+  s_4e3da85ebfc4dc::t_6184a1e57ffe23 45
+  s_4e3da85ebfc4dc::t_2e6175125da709 1-44,46-117,127-163
+  s_4e3da85ebfc4dc::t_292ef73ed40985 121-123
+engine/cryptomator-worker/src/test/java/dev/lockwell/worker/MountProvidersTest.java
+  s_4e3da85ebfc4dc::t_c3e93fdb045fa9 122-128
+  s_4e3da85ebfc4dc::t_75fdf73c89c2d0 121
+crates/engine-api/tests/real_worker.rs
+  s_4e3da85ebfc4dc::t_684b7da6777515 1292-1293
+  s_4e3da85ebfc4dc::t_7691b3d9b4293d 1643-1644
+  s_4e3da85ebfc4dc::t_ad3fc650d143d2 1645-1648
+  s_4e3da85ebfc4dc::t_f37c13aca7887c 785-826,1294-1301
+  s_4e3da85ebfc4dc::t_15bb7e4f3ec269 1612-1642,1649-1666
+  s_4e3da85ebfc4dc::t_25e17f66d12859 784,1611
+crates/controller/src/catalogue.rs
+  s_4e3da85ebfc4dc::t_12394b12ed29f0 347-348,351-352,356-368
+  s_4e3da85ebfc4dc::t_d7856a16ab3abb 791-796,924-932,935-943
+  s_4e3da85ebfc4dc::t_9a27f3858e32fb 921
+  s_4e3da85ebfc4dc::t_68d8f7f3bde3c7 42-43,574-583,585-588,958
+  s_4e3da85ebfc4dc::t_d44fb570a62119 26,28-29,631,635
+  s_4e3da85ebfc4dc::t_a34d6a3fa601ca 944,952-957
+  s_4e3da85ebfc4dc::t_373761e0e825f1 961-970
+  s_4e3da85ebfc4dc::t_0efa1902dad2d7 22,38-41,87-88,93-98,506-507,536-538,544-573
+  s_4e3da85ebfc4dc::t_506fec29acad66 584
+  s_4e3da85ebfc4dc::t_4bf9e09c781380 589
+  s_4e3da85ebfc4dc::t_74dddbdd759d76 959-960
+crates/operations/Cargo.toml
+  s_4e3da85ebfc4dc::t_a2a2337577a0b1 27-28
+docs/developers.md
+  s_fc59df09bcb59f::t_f9a77acb206351 1-352
+crates/controller/src/mounts.rs
+  s_4e3da85ebfc4dc::t_cae68cbdbe79c3 131-137
+  s_4e3da85ebfc4dc::t_65547ba77454a7 45-53,130,138-143,196-198
+  s_4e3da85ebfc4dc::t_82700c25c1c408 199
+docs/package-format-v1.md
+  s_4e3da85ebfc4dc::t_f855acd79db4bf 262-284
+  s_4e3da85ebfc4dc::t_bb34cb4c1ed3f6 38,42,216-219,457-459
+  s_4e3da85ebfc4dc::t_0aedebb910bf67 285
+crates/core/src/secret.rs
+  s_4e3da85ebfc4dc::t_455fb96c9bbc72 84,208-216
+  s_4e3da85ebfc4dc::t_61ccb99bbeb57a 9-11,76-83
+  s_4e3da85ebfc4dc::t_f9bda71e93429d 85,207
+engine/cryptomator-worker/src/test/java/dev/lockwell/worker/VaultOpsTest.java
+  s_4e3da85ebfc4dc::t_1f6285ab683391 183,185-187,191-192,195-260
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/CountingChannels.java
+  s_4e3da85ebfc4dc::t_201cfa9731519e 32-37,41-42,61,67,89,106,117,123,129,146-153,155-157
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/MountOps.java
+  s_4e3da85ebfc4dc::t_3010db878cf9d4 222-237
+  s_4e3da85ebfc4dc::t_b0d8d13be0f520 129
+  s_4e3da85ebfc4dc::t_4a8cb095e2e3f6 119-120,137
+  s_4e3da85ebfc4dc::t_8453c356abff5a 121-124,128,130-132,135-136,155-164
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/VaultAudit.java
+  s_4e3da85ebfc4dc::t_2cfbcc537cf683 10,12,15,143-144,149
+  s_4e3da85ebfc4dc::t_9968e54364053f 1-9,11,13-14,16-142,145-148,150-166
+docs/threat-model.md
+  s_4e3da85ebfc4dc::t_70587ba3df289e 95,103
+crates/core/Cargo.toml
+  s_4e3da85ebfc4dc::t_61ccb99bbeb57a 18
+engine/cryptomator-worker/src/test/java/dev/lockwell/worker/CountingFileSystemTest.java
+  s_4e3da85ebfc4dc::t_bfc21ee4cc505c 581-613
+  s_4e3da85ebfc4dc::t_2400ecfdc2d057 372-479
+  s_4e3da85ebfc4dc::t_3a019866428044 579-580,614-624
+  s_4e3da85ebfc4dc::t_c3e93fdb045fa9 567-578
+crates/operations/src/selection.rs
+  s_4e3da85ebfc4dc::t_d6498a7912c2be 36-39,166
+crates/engine-api/src/worker.rs
+  s_4e3da85ebfc4dc::t_b460075100beaa 1076,1078-1081,1088
+  s_4e3da85ebfc4dc::t_0d846b5a5f8205 31-33,36-37
+  s_4e3da85ebfc4dc::t_fa932a6122cf4f 93-94,98-101,105-110,112-113
+  s_4e3da85ebfc4dc::t_38c0517dee06f9 38
+  s_4e3da85ebfc4dc::t_ca24e16f2c20f2 104
+  s_4e3da85ebfc4dc::t_84403100537b16 1073-1075
+  s_4e3da85ebfc4dc::t_f8ae4a69c96a49 1077
+  s_4e3da85ebfc4dc::t_dc8d6492d05a47 1082-1087
+  s_4e3da85ebfc4dc::t_f48041d013b89d 1089
+  s_4e3da85ebfc4dc::t_df263403d85c89 633-634,1070-1072
+crates/platform-api/src/lib.rs
+  s_4e3da85ebfc4dc::t_d6498a7912c2be 28
+  s_4e3da85ebfc4dc::t_b4219ccac1b8c7 39
+  s_4e3da85ebfc4dc::t_987a2cf7c67c04 45
+crates/controller/src/protocol.rs
+  s_4e3da85ebfc4dc::t_918f40e719c7f8 1412
+  s_4e3da85ebfc4dc::t_3b8e60caadadaa 1019-1024
+  s_4e3da85ebfc4dc::t_1fe9f71c5fdc7a 1294-1299
+  s_4e3da85ebfc4dc::t_ad50e485744231 1559-1560
+  s_4e3da85ebfc4dc::t_9b34b8cf0c3fc4 816-820
+  s_4e3da85ebfc4dc::t_3e36f8d0303ed7 1346
+  s_4e3da85ebfc4dc::t_30eb5d5742616d 578-581
+  s_4e3da85ebfc4dc::t_5fea7c34a4c040 1253
+  s_4e3da85ebfc4dc::t_0efa1902dad2d7 1053
+  s_4e3da85ebfc4dc::t_d2281cf93ee38c 1040-1042
+  s_4e3da85ebfc4dc::t_42dfb48d35d9c8 1681
+  s_4e3da85ebfc4dc::t_2dd941af501e41 133-136,141,165-166,195-196,229-232,243-247,275-288,337-382,614-623,859-864,939-941
+  s_4e3da85ebfc4dc::t_dc430df1c08b8e 106-108,150,180,886-887,890-893
+  s_4e3da85ebfc4dc::t_ed3934e15cd8f4 821-824,1347
+  s_4e3da85ebfc4dc::t_9a27f3858e32fb 1232,1242,1250,1261,1283,1391
+crates/operations/src/protect.rs
+  s_4e3da85ebfc4dc::t_c18cf18174c8da 15-17,621-627,656-664
+  s_4e3da85ebfc4dc::t_38148d572ff937 46-58,279-284
+  s_4e3da85ebfc4dc::t_794f5f5ea6fc2a 38,83-84,110-111,166-176,195,244-245
+  s_4e3da85ebfc4dc::t_da85ab9035808f 1161,1290,1350,1396,1442
+  s_4e3da85ebfc4dc::t_986183059d93f2 44,755-758,766-790,794-797
+  s_4e3da85ebfc4dc::t_eb9c3eb4f7492e 285-286
+  s_4e3da85ebfc4dc::t_091553a9bbbc5b 45,665
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/OpenHandles.java
+  s_4e3da85ebfc4dc::t_a63068c20e94ba 6,10-12,20,46,51,64-73
+  s_4e3da85ebfc4dc::t_e38f171cfcae08 74-75
+apps/launcher/src/main.rs
+  s_4e3da85ebfc4dc::t_fe4fc66e976785 1010-1012,1018
+  s_4e3da85ebfc4dc::t_7b149e67e220dc 449-456
+  s_4e3da85ebfc4dc::t_eb929ebb1044c5 97-101,120-124,132,134-138,150-170,218-223,236-253,511,514,516,519,524,547,550-552,555-571,573,639,644-645,649-675,941,1013-1017,1020-1021,1059
+  s_4e3da85ebfc4dc::t_d28a8f1ad9ebae 20
+  s_4e3da85ebfc4dc::t_b02720a9d4602c 827-833
+  s_4e3da85ebfc4dc::t_97093bf91a7915 509
+  s_4e3da85ebfc4dc::t_19b79192cdc5c6 210-213
+  s_4e3da85ebfc4dc::t_aa21981c156c7f 372,376-434,470-471
+  s_4e3da85ebfc4dc::t_262e4ee2f78651 1289-1300,1302-1306
+  s_4e3da85ebfc4dc::t_e3a46c7da0e486 994-1003
+  s_4e3da85ebfc4dc::t_8005dfa10f601e 773-778
+  s_4e3da85ebfc4dc::t_ed3934e15cd8f4 758,816-818
+apps/desktop/tests/dialogs.spec.ts
+  s_4e3da85ebfc4dc::t_03b457ee19fb47 48,82,135-136,308-333,342,434,450-452,457
+  s_4e3da85ebfc4dc::t_4c3c1a100604b5 114,131-134,137,334-341
+  s_4e3da85ebfc4dc::t_f0c560ff6bc50f 77
+  s_4e3da85ebfc4dc::t_96a9103e1661a3 343
+crates/operations/src/verify.rs
+  s_4e3da85ebfc4dc::t_147f10da80c7fa 30-33,36
+  s_4e3da85ebfc4dc::t_644e1420b14634 9-10,16-29,34-35,37-40
+  s_4e3da85ebfc4dc::t_e51ab34ab19889 41
+docs/audit-2026-12-05.md
+  s_4e3da85ebfc4dc::t_cb75cdf5b87f7b 1-25,27-68
+  s_4e3da85ebfc4dc::t_2ef3236140307b 26
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/RequestParser.java
+  s_4e3da85ebfc4dc::t_2cfbcc537cf683 103-104
+crates/platform-api/src/open.rs
+  s_4e3da85ebfc4dc::t_372d0782681dd6 120-147
+  s_4e3da85ebfc4dc::t_7976efcfb54c7c 706-712,716-725,727
+  s_4e3da85ebfc4dc::t_54a38a46e00027 726
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/VaultOps.java
+  s_4e3da85ebfc4dc::t_ac333f787f5155 77,147,191,266,272-325,330,332,342-346
+crates/operations/src/restore.rs
+  s_4e3da85ebfc4dc::t_2dca343a093d1d 17-18,21,29,34,113-115,139,302,500-539,563-564,614-615
+  s_4e3da85ebfc4dc::t_da85ab9035808f 745
+  s_4e3da85ebfc4dc::t_58721c5fad2389 790-793,887-933
+  s_4e3da85ebfc4dc::t_99b3d7940dd78e 934
+crates/storage/src/sys/unix.rs
+  s_4e3da85ebfc4dc::t_e4951f5134a74c 300-306
+apps/desktop/src-tauri/src/desktop.rs
+  s_4e3da85ebfc4dc::t_7b149e67e220dc 528-538
+  s_4e3da85ebfc4dc::t_215b3a2126f9d5 608,748,757,786,843,859-860,941
+  s_4e3da85ebfc4dc::t_c8e3ce4f323aea 33-34,69,89,259
+  s_4e3da85ebfc4dc::t_dd9eb811d09d9a 35-36,70,90,226,240,260-261,311
+crates/operations/src/session.rs
+  s_4e3da85ebfc4dc::t_d6498a7912c2be 262-263,270-274
+  s_4e3da85ebfc4dc::t_f2531ac5247c2c 510-512
+  s_4e3da85ebfc4dc::t_da85ab9035808f 607,939
+  s_4e3da85ebfc4dc::t_c1b298d1826b15 264
+  s_4e3da85ebfc4dc::t_987a2cf7c67c04 33-37,60-61,265-269
+  s_4e3da85ebfc4dc::t_18a0fe73018939 820,864,990
+  s_4e3da85ebfc4dc::t_b95f8fd14db87e 9-11,137-158,160
+  s_4e3da85ebfc4dc::t_b460075100beaa 411-415,450,492-509,513-516
+  s_4e3da85ebfc4dc::t_bf655b8bdacb70 468-479
+  s_4e3da85ebfc4dc::t_ed3934e15cd8f4 52-59
+  s_4e3da85ebfc4dc::t_d68425e7a608d2 517-518
+crates/controller/src/transport/windows.rs
+  s_4e3da85ebfc4dc::t_7146d7e533178d 18-20,72,147-228,312-313,330-332,380-383
+docs/recovery-runbook.md
+  s_4e3da85ebfc4dc::t_a7c1f8d174bedd 349-357,378-381,391,396-402
+  s_4e3da85ebfc4dc::t_70587ba3df289e 304-310,317,319,321
+  s_4e3da85ebfc4dc::t_a0965eeb504d81 403
+crates/controller/src/local.rs
+  s_4e3da85ebfc4dc::t_85ee7ee5dff9df 43,245-260,262,264,266-271,273-274,430,457,481-482,531-532,705-712,756,766,937,956-957
+  s_4e3da85ebfc4dc::t_4ab8cfa52555ce 1457,1489,1512,1515-1516
+  s_4e3da85ebfc4dc::t_65547ba77454a7 509
+  s_4e3da85ebfc4dc::t_2d9528fc04ce81 261,263,265,272,543-547,550
+  s_4e3da85ebfc4dc::t_ed3934e15cd8f4 885
+  s_4e3da85ebfc4dc::t_558295da137f3a 1941-1943
+  s_4e3da85ebfc4dc::t_c0862666a30d09 16,34-36,48-55,66-68,80,92-94,103-104,111-138,166-167,169-173,196-199,204-214,226,228-236,275-280,282-284,352,516,575-577,588-589,598-601,612,632-667,669-704,713-742
+  s_4e3da85ebfc4dc::t_b460075100beaa 591-592,1157-1160
+  s_4e3da85ebfc4dc::t_dadfc50bc187cb 237-244,1370,1456,1458-1464,1466-1488,1490-1511,1513-1514,1517-1540
+  s_4e3da85ebfc4dc::t_9b34b8cf0c3fc4 884
+  s_4e3da85ebfc4dc::t_9a27f3858e32fb 1243,1262,1291-1295,1297,1322,1708,1815-1819,1821,1834-1838,1840,1880
+  s_4e3da85ebfc4dc::t_b53cfc36096982 1371-1455
+  s_4e3da85ebfc4dc::t_860e761fb33571 81-82,227,668,1183-1184,1217-1226
+  s_4e3da85ebfc4dc::t_1dbae7eac2356b 977
+  s_4e3da85ebfc4dc::t_18473477877d14 970-971,1152-1156
+  s_4e3da85ebfc4dc::t_68d8f7f3bde3c7 56-57,62-65,552-558
+  s_4e3da85ebfc4dc::t_f3aba3021f744f 58-61
+  s_4e3da85ebfc4dc::t_d6498a7912c2be 917-920,929-930
+  s_4e3da85ebfc4dc::t_728114f310ca27 1465
+  s_4e3da85ebfc4dc::t_b220d17434590d 1296,1541,1820,1833,1839,1841,1879,1881
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/MountProviders.java
+  s_4e3da85ebfc4dc::t_8453c356abff5a 190-217
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/Worker.java
+  s_4e3da85ebfc4dc::t_2cfbcc537cf683 223-224,249-250
+docs/engine-worker-protocol.md
+  s_4e3da85ebfc4dc::t_30d145900873f4 160,168-169,312-318,331-333,350-363
+  s_4e3da85ebfc4dc::t_fde584e4b8a94a 723-737
+  s_4e3da85ebfc4dc::t_ad3fc650d143d2 512-516
+  s_4e3da85ebfc4dc::t_05984c48078f68 393-412,424,431-440,446-449,521-561
+  s_4e3da85ebfc4dc::t_bb34cb4c1ed3f6 507-511
+  s_4e3da85ebfc4dc::t_ec2817fc26b442 562
+apps/desktop/src/main.ts
+  s_4e3da85ebfc4dc::t_8410dd1f6de5ca 5-6,8,14,157-210,282-290,393-394,401,483-500,512-514,527-528,668,720-731,745,750,785
+  s_4e3da85ebfc4dc::t_5c81d750e4d5e6 9,434-450,453-482,501-502,657-658,660-667,710-711,713-716,784
+  s_4e3da85ebfc4dc::t_7b4b290d101507 451-452
+engine/cryptomator-worker/src/test/java/dev/lockwell/worker/VaultAuditTest.java
+  s_4e3da85ebfc4dc::t_c3e93fdb045fa9 170
+  s_4e3da85ebfc4dc::t_3f751392ebd716 1-169,171-189
+crates/storage/src/sys/windows.rs
+  s_4e3da85ebfc4dc::t_19d78414f9b1e2 30-31
+  s_4e3da85ebfc4dc::t_700bd03e6acb6d 396-399,412-416
+  s_4e3da85ebfc4dc::t_8650404e1a9e15 400-411
+  s_4e3da85ebfc4dc::t_742eab992611cc 32-36
+crates/operations/src/rewrap.rs
+  s_4e3da85ebfc4dc::t_3732b32e5fde25 15,24-26,35-37,54,63,82-86,89-91,101
+  s_4e3da85ebfc4dc::t_455fb96c9bbc72 112-115,151,175,213-226,238,241
+  s_4e3da85ebfc4dc::t_d3bfc4b33f8dfb 87-88
+  s_4e3da85ebfc4dc::t_5ca6b5646c269b 239-240
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/Fs.java
+  s_4e3da85ebfc4dc::t_ac333f787f5155 125-156
+  s_4e3da85ebfc4dc::t_675ea11e56fc8f 7
+crates/operations/src/crash_matrix.rs
+  s_4e3da85ebfc4dc::t_2ae75521fbd904 391-392,407
+  s_4e3da85ebfc4dc::t_da85ab9035808f 445,939,966
+  s_4e3da85ebfc4dc::t_c3ee7b2692c086 1034-1071
+docs/dev-setup.md
+  s_4e3da85ebfc4dc::t_4175f5f1f84399 178
+crates/operations/src/file_tests.rs
+  s_4e3da85ebfc4dc::t_da85ab9035808f 94,336,574,631
+README.md
+  s_fc59df09bcb59f::t_d4225889e8daeb 266
+  s_fc59df09bcb59f::t_1f286556dff854 3-28,32-50,53-58,61-62,64-92,95-186,189,191,193-201,204-211,214-220,222-225,227-249,252-257,260,263,267-268,270-314,319-322
+  s_fc59df09bcb59f::t_cff2933603096e 93-94
+docs/limitations.md
+  s_4e3da85ebfc4dc::t_16880af79bc4a4 237-245,263-265,282-286
+  s_4e3da85ebfc4dc::t_bb34cb4c1ed3f6 287-298
+  s_4e3da85ebfc4dc::t_ea15306a3e0432 223-229
+crates/storage/src/fsx.rs
+  s_4e3da85ebfc4dc::t_2293d3f410b565 358,362,370-372,387-389,394-396,398-408,411,413-427
+  s_4e3da85ebfc4dc::t_38148d572ff937 357,359-361,363-369,373-386,390-393,397,409-410,412
+crates/engine-api/src/protocol.rs
+  s_4e3da85ebfc4dc::t_acfdefbb5247e2 154-159,187-188,476-481,543-558
+  s_4e3da85ebfc4dc::t_bcf27a5b99bb05 559
+crates/operations/src/restore/file.rs
+  s_4e3da85ebfc4dc::t_2dca343a093d1d 164-166,172,177-180,304-306,352-353
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/CountingFileSystem.java
+  s_4e3da85ebfc4dc::t_e0f9e02402472f 639-644,647-648,653-654
+  s_4e3da85ebfc4dc::t_4a8cb095e2e3f6 70-74,83-84,90-93,96-97,99-100,173-216,531,551,569,600,634-636,660,670,687,698,774,807-809
+crates/controller/src/backend.rs
+  s_4e3da85ebfc4dc::t_85ee7ee5dff9df 22,229-241
+  s_4e3da85ebfc4dc::t_dc430df1c08b8e 15
+  s_4e3da85ebfc4dc::t_9e50d1d17c3e51 141-153,215-228,242-248
+  s_4e3da85ebfc4dc::t_47c9f87f825a81 249
+crates/storage/tests/fsx.rs
+  s_4e3da85ebfc4dc::t_10dee448898f3e 284
+  s_4e3da85ebfc4dc::t_93554d624145f5 261-283,285-286
+  s_4e3da85ebfc4dc::t_bce482d7ab97ce 260
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/MountPrivacy.java
+  s_4e3da85ebfc4dc::t_b0d8d13be0f520 27-32,52,79
+  s_4e3da85ebfc4dc::t_49a3da0441195a 72,74,98-99,101-106
+  s_4e3da85ebfc4dc::t_d9da7ad01a0e82 1-26,33-51,53-71,73,75-78,80-97,100,107-108
+crates/operations/src/reminder.rs
+  s_4e3da85ebfc4dc::t_efc0a0d730f5d7 1-163,267-286
+  s_4e3da85ebfc4dc::t_b1fbb596b7a61d 164-266
+crates/controller/src/server.rs
+  s_4e3da85ebfc4dc::t_85ee7ee5dff9df 453-454
+  s_4e3da85ebfc4dc::t_170f4b0f64fc1b 1495-1501
+  s_4e3da85ebfc4dc::t_d7856a16ab3abb 492
+  s_4e3da85ebfc4dc::t_918f40e719c7f8 621,640,703,719,774,1085
+  s_4e3da85ebfc4dc::t_42dfb48d35d9c8 953
+  s_4e3da85ebfc4dc::t_d44fb570a62119 241-245,450-452,497-500,506-508,510-512
+crates/operations/src/stale_claim.rs
+  s_4e3da85ebfc4dc::t_735670308b92b3 142-143
+  s_4e3da85ebfc4dc::t_855ccd0f45115e 15-18,87-89,117-118,133-135,148-158,181,208-214,228-236,268,282
+  s_4e3da85ebfc4dc::t_6a0a20240eb386 28-32,39,49-57,84-86,138-141,144-146,180,186-206
+  s_4e3da85ebfc4dc::t_da85ab9035808f 349
+  s_4e3da85ebfc4dc::t_7d7eed9b8b50bf 317,333,356,443-459
+  s_4e3da85ebfc4dc::t_c3ee7b2692c086 463-491
+  s_4e3da85ebfc4dc::t_84d891b246bcca 147,460,462,492-531
+  s_4e3da85ebfc4dc::t_ac0d6b33cc1153 207,461
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "486ac8841f71bfeaecdb6de49b5021727c9e9398",
+  "prompts": {},
+  "humans": {
+    "h_c5f2cc788c4060": {
+      "author": "abiodunt <toluabiodun@outlook.com>"
+    }
+  },
+  "sessions": {
+    "s_4e3da85ebfc4dc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "835dc74c-5bab-42c8-9016-3782bd531641",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "abiodunt <toluabiodun@outlook.com>"
+    },
+    "s_fc59df09bcb59f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9b36f423-9e2e-42eb-a673-8b5bb94a454d",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "abiodunt <toluabiodun@outlook.com>"
+    }
+  }
+}
