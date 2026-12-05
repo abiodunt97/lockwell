@@ -74,7 +74,7 @@ final class VaultOps {
             byte[] keyFileBytes;
             try {
                 keyFileBytes = keys.serialize(key, password);
-                Fs.writeNewDurable(keyFile, keyFileBytes);
+                Fs.writeNewAtomic(keyFile, keyFileBytes);
             } catch (IOException e) {
                 throw Errors.io(e, Errors.Step.WRITE, vaultDir, "writing the key file");
             }
@@ -144,7 +144,7 @@ final class VaultOps {
             byte[] rewrapped = keys.changePassword(live, oldPassword, newPassword);
             MasterkeyFiles.check(rewrapped);
             try {
-                Fs.writeNewDurable(staged, rewrapped);
+                Fs.writeNewAtomic(staged, rewrapped);
             } catch (FileAlreadyExistsException e) {
                 throw new WorkerException(ErrorCode.DESTINATION_EXISTS, "a staged key file for this operation already exists");
             } catch (IOException e) {
@@ -188,7 +188,7 @@ final class VaultOps {
             }
         } else {
             try {
-                Fs.writeNewDurable(backup, liveBytes);
+                Fs.writeNewAtomic(backup, liveBytes);
             } catch (FileAlreadyExistsException e) {
                 throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, "key file backup appeared during the operation");
             } catch (IOException e) {
@@ -263,22 +263,73 @@ final class VaultOps {
         verifyLiveKeyBelongsToVault(vaultDir, newPassword);
         deleteIfExists(backupFile(vaultDir, operationId), vaultDir, "deleting the key file backup");
         deleteIfExists(stagedFile(vaultDir, operationId), vaultDir, "deleting the staged key file");
+        deleteLeftoverKeyFiles(vaultDir);
         Fs.forceDirectoryBestEffort(vaultDir);
         return true;
     }
 
     /**
-     * Removes the staged file of an operation whose commit didn't happen. A backup that
-     * differs from the live key file is evidence that the commit did happen, so the answer is
-     * {@link ErrorCode#RECOVERY_REQUIRED}, also when no staged file is left (the commit moved
-     * it). Success therefore never hides a password change that took effect, as long as the
-     * backup exists (rewrapFinish deletes it).
+     * Deletes every key file an earlier password change left next to the live one: backups and
+     * staged files of other operations, and temporary files of interrupted writes. Run once the
+     * live key file is verified with the new password. They all hold the same key as the live
+     * file, wrapped with an older password, so they're never needed to read the vault, and each
+     * one would still open it with that older password. Only regular files with those exact
+     * names are touched. A link is never followed.
+     */
+    private static void deleteLeftoverKeyFiles(Path vaultDir) throws WorkerException {
+        String prefix = MasterkeyFiles.FILE_NAME;
+        try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(vaultDir)) {
+            for (Path entry : entries) {
+                Path fileName = entry.getFileName();
+                if (fileName == null || !isLeftoverKeyFile(fileName.toString(), prefix)) {
+                    continue;
+                }
+                Optional<BasicFileAttributes> attrs = Fs.attributes(entry);
+                if (attrs.isPresent() && Fs.isRealFile(attrs.get())) {
+                    deleteIfExists(entry, vaultDir, "deleting an old key file");
+                }
+            }
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.WRITE, vaultDir, "looking for old key files");
+        } catch (java.nio.file.DirectoryIteratorException e) {
+            throw Errors.io(e.getCause(), Errors.Step.WRITE, vaultDir, "looking for old key files");
+        }
+    }
+
+    /** {@code masterkey.cryptomator.lockwell-old-<uuid>} or {@code -new-<uuid>}, with or without the temp suffix. */
+    static boolean isLeftoverKeyFile(String name, String prefix) {
+        String rest;
+        if (name.startsWith(prefix + OLD_SUFFIX)) {
+            rest = name.substring((prefix + OLD_SUFFIX).length());
+        } else if (name.startsWith(prefix + NEW_SUFFIX)) {
+            rest = name.substring((prefix + NEW_SUFFIX).length());
+        } else {
+            return false;
+        }
+        if (rest.endsWith(Fs.TEMP_SUFFIX)) {
+            rest = rest.substring(0, rest.length() - Fs.TEMP_SUFFIX.length());
+        }
+        return CANONICAL_UUID.matcher(rest).matches();
+    }
+
+    /**
+     * Removes the files of an operation whose commit didn't happen: the staged file, the
+     * backup and their temporary files. A backup that differs from the live key file is
+     * evidence that the commit did happen, so the answer is {@link ErrorCode#RECOVERY_REQUIRED},
+     * also when no staged file is left (the commit moved it), and nothing is deleted. Success
+     * therefore never hides a password change that took effect, as long as the backup exists
+     * (rewrapFinish deletes it).
+     *
+     * <p>A backup is only deleted when it has exactly the live file's bytes, so nothing is lost.
+     * Leaving it would keep a second copy of the key that opens with the same password for as
+     * long as the vault exists, also after a later password change.
      */
     void rewrapAbort(Path vaultDir, String operationId) throws WorkerException {
         requireVaultDirectory(vaultDir);
         Path staged = stagedFile(vaultDir, operationId);
+        Path backupPath = backupFile(vaultDir, operationId);
         Optional<byte[]> stagedBytes = readOptional(staged, "staged key file");
-        Optional<byte[]> backup = readOptional(backupFile(vaultDir, operationId), "key file backup");
+        Optional<byte[]> backup = readOptional(backupPath, "key file backup");
         if (backup.isPresent()) {
             byte[] live = readKeyFile(vaultDir);
             if (!MasterkeyFiles.sameBytes(live, backup.get())) {
@@ -287,10 +338,12 @@ final class VaultOps {
                         : "the password change was already committed");
             }
         }
-        if (stagedBytes.isEmpty()) {
-            return;
-        }
         deleteIfExists(staged, vaultDir, "deleting the staged key file");
+        deleteIfExists(backupPath, vaultDir, "deleting the key file backup");
+        deleteIfExists(staged.resolveSibling(staged.getFileName() + Fs.TEMP_SUFFIX), vaultDir,
+                "deleting a temporary key file");
+        deleteIfExists(backupPath.resolveSibling(backupPath.getFileName() + Fs.TEMP_SUFFIX), vaultDir,
+                "deleting a temporary key file");
         Fs.forceDirectoryBestEffort(vaultDir);
     }
 

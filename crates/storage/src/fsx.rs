@@ -354,6 +354,77 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
     sys::sync_dir(path)
 }
 
+/// What [`sync_tree`] flushes besides the folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncScope<'a> {
+    /// Every regular file. For app-owned trees only: on Windows each file is opened for
+    /// writing (nothing is written), which a read-only file refuses.
+    Everything,
+    /// Only regular files with one of these names, anywhere in the tree. For trees whose
+    /// other files were already flushed as they were written, such as a vault whose content
+    /// files the engine flushed while it copied them.
+    Named(&'a [&'a str]),
+    /// No file, only the folders, so the names in them are on storage. For trees whose files
+    /// were all flushed as they were written. Windows has no folder flush, so this does
+    /// nothing there and doesn't even walk the tree.
+    FoldersOnly,
+}
+
+impl SyncScope<'_> {
+    fn includes(&self, name: &std::ffi::OsStr) -> bool {
+        match self {
+            SyncScope::Everything => true,
+            SyncScope::Named(names) => name.to_str().is_some_and(|name| names.contains(&name)),
+            SyncScope::FoldersOnly => false,
+        }
+    }
+}
+
+/// Flush the tree at `root` to storage, never following a link: the regular files `scope`
+/// includes, then every folder, deepest first, so each folder's names are flushed after what
+/// they point to (a no-op on Windows, where renames are written through). `root` may be a
+/// single file.
+///
+/// A link, reparse point or special file anywhere in the tree fails with an error for
+/// which [`is_unsafe_path_error`] is true. Nothing is changed in the tree either way.
+pub fn sync_tree(root: &Path, scope: SyncScope<'_>) -> io::Result<()> {
+    if cfg!(windows) && scope == SyncScope::FoldersOnly {
+        return Ok(());
+    }
+    let refuse = || unsafe_path_error("is a link, reparse point or special file");
+    match lstat(root)?.entry_type {
+        EntryType::File => {
+            if root.file_name().is_some_and(|name| scope.includes(name)) {
+                sys::sync_file_nofollow(root)?;
+            }
+            return Ok(());
+        }
+        EntryType::Dir => {}
+        _ => return Err(refuse()),
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut folders = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(sys::verbatim(&dir)?)? {
+            let name = entry?.file_name();
+            let path = dir.join(&name);
+            match lstat(&path)?.entry_type {
+                EntryType::File if scope.includes(&name) => sys::sync_file_nofollow(&path)?,
+                EntryType::File => {}
+                EntryType::Dir => pending.push(path),
+                _ => return Err(refuse()),
+            }
+        }
+        folders.push(dir);
+    }
+    // A folder is found before the folders inside it, so the reverse order flushes the
+    // deepest first.
+    for dir in folders.iter().rev() {
+        sys::sync_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// Best-effort cosmetic hiding. Windows: add `FILE_ATTRIBUTE_HIDDEN`. Unix: no-op (the
 /// reserved names already start with a dot). Never a security property.
 ///

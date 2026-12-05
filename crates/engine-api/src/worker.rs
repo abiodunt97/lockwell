@@ -28,14 +28,14 @@ use serde::de::DeserializeOwned;
 
 use crate::client::{ClientState, ClientTimings, ProtocolClient};
 use crate::engine::{
-    CloseReport, EngineCapabilities, EngineInfo, MountInfo, MountTarget, TreeEntry, TreeEntryKind, TreeSummary,
-    VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password, check_portable_vault_path,
-    check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
+    CloseReport, EngineCapabilities, EngineInfo, MountActivity, MountInfo, MountTarget, TreeEntry, TreeEntryKind,
+    TreeSummary, VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password,
+    check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
 };
 use crate::protocol::{
-    AuthenticateResult, EmptyResult, EntryEvent, Event, HelloResult, InitializeResult, InnerStr, MountResult,
-    PROTOCOL_VERSION, ReadMetadataResult, RequestOp, RewrapFinishResult, SecretStr, TreeResult, UnmountResult,
-    UnmountStatus, WireEntryKind, is_valid_handle, is_valid_vault_path, parse_sha256_hex,
+    AuditVaultResult, AuthenticateResult, EmptyResult, EntryEvent, Event, HelloResult, InitializeResult, InnerStr,
+    MountActivityResult, MountResult, PROTOCOL_VERSION, ReadMetadataResult, RequestOp, RewrapFinishResult, SecretStr,
+    TreeResult, UnmountResult, UnmountStatus, WireEntryKind, is_valid_handle, is_valid_vault_path, parse_sha256_hex,
 };
 
 /// Size of the stderr ring buffer.
@@ -90,16 +90,27 @@ impl WorkerConfig {
         }
     }
 
-    /// Find the runtime and the worker jar: `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR`
-    /// first, then `<exe dir>/runtime/bin/java(.exe)` and
+    /// Find the runtime and the worker jar: in debug builds `LOCKWELL_JAVA` and
+    /// `LOCKWELL_WORKER_JAR` first, then `<exe dir>/runtime/bin/java(.exe)` and
     /// `<exe dir>/engine/lockwell-worker.jar`. `DEPENDENCY_MISSING` if a file
     /// isn't there. A variable that is set must name an existing absolute file: there is no
     /// silent fallback.
+    ///
+    /// Release builds ignore both variables and only ever start the runtime and the worker
+    /// installed next to them. The worker receives every password, so a variable left in
+    /// the environment (or set by another program) must never be able to swap it.
     pub fn discover(error_dir: impl Into<PathBuf>) -> LwResult<Self> {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        let from_env = |name: &str| {
+            if cfg!(debug_assertions) {
+                std::env::var_os(name)
+            } else {
+                None
+            }
+        };
         Self::discover_from(
-            std::env::var_os(Self::ENV_JAVA),
-            std::env::var_os(Self::ENV_WORKER_JAR),
+            from_env(Self::ENV_JAVA),
+            from_env(Self::ENV_WORKER_JAR),
             exe_dir.as_deref(),
             error_dir.into(),
         )
@@ -619,6 +630,8 @@ impl WorkerEngine {
                 export_file: c.export_file,
                 metadata: c.metadata,
                 mount_root: c.mount_root,
+                audit_vault: c.audit_vault,
+                mount_activity: c.mount_activity,
                 mount: c.mount,
                 mount_providers: c.mount_providers,
             },
@@ -1052,6 +1065,26 @@ impl VaultEngine for WorkerEngine {
             )),
             other => Ok(other),
         }
+    }
+
+    fn audit_vault(&mut self, vault: &VaultHandle, cancel: &CancelToken) -> LwResult<VaultAudit> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.audit_vault, "auditing vaults")?;
+        let r: AuditVaultResult =
+            self.run(RequestOp::AuditVault { handle: vault.wire() }, Some(cancel), &mut reject_events)?;
+        Ok(VaultAudit { listed_items: r.listed_items, stored_items: r.stored_items, hidden_items: r.hidden_items })
+    }
+
+    fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    fn mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.mount_activity, "reporting mount activity")?;
+        let r: MountActivityResult =
+            self.run(RequestOp::MountActivity { handle: vault.wire() }, None, &mut reject_events)?;
+        Ok(MountActivity { open_handles: r.open_handles, idle: Duration::from_millis(r.idle_millis) })
     }
 
     fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {

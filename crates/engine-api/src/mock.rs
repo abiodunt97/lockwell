@@ -45,10 +45,11 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::engine::{
-    CloseReport, EngineCapabilities, EngineInfo, MASTERKEY_FILE, METADATA_MAX_BYTES, MountInfo, MountTarget, TreeEntry,
-    TreeEntryKind, TreeSummary, VAULT_CONFIG_FILE, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path,
-    check_password, check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem,
-    next_engine_instance, portable_name_problem, rewrap_backup_name, rewrap_staged_name,
+    CloseReport, EngineCapabilities, EngineInfo, MASTERKEY_FILE, METADATA_MAX_BYTES, MountActivity, MountInfo,
+    MountTarget, REWRAP_BACKUP_PREFIX, REWRAP_STAGED_PREFIX, TreeEntry, TreeEntryKind, TreeSummary, VAULT_CONFIG_FILE,
+    VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password,
+    check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
+    portable_name_problem, rewrap_backup_name, rewrap_staged_name,
 };
 use crate::protocol::{PROTOCOL_VERSION, is_valid_vault_path};
 use crate::worker::is_link_or_reparse;
@@ -58,7 +59,7 @@ pub const MOCK_MARKER: &str = "MOCK";
 /// Provider name reported by a fake mount.
 pub const MOCK_MOUNT_PROVIDER: &str = "MockMount";
 /// Operation names accepted by the fault injection API (the protocol `op` names).
-pub const MOCK_OPS: [&str; 18] = [
+pub const MOCK_OPS: [&str; 20] = [
     "hello",
     "initialize",
     "authenticate",
@@ -76,10 +77,14 @@ pub const MOCK_OPS: [&str; 18] = [
     "rewrapAbort",
     "mount",
     "unmount",
+    "mountActivity",
+    "auditVault",
     "shutdown",
 ];
 
 const KEY_FILE_MAX_BYTES: u64 = 64 * 1024;
+/// Name ending of the worker's temporary key files (protocol section 4.10).
+const KEY_TEMP_SUFFIX: &str = ".lockwell-tmp";
 const MOCK_KEY_VERSION: u32 = 999;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -114,6 +119,13 @@ fn with_contents<T>(id: EngineVaultId, f: impl FnOnce(&mut Contents) -> T) -> Lw
         Some(contents) => Ok(f(contents)),
         None => Err(LwError::new(ErrorCode::PayloadMissing, "mock vault contents aren't known in this process")),
     }
+}
+
+/// Items a test hid in a vault's storage ([`MockEngine::hide_items`]), by vault ID, so they
+/// survive renames of the vault folder.
+fn hidden_registry() -> &'static Mutex<HashMap<EngineVaultId, u64>> {
+    static HIDDEN: OnceLock<Mutex<HashMap<EngineVaultId, u64>>> = OnceLock::new();
+    HIDDEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn snapshot(id: EngineVaultId) -> LwResult<Contents> {
@@ -372,6 +384,8 @@ struct ControlState {
     fake_mount: bool,
     unmount_report: CloseReport,
     mount_roots: Vec<Option<String>>,
+    mount_activity: MountActivity,
+    exited: bool,
 }
 
 impl Default for ControlState {
@@ -384,6 +398,9 @@ impl Default for ControlState {
             fake_mount: false,
             unmount_report: CloseReport::Clean,
             mount_roots: Vec::new(),
+            // No file was ever opened through a mock mount.
+            mount_activity: MountActivity { open_handles: 0, idle: Duration::MAX },
+            exited: false,
         }
     }
 }
@@ -436,6 +453,17 @@ impl MockController {
         lock(&self.0).unmount_report = report;
     }
 
+    /// Act like a worker whose process exited: `has_exited` says so and `unmount` fails.
+    pub fn set_exited(&self, exited: bool) {
+        lock(&self.0).exited = exited;
+    }
+
+    /// What every following `mount_activity` reports (default: nothing open, no activity
+    /// ever).
+    pub fn set_mount_activity(&self, activity: MountActivity) {
+        lock(&self.0).mount_activity = activity;
+    }
+
     /// The root of every successful fake mount so far, in order: `None` for a whole vault.
     pub fn mount_roots(&self) -> Vec<Option<String>> {
         lock(&self.0).mount_roots.clone()
@@ -475,6 +503,14 @@ impl MockController {
 
     fn unmount_report(&self) -> CloseReport {
         lock(&self.0).unmount_report
+    }
+
+    fn mount_activity(&self) -> MountActivity {
+        lock(&self.0).mount_activity
+    }
+
+    fn exited(&self) -> bool {
+        lock(&self.0).exited
     }
 }
 
@@ -535,6 +571,15 @@ impl MockEngine {
             Node::File { bytes, .. } => Some(bytes.as_ref().clone()),
             _ => None,
         }
+    }
+
+    /// Make the mock vault at `vault_dir` hold `count` items in its storage that no listing
+    /// shows, like names that don't decrypt or damaged folder records in a real vault.
+    /// `audit_vault` reports them. Listings and exports leave them out, as the real engine
+    /// does. Panics if `vault_dir` isn't a mock vault.
+    pub fn hide_items(vault_dir: &Path, count: u64) {
+        let id = read_vault_id(vault_dir).expect("a mock vault");
+        lock(hidden_registry()).insert(id, count);
     }
 
     /// Put a symbolic link entry into an open vault, as a vault made by another client
@@ -953,6 +998,21 @@ impl MockEngine {
         }
         remove_if_present(&vault_dir.join(rewrap_backup_name(op)), "key file backup")?;
         remove_if_present(&vault_dir.join(rewrap_staged_name(op)), "staged key file")?;
+        // Like the worker: every key file an earlier change left behind goes too.
+        let listing = |e: io::Error| LwError::from_io(ErrorCode::PermissionDenied, "listing the vault folder", &e);
+        for entry in fs::read_dir(vault_dir).map_err(listing)? {
+            let entry = entry.map_err(listing)?;
+            let name = entry.file_name();
+            let leftover = name.to_str().is_some_and(|name| {
+                name.strip_prefix(REWRAP_BACKUP_PREFIX)
+                    .or_else(|| name.strip_prefix(REWRAP_STAGED_PREFIX))
+                    .map(|rest| rest.strip_suffix(KEY_TEMP_SUFFIX).unwrap_or(rest))
+                    .is_some_and(|op| OperationId::parse(op).is_ok())
+            });
+            if leftover {
+                remove_if_present(&entry.path(), "old key file")?;
+            }
+        }
         Ok(true)
     }
 
@@ -960,7 +1020,8 @@ impl MockEngine {
         absolute_utf8(vault_dir, "vault directory")?;
         let staged = vault_dir.join(rewrap_staged_name(op));
         let staged_exists = read_optional(&staged, "staged key file")?.is_some();
-        if let Some(backup) = read_optional(&vault_dir.join(rewrap_backup_name(op)), "key file backup")? {
+        let backup = vault_dir.join(rewrap_backup_name(op));
+        if let Some(backup) = read_optional(&backup, "key file backup")? {
             let live = read_bounded(&vault_dir.join(MASTERKEY_FILE), "key file")?;
             if live != backup {
                 return Err(LwError::new(ErrorCode::RecoveryRequired, "live key file differs from the backup"));
@@ -969,6 +1030,8 @@ impl MockEngine {
         if staged_exists {
             remove_if_present(&staged, "staged key file")?;
         }
+        // Like the worker: a backup equal to the live file is deleted too.
+        remove_if_present(&backup, "key file backup")?;
         Ok(())
     }
 
@@ -1184,6 +1247,10 @@ impl MockEngine {
 
     fn do_unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
         self.vault_id(vault)?;
+        if self.ctl.exited() {
+            self.mounted.remove(vault.wire());
+            return Err(LwError::new(ErrorCode::Internal, "mock: the worker process exited"));
+        }
         if !self.mounted.contains(vault.wire()) {
             // Like the worker: nothing to unmount is a clean result.
             return Ok(CloseReport::Clean);
@@ -1193,6 +1260,25 @@ impl MockEngine {
             self.mounted.remove(vault.wire());
         }
         Ok(report)
+    }
+
+    fn do_audit(&mut self, vault: &VaultHandle, cancel: &CancelToken) -> LwResult<VaultAudit> {
+        let id = self.vault_id(vault)?;
+        if self.mounted.contains(vault.wire()) {
+            return Err(LwError::new(ErrorCode::ItemBusy, "handle is mounted"));
+        }
+        cancel.check()?;
+        let listed = with_contents(id, |c| c.len() as u64)?;
+        let hidden = lock(hidden_registry()).get(&id).copied().unwrap_or(0);
+        Ok(VaultAudit { listed_items: listed, stored_items: listed + hidden, hidden_items: hidden })
+    }
+
+    fn do_mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {
+        self.vault_id(vault)?;
+        if !self.mounted.contains(vault.wire()) {
+            return Err(LwError::new(ErrorCode::InvalidSelection, "handle isn't mounted"));
+        }
+        Ok(self.ctl.mount_activity())
     }
 
     fn do_close(&mut self, vault: VaultHandle) -> LwResult<()> {
@@ -1222,6 +1308,8 @@ impl MockEngine {
                 export_file: true,
                 metadata: true,
                 mount_root: true,
+                audit_vault: true,
+                mount_activity: true,
                 mount: fake_mount,
                 mount_providers: if fake_mount {
                     vec![MOCK_MOUNT_PROVIDER.into()]
@@ -1392,6 +1480,22 @@ impl VaultEngine for MockEngine {
         self.ctl.enter("unmount")?;
         let r = self.do_unmount(vault);
         self.ctl.leave("unmount", r)
+    }
+
+    fn audit_vault(&mut self, vault: &VaultHandle, cancel: &CancelToken) -> LwResult<VaultAudit> {
+        self.ctl.enter("auditVault")?;
+        let r = self.do_audit(vault, cancel);
+        self.ctl.leave("auditVault", r)
+    }
+
+    fn mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {
+        self.ctl.enter("mountActivity")?;
+        let r = self.do_mount_activity(vault);
+        self.ctl.leave("mountActivity", r)
+    }
+
+    fn has_exited(&mut self) -> bool {
+        self.ctl.exited()
     }
 
     fn shutdown(self: Box<Self>) -> LwResult<()> {
@@ -1832,12 +1936,13 @@ mod tests {
         // Abort with nothing staged is fine.
         engine.rewrap_abort(&fx.vault_dir, op()).unwrap();
 
-        // Backup present and equal to live (crash between backup and move): staged removed.
+        // Backup present and equal to live (crash between backup and move): staged removed,
+        // and the backup too, so no second copy of the key stays behind.
         engine.rewrap_stage(&fx.vault_dir, op(), &pw("old"), &pw("new")).unwrap();
         fs::write(fx.vault_dir.join(rewrap_backup_name(op())), &live).unwrap();
         engine.rewrap_abort(&fx.vault_dir, op()).unwrap();
         assert!(!staged.exists());
-        fs::remove_file(fx.vault_dir.join(rewrap_backup_name(op()))).unwrap();
+        assert!(!fx.vault_dir.join(rewrap_backup_name(op())).exists());
 
         // After commit: a leftover staged file (put back by hand) is kept, nothing changes,
         // and the caller is told recovery is needed, like the worker does.
@@ -1848,6 +1953,35 @@ mod tests {
         assert_eq!(engine.rewrap_abort(&fx.vault_dir, op()).unwrap_err().code, ErrorCode::RecoveryRequired);
         assert!(staged.exists());
         assert_eq!(fs::read(fx.vault_dir.join(MASTERKEY_FILE)).unwrap(), live_after);
+    }
+
+    #[test]
+    fn rewrap_finish_removes_key_files_left_by_other_changes() {
+        let fx = fixture();
+        let mut engine = MockEngine::new();
+        engine.initialize(&fx.vault_dir, &pw("old")).unwrap();
+        let live = fs::read(fx.vault_dir.join(MASTERKEY_FILE)).unwrap();
+        let other = OperationId::parse("99999999-2222-4333-8444-555555555555").unwrap();
+        // An earlier change stopped and left its backup, a staged file and a temporary file.
+        let leftovers = [
+            fx.vault_dir.join(rewrap_backup_name(other)),
+            fx.vault_dir.join(rewrap_staged_name(other)),
+            fx.vault_dir.join(format!("{}{KEY_TEMP_SUFFIX}", rewrap_backup_name(other))),
+        ];
+        for path in &leftovers {
+            fs::write(path, &live).unwrap();
+        }
+        let unrelated = fx.vault_dir.join("masterkey.cryptomator.lockwell-old-not-an-id");
+        fs::write(&unrelated, b"not a key file Lockwell wrote").unwrap();
+
+        engine.rewrap_stage(&fx.vault_dir, op(), &pw("old"), &pw("new")).unwrap();
+        engine.rewrap_commit(&fx.vault_dir, op(), &pw("new")).unwrap();
+        assert!(engine.rewrap_finish(&fx.vault_dir, op(), &pw("new"), &pw("old")).unwrap());
+        for path in &leftovers {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert!(unrelated.exists(), "only names Lockwell writes are removed");
+        assert!(fx.vault_dir.join(MASTERKEY_FILE).exists());
     }
 
     #[test]

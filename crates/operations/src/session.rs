@@ -6,7 +6,9 @@ use lockwell_coordinator::{self as coordination, ClaimIds, ClaimPurpose, ClaimSt
 use lockwell_core::secret::validate_existing_password;
 use lockwell_core::{AccessMode, EngineVaultId, ErrorCode, ItemKind, LwError, LwResult, PackageId, Secret, SessionId};
 use lockwell_descriptor::ResolvedPackage;
-use lockwell_engine_api::{CloseReport, FILE_CONTENT_DIR, MountTarget, TreeEntryKind, VaultEngine, VaultHandle};
+use lockwell_engine_api::{
+    CloseReport, FILE_CONTENT_DIR, MountActivity, MountTarget, TreeEntryKind, VaultEngine, VaultHandle,
+};
 
 use crate::context::OpContext;
 use crate::item_meta::read_file_item;
@@ -28,6 +30,11 @@ pub struct ItemStatus {
     pub claim: ClaimStatus,
     /// An incomplete operation from any client (shared marker).
     pub pending_operation: Option<TxnMarker>,
+    /// The item has a password reminder ([`crate::reminder`]).
+    pub has_reminder: bool,
+    /// The sync service that copies the item's folder to other devices, if one was found
+    /// ([`lockwell_platform::sync_service`]).
+    pub sync_service: Option<String>,
 }
 
 /// Load and check a launcher without a password: descriptor, payload presence, claim and
@@ -42,7 +49,16 @@ pub fn inspect_item(_ctx: &OpContext, launcher: &Path) -> LwResult<ItemStatus> {
         package_id: item.descriptor.package_id,
         engine_vault_id: item.descriptor.engine_vault_id,
         claim: coordination::inspect(&item.layout.coordination_dir)?,
-        pending_operation: coordination::read_txn_marker(&item.layout.coordination_dir)?,
+        pending_operation: coordination::read_txn_marker(&item.layout.coordination_dir).map_err(|mut error| {
+            if error.code == ErrorCode::RecoveryRequired {
+                error.message.push_str(
+                    ". If no device is changing this item, clear the damaged marker with lockwell recover-claim",
+                );
+            }
+            error
+        })?,
+        has_reminder: crate::reminder::read_reminder(&item.layout.package_dir).is_some(),
+        sync_service: lockwell_platform::sync_service(&item.launcher.parent),
     })
 }
 
@@ -118,11 +134,30 @@ impl UnlockedSession {
     }
 
     pub fn verify_claim(&self) -> LwResult<()> {
-        let claim = self
-            .claim
+        coordination::verify_held(self.held_claim()?)
+    }
+
+    /// Check that this device still holds the item's claim, then write the claim's
+    /// heartbeat ([`coordination::touch_heartbeat`]), so another device can see the item is
+    /// in use here right now. `RECOVERY_REQUIRED` when the claim was cleared or taken over:
+    /// stop writing to the item. `NETWORK_UNAVAILABLE` when the storage can't be reached.
+    pub fn heartbeat(&self) -> LwResult<()> {
+        coordination::touch_heartbeat(self.held_claim()?)
+    }
+
+    /// What is happening on the item's drive: files and folders open now, and the time
+    /// since one was last opened or closed. `INVALID_SELECTION` when nothing is mounted.
+    pub fn mount_activity(&mut self) -> LwResult<MountActivity> {
+        match (self.engine.as_mut(), self.handle.as_ref()) {
+            (Some(engine), Some(handle)) => engine.mount_activity(handle),
+            _ => Err(LwError::new(ErrorCode::InvalidSelection, "the item has no drive")),
+        }
+    }
+
+    fn held_claim(&self) -> LwResult<&HeldClaim> {
+        self.claim
             .as_ref()
-            .ok_or_else(|| LwError::new(ErrorCode::RecoveryRequired, "the session no longer holds a claim"))?;
-        coordination::verify_held(claim)
+            .ok_or_else(|| LwError::new(ErrorCode::RecoveryRequired, "the session no longer holds a claim"))
     }
 }
 
@@ -224,7 +259,19 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
             return Err(error);
         }
     };
-    let notice = open_item(ctx, kind, &mount_point, primary_file.as_deref(), request.open_file_manager);
+    let mut notice = open_item(ctx, kind, &mount_point, primary_file.as_deref(), request.open_file_manager);
+    // An item in a sync folder: claims can't keep another device out while one is offline.
+    if let Some(service) = lockwell_platform::sync_service(&item.launcher.parent) {
+        let note = if request.mode == AccessMode::ReadOnly {
+            lockwell_platform::sync_read_only_note(&service)
+        } else {
+            lockwell_platform::sync_note(&service)
+        };
+        notice = Some(match notice {
+            Some(first) => format!("{first} {note}"),
+            None => note,
+        });
+    }
     Ok(UnlockedSession {
         session_id,
         package_id: item.descriptor.package_id,
@@ -361,6 +408,11 @@ pub enum LockResult {
     /// Storage unavailable or write state unknown. The claim stays held. The session is
     /// returned for a later retry or guided recovery.
     NeedsAttention { session: UnlockedSession, error: LwError },
+    /// The engine's process exited while the item was being locked, so its drive is gone and
+    /// nothing is left to retry. The session ends, but the claim stays on the share: the
+    /// last writes may not have reached storage, so the guided stale claim recovery decides
+    /// (`RECOVERY_REQUIRED` in `error`, which says so).
+    EngineGone { session_id: SessionId, error: LwError },
 }
 
 /// Lock: graceful unmount only, never forced (plan 6.4).
@@ -395,6 +447,7 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
                     ),
                 };
             }
+            Err(error) if cfg!(windows) && engine.has_exited() => return engine_gone(ctx, session, &error),
             Err(error) => return LockResult::NeedsAttention { session, error },
         }
         if let Some(handle) = session.handle.take()
@@ -412,6 +465,18 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
     if let Err(error) = ctx.platform.release_mount(session.session_id, &session.target) {
         return LockResult::NeedsAttention { session, error };
     }
+    if let Some(claim) = session.claim.take() {
+        // The claim was cleared or replaced on another device while the item was unlocked
+        // here. The drive is gone, so this device has stopped writing. What's on the share
+        // now is someone else's claim, or nothing, and isn't this device's to release.
+        if let Err(error) = coordination::verify_held(&claim)
+            && error.code == ErrorCode::RecoveryRequired
+        {
+            tracing::warn!(code = %error.code, "an item was locked after its claim was taken over elsewhere");
+            return LockResult::Locked { session_id: session.session_id };
+        }
+        session.claim = Some(claim);
+    }
     if let Some(claim) = session.claim.take()
         && let Err(failure) = coordination::try_release(claim)
     {
@@ -422,6 +487,33 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
         return LockResult::NeedsAttention { session, error: failure.error };
     }
     LockResult::Locked { session_id: session.session_id }
+}
+
+/// [`LockResult::EngineGone`]: the session ends, the mount location is released, the claim
+/// stays. Windows only: there a WinFsp drive ends with the process that served it. A FUSE
+/// mount on macOS or Linux outlives its process until it's unmounted, so it keeps the
+/// session for a retry instead.
+fn engine_gone(ctx: &OpContext, mut session: UnlockedSession, error: &LwError) -> LockResult {
+    tracing::warn!(code = %error.code, "the engine stopped while an item was being locked");
+    session.handle = None;
+    session.engine = None;
+    if let Err(failure) = ctx.platform.release_mount(session.session_id, &session.target) {
+        tracing::warn!(code = %failure.code, "the mount location of a stopped engine couldn't be released");
+    }
+    // Dropped, not released: whether every write reached storage isn't known.
+    drop(session.claim.take());
+    LockResult::EngineGone {
+        session_id: session.session_id,
+        error: LwError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "Lockwell's engine stopped while {} was being locked, and its drive is gone. Changes that were \
+                 still being saved may not have reached storage. Check the item's files, then clear its claim with \
+                 lockwell recover-claim to open it again",
+                session.display_name
+            ),
+        ),
+    }
 }
 
 pub(crate) fn require_no_transaction(item: &ResolvedPackage) -> LwResult<()> {
@@ -512,6 +604,7 @@ mod tests {
                 original: OriginalPolicy::Delete,
                 display_stem: None,
                 acknowledged_quiescence: true,
+                reminder: None,
             },
             &mut NoProgress,
             &CancelToken::new(),
@@ -724,6 +817,7 @@ mod tests {
         for _ in 0..20 {
             match lock(ctx, session) {
                 LockResult::Locked { .. } => return,
+                LockResult::EngineGone { error, .. } => panic!("the test session's engine stopped: {error}"),
                 LockResult::Busy { session: s, error } | LockResult::NeedsAttention { session: s, error } => {
                     eprintln!("cleanup lock: {error}, retrying");
                     session = s;
@@ -767,6 +861,7 @@ mod tests {
                     slot = Some(session);
                     panic!("lock needs attention: {error}");
                 }
+                LockResult::EngineGone { error, .. } => panic!("the engine stopped: {error}"),
                 LockResult::Locked { .. } => panic!("lock must refuse while a file is open"),
             };
             assert_eq!(error.code, ErrorCode::OpenHandles);
@@ -841,6 +936,7 @@ mod tests {
                 original: OriginalPolicy::Delete,
                 display_stem: Some("Work item".into()),
                 acknowledged_quiescence: true,
+                reminder: None,
             },
             &mut NoProgress,
             &CancelToken::new(),
@@ -891,6 +987,7 @@ mod tests {
                     slot = Some(session);
                     panic!("lock needs attention: {error}");
                 }
+                LockResult::EngineGone { error, .. } => panic!("the engine stopped: {error}"),
                 LockResult::Locked { .. } => panic!("lock must refuse while the file is open"),
             };
             assert_eq!(error.code, ErrorCode::OpenHandles);

@@ -151,6 +151,12 @@ pub enum RequestOp<'a> {
     Unmount {
         handle: &'a str,
     },
+    MountActivity {
+        handle: &'a str,
+    },
+    AuditVault {
+        handle: &'a str,
+    },
     Cancel {
         target: u64,
     },
@@ -178,6 +184,8 @@ impl RequestOp<'_> {
             RequestOp::RewrapAbort { .. } => "rewrapAbort",
             RequestOp::Mount { .. } => "mount",
             RequestOp::Unmount { .. } => "unmount",
+            RequestOp::MountActivity { .. } => "mountActivity",
+            RequestOp::AuditVault { .. } => "auditVault",
             RequestOp::Cancel { .. } => "cancel",
             RequestOp::Shutdown => "shutdown",
         }
@@ -465,6 +473,12 @@ pub struct WireCapabilities {
     /// `mount` takes a `root`.
     #[serde(default)]
     pub mount_root: bool,
+    /// `auditVault` (protocol section 4.18).
+    #[serde(default)]
+    pub audit_vault: bool,
+    /// `mountActivity` (protocol section 4.17).
+    #[serde(default)]
+    pub mount_activity: bool,
     #[serde(default)]
     pub mount: bool,
     #[serde(default)]
@@ -524,6 +538,23 @@ impl fmt::Debug for ReadMetadataResult {
 #[serde(rename_all = "camelCase")]
 pub struct RewrapFinishResult {
     pub old_password_rejected: bool,
+}
+
+/// Result of `mountActivity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountActivityResult {
+    pub open_handles: u64,
+    pub idle_millis: u64,
+}
+
+/// Result of `auditVault`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditVaultResult {
+    pub listed_items: u64,
+    pub stored_items: u64,
+    pub hidden_items: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

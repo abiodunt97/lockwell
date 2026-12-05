@@ -33,6 +33,10 @@ pub struct ProtectPreflight {
     pub available_bytes: u64,
     pub storage: StorageCapabilities,
     pub is_network: bool,
+    /// The sync service that copies the parent folder to other devices, if one was found
+    /// ([`lockwell_platform::sync_service`]). Claims can't keep 2 devices apart there while
+    /// one is offline, so the user is told.
+    pub sync_service: Option<String>,
 }
 
 /// Validate a folder selection without changing anything except a throwaway probe folder:
@@ -159,6 +163,7 @@ fn finish_preflight(
         available_bytes,
         is_network: storage.is_network,
         storage,
+        sync_service: lockwell_platform::sync_service(parent),
     })
 }
 

@@ -220,6 +220,13 @@ kept. Arbitrary OS metadata isn't.
   **Possibly in use / recovery required**. Claims never expire on a timer and there's no
   automatic takeover. Clearing a stale claim is a guided step after you've checked that
   the other device has closed the item.
+- A device with an item unlocked writes a heartbeat into its claim every 30 seconds and
+  checks that it still holds the claim. The guided step shows when the other device was
+  last seen (by that device's clock) and refuses while that was less than 3 minutes ago. A
+  device that finds its claim was cleared or taken over (say, a laptop that wakes up after
+  another device cleared its claim) locks the item at once, or as soon as its files are
+  closed, and leaves the other device's claim alone. Until then, programs on the waking
+  device may still write to the item for up to 30 seconds.
 - A copied package is a separate item with the same IDs. Import rules for duplicates are
   planned.
 
@@ -227,9 +234,15 @@ kept. Arbitrary OS metadata isn't.
 
 - Locking fails while files are open. Lockwell shows **Close files to lock** and keeps
   the item unlocked. There's no force unmount in v1.
-- The inactivity timer (default 5 minutes) never kills a session with unsaved data. How
-  precisely Lockwell can see file activity depends on the mount engine. If activity
-  tracking isn't available, the timer semantics will be described in the settings.
+- The inactivity timer (default 5 minutes, 0 turns it off) counts use of the item: a file
+  or folder on its drive opened or closed, or the item opened through Lockwell. A file that
+  stays open counts as in use, and an item with open files never locks. A program that
+  keeps unsaved changes in memory without touching the drive (Notepad while you type, for
+  example) isn't seen. So before an automatic lock, Lockwell shows a warning with **Keep
+  unlocked** and **Lock now**, and locks about a minute later unless the item is used or
+  kept unlocked. If nobody is at the computer, the item locks, and the program then can't
+  save to it until the item is unlocked again (unlock it and save again: the drive usually
+  gets the same letter). Turn the timer off, or make it longer, if that doesn't suit you.
 - Screen lock protects the desktop but doesn't prove the mount is gone. If the OS sleeps
   before an unmount finishes, Lockwell reconciles on resume.
 - If the NAS or Tailscale drops during a session, Lockwell never reports writes as
@@ -247,8 +260,9 @@ kept. Arbitrary OS metadata isn't.
 - Mounting needs a driver: WinFsp on Windows, macFUSE or FUSE-T on macOS, FUSE (libfuse3)
   on Linux. On macOS this may need a system extension approval or a restart. Without it,
   Lockwell shows a dependency error and never falls back to extracting plaintext.
-- Mapped network drives may be missing in elevated sessions on Windows. Run Lockwell as
-  the normal signed-in user.
+- Lockwell doesn't run as administrator: started from a window with administrator rights
+  (or as root on macOS and Linux), it stops with a message. Run it as the normal signed-in
+  user. Its controller also refuses requests from programs with fewer rights than itself.
 - Double-clicking a protected item while it's already unlocked opens the existing view
   without asking again. A per-click password policy would be a separate setting.
 - Each controller knows only the drive letters it handed out itself. 2 controllers of the
@@ -265,7 +279,23 @@ kept. Arbitrary OS metadata isn't.
   takes the temporary file and the target for the same file and returns without moving
   anything. A Java program that saves that way keeps the old content without an error.
   Native renames, which most Windows programs use, work (`MoveFileEx`, Python's
-  `os.replace`, tested end to end).
+  `os.replace`, tested end to end). The layer below (jfuse 0.8.1) can't report a file
+  number, so Lockwell can't fix this itself. It tells you once, on the first unlock on a
+  computer. In JetBrains IDEs, turn off "safe write" in the system settings.
+
+- Items in a folder that a sync service copies to other devices (OneDrive, Dropbox,
+  Google Drive, iCloud Drive, Syncthing, Nextcloud and others) unlock read-only by default.
+  Claims keep 2 devices apart only when both see the same storage at the same moment, like
+  a NAS share. A sync service gives each device its own copy, so a device that's offline
+  can unlock its copy while another device has the item open, and edits made on both
+  before they sync can conflict. A read-only unlock can't conflict. The setting **Items in
+  sync folders** can instead ask at each unlock (starting on the item's last choice,
+  read-only the first time) or allow editing with a warning. Locking such an item shows a
+  warning too. Lockwell knows the common services by the folders and marker files they
+  keep. One it doesn't know is treated like any other folder.
+- A password reminder isn't encrypted: anyone who can see the item's folder can read it.
+  Lockwell refuses a reminder that holds the password, but can't tell whether one gives
+  too much away.
 
 ## 15. Protected files (plan section 10)
 

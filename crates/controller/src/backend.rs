@@ -12,14 +12,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult, OperationId, PackageId, ProgressSink, SessionId};
 
 use crate::protocol::{
     ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClearStaleClaimArgs, ItemView, LockAllView, LongOperation,
     OpenArgs, PasswordChangedView, PendingView, PreflightView, ProtectArgs, ProtectedView, RecoverArgs, RecoveredView,
-    RemoveProtectionArgs, RemovedView, Reply, SessionView, StillUnlocked, UnreadableRecordView,
+    RemoveProtectionArgs, RemovedView, Reply, SessionView, SetReminderArgs, StillUnlocked, UnreadableRecordView,
 };
 
 /// Result of [`Backend::list_pending`]: the operations that can be recovered, and the
@@ -138,6 +138,19 @@ impl OperationRegistry {
     }
 }
 
+/// What one [`Backend::auto_lock`] step did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoLock {
+    /// The item was locked.
+    Locked,
+    /// The item will lock at its announced time unless it's used or kept unlocked.
+    Warned,
+    /// Files on the drive were used recently, so the item isn't idle.
+    Active,
+    /// The session is busy with something else or gone. Nothing was done.
+    Skipped,
+}
+
 /// Everything the controller does with protected items, sessions and operations.
 pub trait Backend: Send + Sync + 'static {
     /// The registry of running long operations.
@@ -198,6 +211,41 @@ pub trait Backend: Send + Sync + 'static {
     fn list_sessions(&self) -> Vec<SessionView>;
 
     fn session_activity(&self) -> Vec<SessionActivity>;
+
+    /// One step of the inactivity lock for a session whose Lockwell activity is older than
+    /// `limit`. A backend that can see the drive counts file activity too, and warns before
+    /// it locks: the first idle step only warns and sets the lock time
+    /// ([`SessionView::auto_lock_at_unix`]), a later one locks. The default locks at once.
+    fn auto_lock(&self, session_id: SessionId, limit: Duration) -> LwResult<AutoLock> {
+        let _ = limit;
+        self.lock(session_id).map(|()| AutoLock::Locked)
+    }
+
+    /// Keep a session unlocked: its idle time starts again and a pending automatic lock is
+    /// called off.
+    fn keep_unlocked(&self, session_id: SessionId) -> LwResult<SessionView> {
+        let _ = session_id;
+        Err(LwError::new(ErrorCode::UnsupportedFormat, "this controller can't keep items unlocked"))
+    }
+
+    /// The password reminder of the item at `path`, if it has one.
+    fn show_reminder(&self, path: &Path) -> LwResult<Option<String>> {
+        let _ = path;
+        Err(LwError::new(ErrorCode::UnsupportedFormat, "this controller has no password reminders"))
+    }
+
+    /// Set, change or remove an item's password reminder. Needs the item's password.
+    /// Returns the reminder as it's kept.
+    fn set_reminder(&self, args: SetReminderArgs) -> LwResult<Option<String>> {
+        let _ = args;
+        Err(LwError::new(ErrorCode::UnsupportedFormat, "this controller has no password reminders"))
+    }
+
+    /// Check that every session still holds its claim and write the claim heartbeats. A
+    /// session whose claim was cleared or taken over on another device is locked (gracefully,
+    /// retried while files are open). Runs with the inactivity check. The default does
+    /// nothing.
+    fn maintain_claims(&self) {}
 
     /// Plan 6.6: an item this controller has unlocked is locked first (graceful lock, never
     /// forced). Open files stop it with `OPEN_HANDLES` before anything changes.

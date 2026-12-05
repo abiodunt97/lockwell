@@ -220,6 +220,8 @@ final class Worker {
             case "rewrapAbort" -> rewrapAbort(r);
             case "mount" -> mount(r);
             case "unmount" -> unmount(r);
+            case "mountActivity" -> MountOps.activity(session(r));
+            case "auditVault" -> new VaultAudit(ctx).audit(session(r));
             case "shutdown" -> shutdown();
             default -> throw WorkerException.protocol("unknown op");
         };
@@ -244,6 +246,8 @@ final class Worker {
         caps.put("exportFile", true);
         caps.put("metadata", true);
         caps.put("mountRoot", true);
+        caps.put("auditVault", true);
+        caps.put("mountActivity", true);
         caps.put("mount", !names.isEmpty());
         caps.put("mountProviders", names);
         Map<String, Object> result = new LinkedHashMap<>();

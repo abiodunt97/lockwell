@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -118,6 +119,38 @@ final class Fs {
                 ch.write(buffer);
             }
             ch.force(true);
+        }
+    }
+
+    /** Name ending of the temporary file {@link #writeNewAtomic} writes before its rename. */
+    static final String TEMP_SUFFIX = ".lockwell-tmp";
+
+    /**
+     * Creates {@code file} with exactly {@code data} or not at all, never replacing anything:
+     * the bytes go to {@code <file>.lockwell-tmp} first, are forced to storage, and the temporary
+     * file is then renamed to {@code file} without replacing it. A stop during the write leaves
+     * only the temporary file, never a partly written {@code file}. A temporary file left by an
+     * earlier stop is removed first: it's never the real file. If {@code file} exists:
+     * {@link FileAlreadyExistsException}, and nothing is written.
+     */
+    static void writeNewAtomic(Path file, byte[] data) throws IOException {
+        if (attributes(file).isPresent()) {
+            throw new FileAlreadyExistsException(file.toString());
+        }
+        Path temp = file.resolveSibling(file.getFileName() + TEMP_SUFFIX);
+        Files.deleteIfExists(temp);
+        writeNewDurable(temp, data);
+        try {
+            // Without REPLACE_EXISTING the move refuses an existing target: MoveFileEx without
+            // the replace flag on Windows, a checked rename on Linux and macOS.
+            Files.move(temp, file);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignored) {
+                // The next write of this file removes it.
+            }
+            throw e;
         }
     }
 

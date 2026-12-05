@@ -100,6 +100,8 @@ final class RequestParser {
             Map.entry("rewrapAbort", spec(Set.of("vaultDir", "operationId"), Set.of())),
             Map.entry("mount", spec(Set.of("handle", "mountPoint"), Set.of("readOnly", "volumeName", "root"))),
             Map.entry("unmount", spec(Set.of("handle"), Set.of())),
+            Map.entry("mountActivity", spec(Set.of("handle"), Set.of())),
+            Map.entry("auditVault", spec(Set.of("handle"), Set.of())),
             Map.entry("cancel", spec(Set.of("target"), Set.of())),
             Map.entry("shutdown", spec(Set.of(), Set.of())));
 

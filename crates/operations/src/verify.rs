@@ -6,12 +6,38 @@
 
 use std::collections::BTreeMap;
 
-use lockwell_core::{ErrorCode, LwError, LwResult};
-use lockwell_engine_api::{TreeEntry, TreeEntryKind};
+use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult};
+use lockwell_engine_api::{TreeEntry, TreeEntryKind, VaultEngine, VaultHandle};
 use lockwell_storage::{FileDigest, Inventory, InventoryKind};
 
 /// How many differences to name in an error message.
 const MAX_REPORTED: usize = 3;
+
+/// Refuse a vault whose storage holds items that no listing shows (`VERIFICATION_FAILED`).
+///
+/// The engine leaves items it can't read out of every listing: a name that doesn't decrypt,
+/// a damaged folder record, a folder no item points to. Every comparison in this module
+/// would then agree with a tree that lacks them. So before an original is deleted after a
+/// lock, and before a package is deleted after a restore, the engine counts the vault's
+/// storage and this must find nothing hidden.
+pub(crate) fn require_no_hidden_items(
+    engine: &mut dyn VaultEngine,
+    handle: &VaultHandle,
+    cancel: &CancelToken,
+) -> LwResult<()> {
+    let audit = engine.audit_vault(handle, cancel)?;
+    if audit.hidden_items > 0 {
+        let count = match audit.hidden_items {
+            1 => "1 item".to_string(),
+            n => format!("{n} items"),
+        };
+        return Err(LwError::new(
+            ErrorCode::VerificationFailed,
+            format!("the encrypted package holds {count} that can't be read, so nothing was deleted"),
+        ));
+    }
+    Ok(())
+}
 
 /// Expected state of one entry, keyed by NFC relative path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

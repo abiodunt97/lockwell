@@ -369,6 +369,114 @@ class CountingFileSystemTest {
         }
     }
 
+    @Test
+    void aChangedFileIsForcedToStorageBeforeItCloses() throws IOException {
+        OpenHandles handles = new OpenHandles();
+        Recording read = new Recording();
+        new CountingChannels.File(read, handles.open()).close();
+        assertEquals(List.of("close"), read.calls, "a file that wasn't changed isn't forced");
+
+        Recording written = new Recording();
+        FileChannel channel = new CountingChannels.File(written, handles.open());
+        channel.write(ByteBuffer.wrap(DATA));
+        channel.close();
+        assertEquals(List.of("write", "force", "close"), written.calls);
+        assertEquals(0, handles.count());
+    }
+
+    /** A file channel that records writes, forces and the close. Nothing else is used. */
+    private static final class Recording extends FileChannel {
+        final List<String> calls = new java.util.ArrayList<>();
+
+        @Override
+        public int read(ByteBuffer dst) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long read(ByteBuffer[] dsts, int offset, int length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int write(ByteBuffer src) {
+            calls.add("write");
+            int n = src.remaining();
+            src.position(src.limit());
+            return n;
+        }
+
+        @Override
+        public long write(ByteBuffer[] srcs, int offset, int length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long position() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FileChannel position(long newPosition) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long size() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FileChannel truncate(long size) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void force(boolean metaData) {
+            calls.add("force");
+        }
+
+        @Override
+        public long transferTo(long position, long count, WritableByteChannel target) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long transferFrom(ReadableByteChannel src, long position, long count) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int read(ByteBuffer dst, long position) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int write(ByteBuffer src, long position) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public MappedByteBuffer map(MapMode mode, long position, long size) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FileLock lock(long position, long size, boolean shared) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FileLock tryLock(long position, long size, boolean shared) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected void implCloseChannel() {
+            calls.add("close");
+        }
+    }
+
     /** A file channel whose close always fails. Nothing else is used. */
     private static final class CloseFails extends FileChannel {
         @Override
@@ -455,5 +563,63 @@ class CountingFileSystemTest {
         protected void implCloseChannel() throws IOException {
             throw new IOException("close failed");
         }
+    }
+
+    @Test
+    void idleTimeCountsFromTheLastOpenOrClose() throws Exception {
+        OpenHandles handles = new OpenHandles();
+        OpenHandles.Ticket ticket = handles.open();
+        Thread.sleep(30);
+        assertEquals(0, handles.idleMillis(), "something open is activity");
+        ticket.release();
+        assertTrue(handles.idleMillis() < 30, "closing is activity too");
+        Thread.sleep(40);
+        assertTrue(handles.idleMillis() >= 30, "idle since the close");
+    }
+
+    @Test
+    void aReadOnlyViewReadsButNeverChangesAnything() throws IOException {
+        Path file = tmp.resolve("kept.txt");
+        Files.write(file, DATA);
+        Files.createDirectory(tmp.resolve("folder"));
+        CountingFileSystem view = new CountingFileSystem(FileSystems.getDefault(), null, true);
+        Path dir = in(view, tmp);
+        Path kept = dir.resolve("kept.txt");
+        assertArrayEquals(DATA, Files.readAllBytes(kept), "reading works");
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {
+            assertTrue(entries.iterator().hasNext());
+        }
+        Class<java.nio.file.AccessDeniedException> denied = java.nio.file.AccessDeniedException.class;
+        assertThrows(denied, () -> Files.write(kept, new byte[] {1}));
+        assertThrows(denied, () -> Files.write(dir.resolve("new.txt"), DATA));
+        assertThrows(denied, () -> FileChannel.open(kept, StandardOpenOption.APPEND));
+        assertThrows(denied, () -> Files.newOutputStream(kept));
+        assertThrows(denied, () -> Files.createDirectory(dir.resolve("new folder")));
+        assertThrows(denied, () -> Files.delete(kept));
+        assertThrows(denied, () -> Files.deleteIfExists(dir.resolve("folder")));
+        assertThrows(denied, () -> Files.move(kept, dir.resolve("moved.txt")));
+        assertThrows(denied, () -> Files.copy(kept, dir.resolve("copy.txt")));
+        assertThrows(denied, () -> Files.setLastModifiedTime(kept, java.nio.file.attribute.FileTime.fromMillis(0)));
+        java.nio.file.attribute.BasicFileAttributeView times =
+                Files.getFileAttributeView(kept, java.nio.file.attribute.BasicFileAttributeView.class);
+        assertEquals(DATA.length, times.readAttributes().size(), "attributes can still be read");
+        assertThrows(denied, () -> times.setTimes(null, null, null));
+        assertArrayEquals(DATA, Files.readAllBytes(file), "the file is unchanged");
+        assertTrue(Files.isDirectory(tmp.resolve("folder")));
+        assertFalse(Files.exists(tmp.resolve("new.txt")));
+        assertEquals(0, view.handles().count());
+    }
+
+    @Test
+    void linksCantBeCreatedOnAnyMount() throws IOException {
+        CountingFileSystem view = view();
+        Path dir = in(view, tmp);
+        Files.write(dir.resolve("target.txt"), DATA);
+        assertThrows(java.nio.file.AccessDeniedException.class,
+                () -> Files.createSymbolicLink(dir.resolve("soft"), dir.resolve("target.txt")));
+        assertThrows(java.nio.file.AccessDeniedException.class,
+                () -> Files.createLink(dir.resolve("hard"), dir.resolve("target.txt")));
+        assertFalse(Files.exists(tmp.resolve("soft"), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertFalse(Files.exists(tmp.resolve("hard")));
     }
 }

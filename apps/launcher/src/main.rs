@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use lockwell_controller::LocalBackend;
-use lockwell_controller::catalogue::{Catalogue, MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS};
+use lockwell_controller::catalogue::{Catalogue, IDLE_TIMEOUT_OFF, MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS};
 use lockwell_controller::client::Client;
 use lockwell_controller::protocol::{self as ipc, Event, Reply};
 use lockwell_controller::server::serve;
@@ -94,6 +94,11 @@ enum Command {
         /// Confirm that source writers are closed and backups may still contain plaintext.
         #[arg(long)]
         acknowledge_quiescence: bool,
+        /// A password reminder kept with the item, shown on request when the password is asked
+        /// for. Anyone who can see the item's folder can read it, so never put the password
+        /// or part of it in it.
+        #[arg(long, value_name = "TEXT")]
+        reminder: Option<String>,
     },
     /// Create a verified encrypted vault and launcher for a single file. The launcher is
     /// "<file name>.lwfile" next to it. The original is deleted once the encrypted copy is
@@ -112,6 +117,11 @@ enum Command {
         /// plaintext.
         #[arg(long)]
         acknowledge_quiescence: bool,
+        /// A password reminder kept with the item, shown on request when the password is asked
+        /// for. Anyone who can see the item's folder can read it, so never put the password
+        /// or part of it in it.
+        #[arg(long, value_name = "TEXT")]
+        reminder: Option<String>,
     },
     /// Read the launcher (.lwfolder or .lwfile), package details and coordination state.
     Inspect { path: PathBuf },
@@ -119,8 +129,13 @@ enum Command {
     /// with its default app. A program or script never starts: its folder opens instead.
     Open {
         path: PathBuf,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "edit")]
         read_only: bool,
+        /// For an item in a sync folder while the sync-folders setting is "ask": allow
+        /// editing. Without it, such an item opens the way it did last time (read-only the
+        /// first time).
+        #[arg(long)]
+        edit: bool,
         /// Start nothing: only unlock, then print the session and the mount point and, for a
         /// protected file, the file's path.
         #[arg(long)]
@@ -132,8 +147,27 @@ enum Command {
     Sessions,
     /// Ask the controller to lock its sessions and exit.
     Shutdown,
-    /// Replace the password without re-encrypting file contents.
-    ChangePassword { path: PathBuf },
+    /// Replace the password without re-encrypting file contents. The old password reminder
+    /// is removed: give --reminder for the new password.
+    ChangePassword {
+        path: PathBuf,
+        /// A password reminder for the new password. Anyone who can see the item's folder can
+        /// read it, so never put the password or part of it in it.
+        #[arg(long, value_name = "TEXT")]
+        reminder: Option<String>,
+    },
+    /// Show an item's password reminder. With --set or --clear, change it: that asks for the
+    /// item's password.
+    Reminder {
+        path: PathBuf,
+        /// The new reminder. Anyone who can see the item's folder can read it, so never put
+        /// the password or part of it in it.
+        #[arg(long, value_name = "TEXT", conflicts_with = "clear")]
+        set: Option<String>,
+        /// Remove the reminder.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Restore verified plaintext at a new same-parent location. A protected file's other
     /// files from its unlocked folder go to a new "<name>.lockwell-extra-files" folder next
     /// to it.
@@ -173,12 +207,20 @@ enum Command {
         /// copy is verified (off, the default). A kept original isn't protected.
         #[arg(long, value_name = "on|off")]
         keep_original: Option<Switch>,
-        /// Lock an unlocked item after this many seconds without use, from 60 to 86400.
-        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS))]
+        /// Lock an unlocked item after this many seconds without use, from 60 to 86400, or 0
+        /// to turn the automatic lock off. Use counts files on the item's drive being opened
+        /// or closed, and opening the item through Lockwell.
+        #[arg(long, value_name = "SECS", value_parser = parse_idle_timeout)]
         idle_timeout: Option<u64>,
         /// Lock every unlocked item when the Windows session locks.
         #[arg(long, value_name = "on|off")]
         lock_on_session_lock: Option<Switch>,
+        /// How items in a folder that a sync service (OneDrive, Dropbox and others) copies to
+        /// other devices are unlocked: read-only (the default, so 2 devices can't make
+        /// conflicting changes), ask (choose at each unlock), or allow (editing, with a
+        /// warning).
+        #[arg(long, value_name = "read-only|ask|allow")]
+        sync_folders: Option<SyncFolders>,
     },
     /// Check the configured worker and discover local mount providers.
     Doctor,
@@ -189,6 +231,24 @@ enum Command {
     /// Remove Lockwell's file associations and context menu entries for this user.
     #[cfg(windows)]
     UnregisterShell,
+}
+
+/// The value of `settings --sync-folders`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SyncFolders {
+    ReadOnly,
+    Ask,
+    Allow,
+}
+
+impl SyncFolders {
+    fn policy(self) -> ipc::SyncFolderPolicy {
+        match self {
+            SyncFolders::ReadOnly => ipc::SyncFolderPolicy::ReadOnly,
+            SyncFolders::Ask => ipc::SyncFolderPolicy::Ask,
+            SyncFolders::Allow => ipc::SyncFolderPolicy::Allow,
+        }
+    }
 }
 
 /// The value of an on/off setting.
@@ -309,8 +369,67 @@ fn context(dirs: &AppDirs) -> LwResult<OpContext> {
         platform: Arc::new(RealPlatform),
         faults: faults(),
         scan_policy: Default::default(),
-        device_label: None,
+        device_label: device_label(),
     })
+}
+
+/// This computer's name, written into the claims it takes so the recovery steps on another
+/// device can say which computer has an item open. `None` when it can't be read or isn't a
+/// valid label. It's the name the computer shows on the network, so it adds nothing private
+/// to the share.
+fn device_label() -> Option<String> {
+    let name = computer_name()?;
+    let label: String = name.trim().chars().take(lockwell_coordinator::validate::MAX_DEVICE_LABEL_CHARS).collect();
+    let label = label.trim().to_string();
+    lockwell_coordinator::validate_device_label(&label).ok()?;
+    Some(label)
+}
+
+#[cfg(windows)]
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(unix)]
+fn computer_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is writable for its full length, and gethostname writes at most
+    // that many bytes.
+    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|&b| b == 0)?;
+    String::from_utf8(buffer[..end].to_vec()).ok()
+}
+
+/// Warn that the idle item with `launcher` is about to lock: the desktop app beside this
+/// program shows a small dialog with Keep unlocked and Lock now. Without the desktop app
+/// (a CLI-only setup, or macOS and Linux for now) nothing is shown, and the item still
+/// locks only after the warning time.
+fn show_auto_lock_warning(launcher: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let Ok(this) = std::env::current_exe() else { return };
+        let desktop = this.with_file_name("lockwell-desktop.exe");
+        if !desktop.is_file() {
+            return;
+        }
+        let mut command = std::process::Command::new(&desktop);
+        command
+            .arg("auto-lock")
+            .arg(launcher)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(dir) = desktop.parent() {
+            command.current_dir(dir);
+        }
+        if let Err(error) = command.spawn() {
+            tracing::info!(error = ?error.kind(), "the warning before an automatic lock couldn't be shown");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = launcher;
 }
 
 /// Debug builds honour `LOCKWELL_DEBUG_CRASH_AT` (see `debug_crash`). Release builds
@@ -327,6 +446,14 @@ fn faults() -> Arc<dyn FaultInjector> {
 }
 
 async fn run(command: Command, options: Options) -> Result<(), Failure> {
+    // Plan section 4.4: no elevated controller. A command started as administrator would
+    // start (or be) a controller with those rights, so nothing runs.
+    if lockwell_platform::started_as_administrator() {
+        return Err(Failure::with_action(
+            LwError::new(ErrorCode::PermissionDenied, "Lockwell was started as administrator"),
+            lockwell_platform::ADMINISTRATOR_REFUSAL,
+        ));
+    }
     #[cfg(windows)]
     match command {
         Command::RegisterShell => return Ok(register_shell()?),
@@ -340,7 +467,8 @@ async fn run(command: Command, options: Options) -> Result<(), Failure> {
         // Best effort: without a usable log folder the controller runs without a log.
         lockwell_controller::logging::init(&dirs.log_dir);
         let catalogue = Arc::new(Catalogue::open(&dirs.catalogue_path));
-        return Ok(serve(&endpoint, Arc::new(LocalBackend::new(ctx, catalogue.clone())), catalogue).await?);
+        let backend = LocalBackend::new(ctx, catalogue.clone()).with_auto_lock_notice(Arc::new(show_auto_lock_warning));
+        return Ok(serve(&endpoint, Arc::new(backend), catalogue).await?);
     }
     if matches!(command, Command::Doctor | Command::RecoverPasswordChange { .. }) {
         return run_local(&dirs, command, options);
@@ -378,21 +506,22 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             };
             show_preflight(client, path, kind).await?;
         }
-        Command::Protect { path, keep_original, delete_original, acknowledge_quiescence } => {
+        Command::Protect { path, keep_original, delete_original, acknowledge_quiescence, reminder } => {
             let keep_original = original_flag(keep_original, delete_original);
-            let request = ProtectRequest { kind: ItemKind::Directory, keep_original, acknowledge_quiescence };
+            let request = ProtectRequest { kind: ItemKind::Directory, keep_original, acknowledge_quiescence, reminder };
             protect(client, options, absolute(path)?, request).await?;
         }
-        Command::ProtectFile { path, keep_original, delete_original, acknowledge_quiescence } => {
+        Command::ProtectFile { path, keep_original, delete_original, acknowledge_quiescence, reminder } => {
             let keep_original = original_flag(keep_original, delete_original);
-            let request = ProtectRequest { kind: ItemKind::File, keep_original, acknowledge_quiescence };
+            let request = ProtectRequest { kind: ItemKind::File, keep_original, acknowledge_quiescence, reminder };
             protect(client, options, absolute(path)?, request).await?;
         }
-        Command::Settings { keep_original, idle_timeout, lock_on_session_lock } => {
+        Command::Settings { keep_original, idle_timeout, lock_on_session_lock, sync_folders } => {
             let update = ipc::SettingsUpdate {
                 idle_timeout_secs: idle_timeout,
                 lock_on_session_lock: lock_on_session_lock.map(Switch::on),
                 keep_original: keep_original.map(Switch::on),
+                sync_folders: sync_folders.map(SyncFolders::policy),
             };
             let request = if update == ipc::SettingsUpdate::default() {
                 Request::GetSettings {}
@@ -415,22 +544,33 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 println!("Pending operation {} at phase {}", marker.operation_id, marker.phase);
             }
         }
-        Command::Open { path, read_only, no_launch } => {
+        Command::Open { path, read_only, edit, no_launch } => {
             let path = absolute(path)?;
             let launch = !no_launch;
-            let reply = call(
-                client,
-                Request::OpenProtectedItem(ipc::OpenArgs { path: path.clone(), password: None, read_only, launch }),
-            )
-            .await?;
+            let sync_edit = edit.then_some(true);
+            let open = |path: PathBuf, password| ipc::OpenArgs { path, password, read_only, sync_edit, launch };
+            let reply = call(client, Request::OpenProtectedItem(open(path.clone(), None))).await?;
             let reply = if let Reply::NeedsPassword { item } = reply {
                 eprintln!("Opening {}", item.display_name);
+                if item.has_reminder {
+                    eprintln!("It has a password reminder: lockwell reminder {} shows it.", path.display());
+                }
+                if let Some(sync) = &item.sync
+                    && sync.read_only
+                    && !edit
+                {
+                    eprintln!(
+                        "It's in a folder that {} syncs, so it opens read-only{}.",
+                        sync.service,
+                        if sync.policy == ipc::SyncFolderPolicy::Ask {
+                            " (add --edit to allow editing)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
                 let password = passwords.read("Vault password: ")?;
-                call(
-                    client,
-                    Request::OpenProtectedItem(ipc::OpenArgs { path, password: Some(password), read_only, launch }),
-                )
-                .await?
+                call(client, Request::OpenProtectedItem(open(path, Some(password)))).await?
             } else {
                 reply
             };
@@ -496,17 +636,43 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 return Err(unexpected().into());
             }
         }
-        Command::ChangePassword { path } => {
+        Command::ChangePassword { path, reminder } => {
             let path = absolute(path)?;
             let old = passwords.read("Current vault password: ")?;
             let new = passwords.read("New vault password: ")?;
             let confirmation = passwords.read("Confirm new vault password: ")?;
-            let Reply::PasswordChanged(_) =
-                call(client, Request::ChangePassword(ipc::ChangePasswordArgs { path, old, new, confirmation })).await?
-            else {
+            let args = ipc::ChangePasswordArgs { path, old, new, confirmation, reminder };
+            let Reply::PasswordChanged(view) = call(client, Request::ChangePassword(args)).await? else {
                 return Err(unexpected().into());
             };
             println!("The new password is active. Backups and snapshots may still accept the original password.");
+            if let Some(notice) = view.notice {
+                eprintln!("{notice}");
+            }
+        }
+        Command::Reminder { path, set, clear } => {
+            let path = absolute(path)?;
+            if set.is_none() && !clear {
+                let Reply::Reminder { reminder } = call(client, Request::ShowReminder(ipc::PathArgs { path })).await?
+                else {
+                    return Err(unexpected().into());
+                };
+                match reminder {
+                    Some(reminder) => println!("Password reminder: {reminder}"),
+                    None => println!("This item has no password reminder."),
+                }
+                return Ok(());
+            }
+            eprintln!("Anyone who can see the item's folder can read its reminder.");
+            let password = passwords.read("Vault password: ")?;
+            let args = ipc::SetReminderArgs { path, password, reminder: set };
+            let Reply::ReminderSet { reminder } = call(client, Request::SetReminder(args)).await? else {
+                return Err(unexpected().into());
+            };
+            match reminder {
+                Some(reminder) => println!("Password reminder saved: {reminder}"),
+                None => println!("Password reminder removed."),
+            }
         }
         Command::Restore { path, destination_name, acknowledge_plaintext, delete_package } => {
             if !acknowledge_plaintext {
@@ -589,7 +755,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 return Err(unexpected().into());
             };
             show_claim(&view);
-            if view.claim == (ipc::ObservedClaim::Free {}) {
+            if view.claim == (ipc::ObservedClaim::Free {}) && view.damaged_marker.is_none() {
                 println!("No claim is held, so there's nothing to clear.");
                 return Ok(());
             }
@@ -604,7 +770,12 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             else {
                 return Err(unexpected().into());
             };
-            if cleared.cleared {
+            if cleared.cleared && view.damaged_marker.is_some() {
+                println!(
+                    "Cleared the damaged operation marker and any claim on {}. It can be opened again.",
+                    cleared.display_name
+                );
+            } else if cleared.cleared {
                 println!("Cleared the claim on {}. It can be opened again.", cleared.display_name);
             } else {
                 println!("The claim on {} was already gone. Nothing was cleared.", cleared.display_name);
@@ -642,6 +813,9 @@ fn item_not_unlocked(item: &ipc::ItemView) -> String {
 /// What `recover-claim` shows before it asks: the item and every detail of its claim.
 fn show_claim(view: &ipc::ClaimRecoveryView) {
     println!("{} ({})", view.display_name, view.package_id);
+    if let Some(reason) = &view.damaged_marker {
+        println!("Operation marker: damaged ({reason}). Clearing the claim clears it too.");
+    }
     if view.claim == (ipc::ObservedClaim::Free {}) {
         return;
     }
@@ -650,6 +824,13 @@ fn show_claim(view: &ipc::ClaimRecoveryView) {
         println!("Purpose: {}", record.purpose.as_str());
         println!("Created: {} (Unix time {})", utc_text(record.created_at_unix), record.created_at_unix);
         println!("Device label: {}", record.device_label.as_deref().unwrap_or("none"));
+        match view.last_seen_unix {
+            Some(seen) => println!(
+                "Last seen: {} (Unix time {seen}, the clock of the device that holds the claim)",
+                utc_text(seen)
+            ),
+            None => println!("Last seen: no heartbeat"),
+        }
         if let Some(session) = record.session_id {
             println!("Session: {session}");
         }
@@ -757,6 +938,7 @@ struct ProtectRequest {
     /// follow the keep-original setting.
     keep_original: Option<bool>,
     acknowledge_quiescence: bool,
+    reminder: Option<String>,
 }
 
 /// The original policy the flags ask for. clap refuses both together.
@@ -809,16 +991,35 @@ fn original_policy_text(keep: bool, kind: ItemKind) -> String {
     }
 }
 
+/// `--idle-timeout`: 0 (off) or 60 to 86400.
+fn parse_idle_timeout(text: &str) -> Result<u64, String> {
+    let secs: u64 = text.parse().map_err(|_| format!("'{text}' isn't a whole number of seconds"))?;
+    if secs == IDLE_TIMEOUT_OFF || (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(format!("use 0 (off) or {MIN_IDLE_TIMEOUT_SECS} to {MAX_IDLE_TIMEOUT_SECS} seconds"))
+    }
+}
+
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
 /// What `settings` prints.
 fn settings_text(view: &ipc::SettingsView) -> String {
+    let idle = match view.idle_timeout_secs {
+        IDLE_TIMEOUT_OFF => "off".to_string(),
+        secs => format!("{secs} seconds"),
+    };
+    let sync = match view.sync_folders {
+        ipc::SyncFolderPolicy::ReadOnly => "read-only",
+        ipc::SyncFolderPolicy::Ask => "ask at each unlock",
+        ipc::SyncFolderPolicy::Allow => "allow editing, with a warning",
+    };
     let mut text = format!(
-        "Keep the original after locking: {}\nIdle timeout: {} seconds\nLock on session lock: {}\n",
+        "Keep the original after locking: {}\nIdle timeout: {idle}\nLock on session lock: {}\nItems in sync folders: \
+         {sync}\n",
         on_off(view.keep_original),
-        view.idle_timeout_secs,
         on_off(view.lock_on_session_lock)
     );
     if view.keep_original {
@@ -855,6 +1056,7 @@ async fn protect(client: &Client, options: Options, source: PathBuf, request: Pr
         acknowledged_quiescence: true,
         display_stem: None,
         keep_original,
+        reminder: request.reminder.clone(),
     };
     let command = match request.kind {
         ItemKind::Directory => ipc::Command::ProtectFolder(args),
@@ -1084,9 +1286,24 @@ mod tests {
             Cli::try_parse_from(["lockwell", "settings", "--keep-original", "on", "--idle-timeout", "600"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Settings { keep_original: Some(Switch::On), idle_timeout: Some(600), lock_on_session_lock: None }
+            Command::Settings {
+                keep_original: Some(Switch::On),
+                idle_timeout: Some(600),
+                lock_on_session_lock: None,
+                sync_folders: None
+            }
         ));
-        for bad in [&["settings", "--keep-original", "yes"][..], &["settings", "--idle-timeout", "59"]] {
+        let cli =
+            Cli::try_parse_from(["lockwell", "settings", "--sync-folders", "ask", "--idle-timeout", "0"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Settings { sync_folders: Some(SyncFolders::Ask), idle_timeout: Some(0), .. }
+        ));
+        for bad in [
+            &["settings", "--keep-original", "yes"][..],
+            &["settings", "--idle-timeout", "59"],
+            &["settings", "--sync-folders", "sometimes"],
+        ] {
             assert!(Cli::try_parse_from(std::iter::once("lockwell").chain(bad.iter().copied())).is_err(), "{bad:?}");
         }
     }

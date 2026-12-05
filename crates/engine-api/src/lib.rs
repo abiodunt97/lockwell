@@ -24,9 +24,10 @@ pub mod worker;
 pub use client::{ClientState, ClientTimings, ProtocolClient};
 pub use engine::{
     CloseReport, EngineCapabilities, EngineInfo, FILE_CONTENT_DIR, ITEM_METADATA_PATH, MASTERKEY_FILE, METADATA_DIR,
-    METADATA_MAX_BYTES, METADATA_MAX_DEPTH, MountInfo, MountTarget, REWRAP_BACKUP_PREFIX, REWRAP_STAGED_PREFIX,
-    TreeEntry, TreeEntryKind, TreeSummary, VAULT_CONFIG_FILE, VOLUME_NAME_MAX_CHARS, VaultEngine, VaultHandle,
-    is_metadata_path, is_portable_vault_path, metadata_json_problem, rewrap_backup_name, rewrap_staged_name,
+    METADATA_MAX_BYTES, METADATA_MAX_DEPTH, MountActivity, MountInfo, MountTarget, REWRAP_BACKUP_PREFIX,
+    REWRAP_STAGED_PREFIX, TreeEntry, TreeEntryKind, TreeSummary, VAULT_CONFIG_FILE, VOLUME_NAME_MAX_CHARS, VaultAudit,
+    VaultEngine, VaultHandle, is_metadata_path, is_portable_vault_path, metadata_json_problem, rewrap_backup_name,
+    rewrap_staged_name,
 };
 #[cfg(feature = "mock")]
 pub use mock::{MockController, MockEngine};

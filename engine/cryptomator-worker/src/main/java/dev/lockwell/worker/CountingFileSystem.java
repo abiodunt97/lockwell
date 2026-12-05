@@ -67,6 +67,11 @@ import java.util.concurrent.ExecutorService;
  * <li>New links can't be created, and the root folder can't be deleted, moved or replaced.</li>
  * </ul>
  * Counting works the same with and without a root.
+ *
+ * <p>A read-only view refuses every change with {@link AccessDeniedException}: opening for
+ * writing, creating, deleting, moving, copying to, and setting attributes, also through an
+ * attribute view. Reading works as usual. The mount provider's own read-only switch isn't relied
+ * on: WinFsp's lets everyone read, and the Linux provider has none.
  */
 final class CountingFileSystem extends FileSystem {
 
@@ -75,16 +80,24 @@ final class CountingFileSystem extends FileSystem {
     private final OpenHandles handles = new OpenHandles();
     /** The folder of the wrapped filesystem this view is confined to, or null for none. */
     private final Path root;
+    /** True when nothing may change through this view. */
+    private final boolean readOnly;
 
     CountingFileSystem(FileSystem delegate) {
         this(delegate, null);
     }
 
+    CountingFileSystem(FileSystem delegate, Path root) {
+        this(delegate, root, false);
+    }
+
     /**
      * A view confined to {@code root}, an absolute path of {@code delegate}. The wrapped
-     * filesystem's own root (or null) means no confinement.
+     * filesystem's own root (or null) means no confinement. With {@code readOnly} nothing can be
+     * changed through the view.
      */
-    CountingFileSystem(FileSystem delegate, Path root) {
+    CountingFileSystem(FileSystem delegate, Path root, boolean readOnly) {
+        this.readOnly = readOnly;
         this.delegate = Objects.requireNonNull(delegate);
         this.provider = new Provider(this, delegate.provider());
         if (root == null) {
@@ -155,6 +168,50 @@ final class CountingFileSystem extends FileSystem {
 
     private static AccessDeniedException refused(String why) {
         return new AccessDeniedException("item", null, why);
+    }
+
+    /** Open options that change a file. */
+    private static final Set<OpenOption> CHANGING_OPENS = Set.of(StandardOpenOption.WRITE, StandardOpenOption.APPEND,
+            StandardOpenOption.CREATE, StandardOpenOption.CREATE_NEW, StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.DELETE_ON_CLOSE);
+
+    /** {@link AccessDeniedException} in a read-only view. */
+    void requireWritable() throws AccessDeniedException {
+        if (readOnly) {
+            throw refused("the item is open read-only");
+        }
+    }
+
+    /** {@link #requireWritable} when {@code options} would change the file. */
+    void requireWritable(Set<? extends OpenOption> options) throws AccessDeniedException {
+        for (OpenOption option : options) {
+            if (CHANGING_OPENS.contains(option)) {
+                requireWritable();
+            }
+        }
+    }
+
+    /**
+     * {@code view}, or in a read-only view a proxy of it that refuses every call that changes
+     * something: the {@code set...} methods, and {@code write} and {@code delete} of a user defined
+     * attribute view.
+     */
+    @SuppressWarnings("unchecked")
+    <V extends FileAttributeView> V readOnlyView(V view, Class<V> type) {
+        if (!readOnly || view == null || !type.isInterface()) {
+            return view;
+        }
+        return (V) java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+            String name = method.getName();
+            if (name.startsWith("set") || name.equals("write") || name.equals("delete")) {
+                throw refused("the item is open read-only");
+            }
+            try {
+                return method.invoke(view, args);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
     }
 
     /** {@code options}, plus {@link LinkOption#NOFOLLOW_LINKS} in a confined view. */
@@ -471,6 +528,7 @@ final class CountingFileSystem extends FileSystem {
         public SeekableByteChannel newByteChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs)
                 throws IOException {
             Path inner = fs.inside(path);
+            fs.requireWritable(options);
             Set<? extends OpenOption> opts = fs.opens(options);
             OpenHandles.Ticket ticket = fs.handles.open();
             SeekableByteChannel channel;
@@ -490,6 +548,7 @@ final class CountingFileSystem extends FileSystem {
         public FileChannel newFileChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs)
                 throws IOException {
             Path inner = fs.inside(path);
+            fs.requireWritable(options);
             Set<? extends OpenOption> opts = fs.opens(options);
             OpenHandles.Ticket ticket = fs.handles.open();
             FileChannel channel;
@@ -507,6 +566,7 @@ final class CountingFileSystem extends FileSystem {
                                                                   ExecutorService executor, FileAttribute<?>... attrs)
                 throws IOException {
             Path inner = fs.inside(path);
+            fs.requireWritable(options);
             Set<? extends OpenOption> opts = fs.opens(options);
             OpenHandles.Ticket ticket = fs.handles.open();
             AsynchronousFileChannel channel;
@@ -537,6 +597,7 @@ final class CountingFileSystem extends FileSystem {
         @Override
         public OutputStream newOutputStream(Path path, OpenOption... options) throws IOException {
             Path inner = fs.inside(path);
+            fs.requireWritable();
             OpenOption[] opts = fs.streamOpens(options, true);
             OpenHandles.Ticket ticket = fs.handles.open();
             OutputStream stream;
@@ -570,30 +631,33 @@ final class CountingFileSystem extends FileSystem {
 
         @Override
         public void createDirectory(Path dir, FileAttribute<?>... attrs) throws IOException {
-            delegate.createDirectory(fs.inside(dir), attrs);
+            Path inner = fs.inside(dir);
+            fs.requireWritable();
+            delegate.createDirectory(inner, attrs);
         }
 
+        /**
+         * Refused on every mount. Lockwell can't restore a vault that holds a link (remove
+         * protection stops with {@link ErrorCode#PATH_UNSAFE}), so a program that makes one, such
+         * as a package manager or a version control tool on macOS or Linux, gets an error now
+         * instead of a vault that can't be turned back into a folder later.
+         */
         @Override
         public void createSymbolicLink(Path link, Path target, FileAttribute<?>... attrs) throws IOException {
-            if (fs.confined()) {
-                fs.inside(link);
-                throw refused("links can't be created on this mount");
-            }
-            delegate.createSymbolicLink(fs.unwrap(link), fs.unwrapOwn(target), attrs);
+            fs.inside(link);
+            throw refused("links can't be created on a Lockwell mount");
         }
 
         @Override
         public void createLink(Path link, Path existing) throws IOException {
-            if (fs.confined()) {
-                fs.inside(link);
-                throw refused("links can't be created on this mount");
-            }
-            delegate.createLink(fs.unwrap(link), fs.unwrap(existing));
+            fs.inside(link);
+            throw refused("links can't be created on a Lockwell mount");
         }
 
         @Override
         public void delete(Path path) throws IOException {
             Path inner = fs.inside(path);
+            fs.requireWritable();
             if (fs.isRoot(inner)) {
                 throw refused("the mount root can't be deleted");
             }
@@ -603,6 +667,7 @@ final class CountingFileSystem extends FileSystem {
         @Override
         public boolean deleteIfExists(Path path) throws IOException {
             Path inner = fs.inside(path);
+            fs.requireWritable();
             if (fs.isRoot(inner)) {
                 throw refused("the mount root can't be deleted");
             }
@@ -619,6 +684,7 @@ final class CountingFileSystem extends FileSystem {
         public void copy(Path source, Path target, CopyOption... options) throws IOException {
             Path from = fs.inside(source);
             Path to = fs.inside(target);
+            fs.requireWritable();
             if (fs.isRoot(to)) {
                 throw refused("the mount root can't be replaced");
             }
@@ -629,6 +695,7 @@ final class CountingFileSystem extends FileSystem {
         public void move(Path source, Path target, CopyOption... options) throws IOException {
             Path from = fs.inside(source);
             Path to = fs.inside(target);
+            fs.requireWritable();
             if (fs.isRoot(from) || fs.isRoot(to)) {
                 throw refused("the mount root can't be moved or replaced");
             }
@@ -704,7 +771,7 @@ final class CountingFileSystem extends FileSystem {
             if (inner == null) {
                 return null;
             }
-            return delegate.getFileAttributeView(inner, type, fs.links(options));
+            return fs.readOnlyView(delegate.getFileAttributeView(inner, type, fs.links(options)), type);
         }
 
         @Override
@@ -737,7 +804,9 @@ final class CountingFileSystem extends FileSystem {
 
         @Override
         public void setAttribute(Path path, String attribute, Object value, LinkOption... options) throws IOException {
-            delegate.setAttribute(fs.inside(path), attribute, value, fs.links(options));
+            Path inner = fs.inside(path);
+            fs.requireWritable();
+            delegate.setAttribute(inner, attribute, value, fs.links(options));
         }
     }
 }

@@ -6,8 +6,9 @@
 //! of perfect memory erasure is made.
 //!
 //! Unicode normalisation: the engine worker normalises passwords to NFC before use, the
-//! same way the upstream Cryptomator desktop password field does. This crate does not
-//! normalise, so it never makes an extra unzeroised copy.
+//! same way the upstream Cryptomator desktop password field does. This crate never stores a
+//! normalised copy. [`Secret::same_after_nfc`] compares 2 passwords the way the worker sees
+//! them, one character at a time.
 
 use std::fmt;
 
@@ -70,6 +71,16 @@ impl Secret {
             diff |= x ^ y;
         }
         diff == 0 && a.len() == b.len()
+    }
+
+    /// True when both passwords are the same text after Unicode NFC normalisation, which is
+    /// how the engine worker uses them. Two passwords that differ only in how an accented
+    /// letter is encoded open the same key, so a password change between them changes
+    /// nothing. The normalised forms are compared one character at a time and never stored
+    /// (the normaliser keeps a few characters of combining marks in a small buffer).
+    pub fn same_after_nfc(&self, other: &Secret) -> bool {
+        use unicode_normalization::UnicodeNormalization;
+        self.expose_str().nfc().eq(other.expose_str().nfc())
     }
 
     /// Explicit duplication. Prefer moving a `Secret`. Each copy is zeroised on drop.
@@ -191,6 +202,16 @@ mod tests {
     #[test]
     fn invalid_utf8_rejected() {
         assert_eq!(Secret::from_utf8_bytes(vec![0xff, 0xfe]).unwrap_err(), PasswordProblem::InvalidUtf8);
+    }
+
+    #[test]
+    fn same_after_nfc_compares_what_the_worker_uses() {
+        // "é" as one code point and as "e" plus a combining accent.
+        assert!(s("caf\u{e9} password 1").same_after_nfc(&s("cafe\u{301} password 1")));
+        assert!(!s("caf\u{e9} password 1").ct_eq(&s("cafe\u{301} password 1")));
+        assert!(s("same").same_after_nfc(&s("same")));
+        assert!(!s("same").same_after_nfc(&s("same ")));
+        assert!(!s("caf\u{e9}").same_after_nfc(&s("cafe")));
     }
 
     #[test]

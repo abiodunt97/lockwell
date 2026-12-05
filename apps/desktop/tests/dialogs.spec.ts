@@ -45,7 +45,7 @@ async function start(page: Page, scenario: string) {
       wiped: bodies.every(body => body.every(byte => byte === 0)),
     });
     const action = scenario === 'protect-file' || scenario === 'protect-file-keep' ? 'protectFile' : scenario.startsWith('protect') ? 'protect'
-      : scenario.startsWith('lock') ? 'lock' : scenario.startsWith('restore') ? 'restore' : ['recovery', 'manage'].includes(scenario) ? scenario : 'open';
+      : scenario.startsWith('auto-lock') ? 'autoLock' : scenario === 'reminder' ? 'reminder' : scenario.startsWith('lock') ? 'lock' : scenario.startsWith('restore') ? 'restore' : ['recovery', 'manage'].includes(scenario) ? scenario : 'open';
     const settings = () => ({ idleTimeoutSecs: 300, lockOnSessionLock: true, sessionEventsSupported: false, idleDefinition: 'Idle time counts from the last Lockwell open.', keepOriginal: keepOriginal ?? false });
     win.__TAURI_INTERNALS__ = {
       transformCallback(callback: (payload: unknown) => void) { callbacks.set(++next, callback); return next; },
@@ -74,10 +74,12 @@ async function start(page: Page, scenario: string) {
           if (scenario === 'driver') return Promise.reject({ code: 'DEPENDENCY_MISSING', message: 'No supported mount provider detected' });
           if (body.password) {
             passwordSent = body.password === ' test passphrase ';
+            if (scenario === 'unlock-sync') { opened = { syncEdit: body.syncEdit }; return reply({ unlocked: { session: { sessionId: 'session-3', displayName: name, launcher, packageId: 'one', kind, mountPoint: 'L:\\' } } }); }
             if (scenario === 'unlock-file') return reply({ unlocked: { session: { sessionId: 'session-2', displayName: name, launcher, packageId: 'two', kind, mountPoint: 'L:\\', primaryFile: 'L:\\Passport.pdf' } } });
             if (scenario === 'unlock-file-notice') return reply({ unlocked: { session: { sessionId: 'session-2', displayName: name, launcher, packageId: 'two', kind, mountPoint: 'L:\\', notice: 'The file couldn’t be opened with its default app, so the unlocked folder is shown instead.' } } });
             return Promise.reject({ code: 'AUTH_FAILED_OR_KEY_METADATA_INVALID', message: 'The password or key metadata is invalid.' });
           }
+          if (scenario === 'unlock-sync') return reply({ needsPassword: { item: { displayName: name, launcher, kind, hasReminder: true, sync: { service: 'OneDrive', policy: 'ask', readOnly: true } } } });
           return reply({ needsPassword: { item: { displayName: name, launcher, kind } } });
         }
         if (verb === 'getSettings') {
@@ -109,7 +111,7 @@ async function start(page: Page, scenario: string) {
           return new Promise(resolve => { win.finishFixture = () => resolve({ protected: { launcher, original } }); });
         }
         if (verb === 'inspectItem') {
-          if (['lock', 'lock-fails', 'lock-file'].includes(scenario)) return reply({ item: { displayName: name, launcher, kind, unlockedSession: 'session-1', claim: { state: 'held' } } });
+          if (['lock', 'lock-fails', 'lock-file', 'auto-lock'].includes(scenario)) return reply({ item: { displayName: name, launcher, kind, unlockedSession: 'session-1', claim: { state: 'held' } } });
           if (scenario === 'lock-busy') return reply({ item: { displayName: name, launcher, kind, claim: { state: 'held', description: 'claimed for maintenance by a device without a label' } } });
           return reply({ item: { displayName: name, launcher, kind, claim: { state: 'free' } } });
         }
@@ -126,7 +128,13 @@ async function start(page: Page, scenario: string) {
           { displayName: 'Finance', launcher: 'C:\\Fixtures\\Finance.lwfolder', kind: 'directory', packageId: 'one' },
           { displayName: 'Passport.pdf', launcher: 'C:\\Fixtures\\Passport.pdf.lwfile', kind: 'file', packageId: 'two' },
         ] } });
-        if (verb === 'listSessions') return reply({ sessions: { sessions: [{ packageId: 'one', needsAttention: 'OPEN_HANDLES' }] } });
+        if (verb === 'listSessions') {
+          if (scenario === 'auto-lock') return reply({ sessions: { sessions: [{ sessionId: 'session-1', packageId: 'one', displayName: name, launcher, autoLockAtUnix: Math.round(Date.now() / 1000) + 50 }] } });
+          return reply({ sessions: { sessions: [{ packageId: 'one', needsAttention: 'OPEN_HANDLES' }] } });
+        }
+        if (verb === 'showReminder') return reply({ reminder: { reminder: 'the street I grew up on' } });
+        if (verb === 'setReminder') { restoreArgs = { reminder: body.reminder, password: body.password }; return reply({ reminderSet: { reminder: body.reminder } }); }
+        if (verb === 'keepUnlocked') return reply({ keptUnlocked: { session: { sessionId: body.sessionId, packageId: 'one', displayName: name, launcher } } });
         if (verb === 'updateSettings') {
           savedSettings = body;
           settingsSaved = body.idleTimeoutSecs === 600;
@@ -297,6 +305,42 @@ test('protect shows the first warnings at once and says when the list was cut', 
   await expect(page.getByText('Showing 5 of 120 warnings.')).toBeVisible();
 });
 
+test('unlock shows the reminder only on request and asks how to open an item in a sync folder', async ({ page }) => {
+  await start(page, 'unlock-sync');
+  await expect(page.getByText('the street I grew up on', { exact: false })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Show password reminder' }).click();
+  await expect(page.getByText('Reminder: the street I grew up on')).toBeVisible();
+  await expect(page.getByText('This item is in a folder that OneDrive syncs')).toBeVisible();
+  await expect(page.getByRole('radio', { name: /Open read-only/ })).toBeChecked();
+  await page.getByRole('radio', { name: /Allow editing/ }).check();
+  await page.getByLabel('Password', { exact: true }).fill(' test passphrase ');
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect.poll(async () => (await state(page)).opened).toEqual({ syncEdit: true });
+  expect((await state(page)).verbs).toEqual(['openProtectedItem', 'showReminder', 'openProtectedItem']);
+});
+
+test('the reminder dialog checks the password and saves the new reminder', async ({ page }) => {
+  await start(page, 'reminder');
+  const reminder = page.getByLabel('Reminder (leave empty to remove it)');
+  await expect(reminder).toHaveValue('the street I grew up on');
+  await expect(page.getByText('so don’t put the password or part of it in it')).toBeVisible();
+  await reminder.fill('first pet ');
+  await page.getByLabel('Password', { exact: true }).fill('synthetic password');
+  await page.getByRole('button', { name: 'Save reminder' }).click();
+  await expect(page.getByText('The reminder is saved.')).toBeVisible();
+  expect((await state(page)).restoreArgs).toEqual({ reminder: 'first pet', password: 'synthetic password' });
+});
+
+test('the warning before an automatic lock counts down and keeps the item unlocked on request', async ({ page }) => {
+  await start(page, 'auto-lock');
+  await expect(page.getByRole('heading', { name: 'Locking soon' })).toBeVisible();
+  await expect(page.getByText(/locks in about \d+ seconds unless you keep it unlocked/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lock now' })).toBeVisible();
+  await page.getByRole('button', { name: 'Keep unlocked' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).verbs).toContain('keepUnlocked');
+});
+
 test('lock runs for an item unlocked here, shows the locked message, then closes after OK', async ({ page }) => {
   await start(page, 'lock');
   await expect.poll(async () => (await state(page)).lockedMessages).toEqual(['Finance']);
@@ -387,7 +431,7 @@ test('management shows local session status, names row actions, filters items an
   await search.fill('unknown');
   await expect(page.getByText('No items match this search.')).toBeVisible();
   await search.clear();
-  for (const name of ['Change password Finance', 'Remove protection Finance']) await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
+  for (const name of ['Change password Finance', 'Password reminder Finance', 'Remove protection Finance']) await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Lock now Finance', exact: true }).click();
   expect((await state(page)).opened).toEqual({ action: 'lock', path: 'C:\\Fixtures\\Finance.lwfolder' });
   await page.getByRole('button', { name: 'Open Finance', exact: true }).click();
@@ -403,9 +447,12 @@ test('management shows local session status, names row actions, filters items an
   await expect(page.locator('#keep-original-note')).toHaveText("Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can read your files until you delete it yourself.");
   await keep.check();
   await page.getByRole('spinbutton').fill('600');
+  const sync = page.getByRole('combobox', { name: 'Items in sync folders (OneDrive, Dropbox and others)' });
+  await expect(sync).toHaveValue('readOnly');
+  await sync.selectOption('ask');
   await page.getByRole('button', { name: 'Save settings' }).click();
   await expect(page.getByText('Settings saved.')).toBeVisible();
   const after = await state(page);
   expect(after.settingsSaved).toBe(true);
-  expect(after.savedSettings).toEqual({ idleTimeoutSecs: 600, lockOnSessionLock: true, keepOriginal: true });
+  expect(after.savedSettings).toEqual({ idleTimeoutSecs: 600, lockOnSessionLock: true, keepOriginal: true, syncFolders: 'ask' });
 });

@@ -187,6 +187,34 @@ final class MountProviders {
      * as upstream {@code AbstractMountBuilder.setMountFlags}. A {@code -o} flag with a comma
      * separated list keeps its other options.
      */
+    /**
+     * {@code flags} with any {@code umask} option replaced by {@code -oumask=<mask>}. WinFsp sets
+     * the permissions of every item on the mount from it.
+     */
+    static String withUmask(String flags, String mask) {
+        List<String> kept = new ArrayList<>();
+        for (String part : sanitizeFlags(flags).split(" ")) {
+            if (part.isBlank()) {
+                continue;
+            }
+            if (part.startsWith("-o")) {
+                List<String> options = new ArrayList<>();
+                for (String option : part.substring(2).split(",")) {
+                    if (!option.trim().toLowerCase(Locale.ROOT).startsWith("umask=")) {
+                        options.add(option);
+                    }
+                }
+                if (!options.isEmpty()) {
+                    kept.add("-o" + String.join(",", options));
+                }
+            } else {
+                kept.add(part);
+            }
+        }
+        kept.add("-oumask=" + mask);
+        return String.join(" ", kept);
+    }
+
     static String sanitizeFlags(String flags) {
         if (flags == null || flags.isBlank()) {
             return "";

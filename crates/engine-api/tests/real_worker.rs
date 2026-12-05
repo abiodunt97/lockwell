@@ -782,6 +782,49 @@ fn rewrap_stage_commit_finish() {
 }
 
 #[test]
+fn audit_finds_items_a_listing_hides() {
+    let test = "audit_finds_items_a_listing_hides";
+    let Some(r) = real(test) else { return };
+    let password = pw("audit test password");
+    let source = r.path("source");
+    build_sample_tree(&source);
+    let mut engine = r.spawn();
+    let vault = r.path("vault");
+    engine.initialize(&vault, &password).unwrap();
+    let h = engine.authenticate(&vault, &password).unwrap();
+    import(&mut engine, &h, &source).0.unwrap();
+    let audit = engine.audit_vault(&h, &CancelToken::new()).unwrap();
+    assert_eq!(audit.hidden_items, 0, "{audit:?}");
+    assert_eq!(audit.listed_items, audit.stored_items);
+    let listed = list(&mut engine, &h, false).len() as u64;
+    assert_eq!(audit.listed_items, listed);
+    engine.close(h).unwrap();
+
+    // Empty every folder record, as a sync conflict or a power cut can: the listing then
+    // hides those folders and everything in them, and only the audit notices.
+    let mut emptied = 0;
+    for level1 in fs::read_dir(vault.join("d")).unwrap() {
+        for content in fs::read_dir(level1.unwrap().path()).unwrap() {
+            for node in fs::read_dir(content.unwrap().path()).unwrap() {
+                let record = node.unwrap().path().join("dir.c9r");
+                if record.is_file() {
+                    fs::write(&record, b"").unwrap();
+                    emptied += 1;
+                }
+            }
+        }
+    }
+    assert!(emptied > 0, "the sample tree has folders");
+    let h = engine.authenticate(&vault, &password).unwrap();
+    let shown = list(&mut engine, &h, false).len() as u64;
+    assert!(shown < listed, "the listing hides the damaged folders");
+    let audit = engine.audit_vault(&h, &CancelToken::new()).unwrap();
+    assert!(audit.hidden_items > 0, "{audit:?}");
+    engine.close(h).unwrap();
+    Box::new(engine).shutdown().unwrap();
+}
+
+#[test]
 fn rewrap_abort_keeps_the_old_password() {
     let Some(r) = real("rewrap_abort_keeps_the_old_password") else { return };
     let mut engine = r.spawn();
@@ -1246,6 +1289,16 @@ fn mount_reads_writes_and_refuses_unmount_while_a_file_is_open() {
         fs::write(mount_point.join("added.bin"), &added).unwrap();
         fs::create_dir(mount_point.join("made here")).unwrap();
         assert_eq!(fs::read(mount_point.join("first.txt")).unwrap(), changed);
+        // The writes above are file activity. Windows may still be closing the last file (or
+        // a virus scanner may be reading it), so open handles may still be counted.
+        let activity = engine.mount_activity(&h).unwrap();
+        assert!(activity.idle < Duration::from_secs(10), "{activity:?}");
+        {
+            let _held = fs::File::open(mount_point.join("first.txt")).unwrap();
+            let activity = engine.mount_activity(&h).unwrap();
+            assert!(activity.open_handles >= 1, "{activity:?}");
+            assert_eq!(activity.idle, Duration::ZERO, "an open file is activity");
+        }
 
         // A program holds a file open with a write still in its own buffer.
         let mut editor =
@@ -1551,6 +1604,62 @@ fn mount_with_a_content_root_shows_only_the_content_folder() {
     let restored = r.path("restored.pdf");
     export_one(&mut engine, &h, "content/Passport.pdf", &restored).unwrap();
     assert_eq!(fs::read(&restored).unwrap(), saved);
+    engine.close(h).unwrap();
+    Box::new(engine).shutdown().unwrap();
+}
+
+#[test]
+fn a_read_only_mount_reads_and_refuses_every_change() {
+    let test = "a_read_only_mount_reads_and_refuses_every_change";
+    let Some(r) = real(test) else { return };
+    if !flag(ENV_EXPECT_MOUNT) {
+        eprintln!("{test}: skipped because {ENV_EXPECT_MOUNT} isn't 1");
+        return;
+    }
+    let password = pw("read-only mount password");
+    let source = r.path("source");
+    let original = pattern(20 * 1024, 51);
+    fs::create_dir_all(source.join("folder")).unwrap();
+    fs::write(source.join("folder").join("kept.txt"), &original).unwrap();
+    let _one_at_a_time = mount_tests_one_at_a_time();
+
+    let mut engine = r.spawn();
+    let vault = r.path("vault");
+    engine.initialize(&vault, &password).unwrap();
+    let h = engine.authenticate(&vault, &password).unwrap();
+    import(&mut engine, &h, &source).0.unwrap();
+    let target = free_mount_target(r.tmp.path());
+    let mount_point = PathBuf::from(target.to_wire().unwrap());
+
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        engine.mount(&h, &target, AccessMode::ReadOnly, "Lockwell test").unwrap();
+        let kept = mount_point.join("folder").join("kept.txt");
+        assert_eq!(fs::read(&kept).unwrap(), original, "reading works");
+        assert!(fs::write(&kept, b"changed").is_err(), "an existing file can't be written");
+        assert!(fs::write(mount_point.join("new.txt"), b"new").is_err(), "a file can't be created");
+        assert!(fs::create_dir(mount_point.join("new folder")).is_err(), "a folder can't be created");
+        assert!(fs::rename(&kept, mount_point.join("folder").join("moved.txt")).is_err(), "a file can't be moved");
+        assert_eq!(fs::read(&kept).unwrap(), original);
+        // Windows tells a program its delete is done before the file system is asked (the
+        // deletion happens when the file closes), so a refused delete can look successful
+        // there (measured on WinFsp 2.2). What counts is that the file stays, on the drive
+        // and in the vault (checked below).
+        let _ = fs::remove_file(&kept);
+        assert_eq!(fs::read(&kept).unwrap(), original, "a file can't be deleted");
+        assert_eq!(engine.unmount(&h).unwrap(), CloseReport::Clean);
+        assert_mount_gone(&mount_point);
+    }));
+    if engine.mount_possibly_active() {
+        unmount_for_cleanup(&mut engine, &h);
+    }
+    assert_mount_gone(&mount_point);
+    if let Err(failure) = outcome {
+        let _ = engine.close(h);
+        let _ = Box::new(engine).shutdown();
+        panic::resume_unwind(failure);
+    }
+    let listed = by_path(&list(&mut engine, &h, true));
+    assert_eq!(listed.keys().collect::<Vec<_>>(), ["folder", "folder/kept.txt"], "nothing was added or removed");
     engine.close(h).unwrap();
     Box::new(engine).shutdown().unwrap();
 }

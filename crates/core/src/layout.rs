@@ -36,6 +36,9 @@ pub const COORDINATION_DIR: &str = "coordination";
 pub const CLAIM_DIR: &str = "claim";
 pub const CLAIM_FILE: &str = "claim.json";
 pub const TXN_MARKER_FILE: &str = "txn.json";
+/// The item's password reminder, next to its vault in the package folder. Not encrypted: it
+/// has to be readable before the password is typed.
+pub const REMINDER_FILE: &str = "reminder.json";
 pub const STAGING_DIR_PREFIX: &str = ".staging-";
 pub const RETIRED_INFIX: &str = ".lockwell-retired-";
 pub const RESTORING_INFIX: &str = ".lockwell-restoring-";

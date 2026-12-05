@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lockwell_coordinator::ClaimStatus;
 use lockwell_core::{AccessMode, ErrorCode, LwError, LwResult, PackageId, ProgressSink, SessionId};
@@ -31,18 +31,41 @@ use lockwell_operations::session::{
 use lockwell_operations::stale_claim::{ClearClaimRequest, LocalSession, LocalUse, inspect_stale_claim};
 use lockwell_operations::{OpContext, RecoveryDecision, list_pending, recover};
 
-use crate::backend::{Backend, OpenOutcome, OperationRegistry, PendingList, RunningOperation, SessionActivity};
+use crate::backend::{
+    AutoLock, Backend, OpenOutcome, OperationRegistry, PendingList, RunningOperation, SessionActivity,
+};
 use crate::catalogue::{Catalogue, ItemRecord};
 use crate::mounts::MountScan;
 use crate::protocol::{
     ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClaimState, ClaimView, ClearStaleClaimArgs, ItemView,
     MAX_WARNINGS, MarkerView, OpenArgs, OriginalView, PackageView, PasswordChangedView, PendingView, PreflightView,
     ProtectArgs, ProtectedView, RecoverArgs, RecoveredView, RecoveryChoice, RemoveProtectionArgs, RemovedView,
-    SessionView, UnreadableRecordView,
+    SessionView, SetReminderArgs, SyncFolderPolicy, SyncView, UnreadableRecordView,
 };
 
 /// How long the answer of the mount provider check is reused.
 pub const MOUNT_CHECK_TTL: Duration = Duration::from_secs(30);
+/// How long an idle item stays unlocked after the automatic lock was announced. The
+/// inactivity check runs every 30 seconds, so the lock comes 60 to 90 seconds after the
+/// announcement, unless the item is used or kept unlocked first.
+pub const AUTO_LOCK_WARNING: Duration = Duration::from_secs(60);
+/// The shortest time between 2 claim heartbeats of 1 session. A little under the 30 second
+/// inactivity check, so every check writes one.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+
+/// The notice shown once per computer, on its first unlock, about programs that can't save
+/// to a Lockwell drive on Windows (the drive gives every file the same file ID).
+pub const JAVA_SAVE_NOTICE: &str = "Programs written in Java can lose a save on a Lockwell drive without \
+telling you: Windows reports the same file ID for every file there, and Java then skips a save that replaces a file. \
+In JetBrains IDEs, turn off \"safe write\" in the system settings. With other Java programs, check that a save worked \
+before you lock.";
+
+/// Key of [`JAVA_SAVE_NOTICE`] in the catalogue's one-time notices.
+const JAVA_SAVE_NOTICE_KEY: &str = "java-save-notice";
+
+/// Shows the warning before an automatic lock, for the item with this launcher. The
+/// controller itself has no window.
+pub type AutoLockNotice = Arc<dyn Fn(&Path) + Send + Sync>;
 
 pub struct LocalBackend {
     context: OpContext,
@@ -54,6 +77,9 @@ pub struct LocalBackend {
     mount_check: Mutex<Option<(Instant, LwResult<()>)>>,
     /// Lists Lockwell mounts on this computer for the stale claim recovery.
     mount_scan: MountScan,
+    auto_lock_notice: Option<AutoLockNotice>,
+    /// [`AUTO_LOCK_WARNING`], shorter in tests.
+    auto_lock_warning: Duration,
 }
 
 #[derive(Default)]
@@ -63,6 +89,9 @@ struct Registry {
     opening: HashSet<PackageId>,
     /// Sessions with a lock attempt running, as they were when it started.
     locking: HashMap<SessionId, (SessionView, Instant)>,
+    /// Sessions taken out for a moment to ask their worker or their storage something
+    /// ([`CheckOut`]), as they were when it started.
+    checking: HashMap<SessionId, (SessionView, Instant)>,
 }
 
 impl Registry {
@@ -71,8 +100,38 @@ impl Registry {
             Some("this item is being unlocked right now")
         } else if self.locking.values().any(|(view, _)| view.package_id == package_id) {
             Some("a lock attempt for this item is running right now")
+        } else if self.checking.values().any(|(view, _)| view.package_id == package_id) {
+            Some(CHECK_RUNNING)
         } else {
             None
+        }
+    }
+}
+
+const CHECK_RUNNING: &str = "Lockwell is checking this item right now. Try again in a moment";
+
+/// A session taken out of the registry while its worker or its storage is asked something
+/// (the drive's file activity, the claim heartbeat), because the registry is never held
+/// while a worker or the network answers. Meanwhile it's listed as it was, and requests
+/// for it get `ITEM_BUSY`. Dropping the guard puts it back, also on a panic.
+struct CheckOut<'a> {
+    registry: &'a Mutex<Registry>,
+    active: Option<Active>,
+}
+
+impl CheckOut<'_> {
+    fn active(&mut self) -> &mut Active {
+        self.active.as_mut().expect("a checked out session is there until it's put back")
+    }
+}
+
+impl Drop for CheckOut<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            let session_id = active.session.session_id;
+            registry.checking.remove(&session_id);
+            registry.sessions.insert(session_id, active);
         }
     }
 }
@@ -104,7 +163,14 @@ impl Drop for MarkGuard<'_> {
 
 struct Active {
     session: UnlockedSession,
+    /// The last use: opened through Lockwell, or a file or folder on the drive opened or
+    /// closed (as of the last inactivity check).
     last_activity: Instant,
+    /// The automatic lock was announced and happens at this time unless the item is used
+    /// or kept unlocked first.
+    auto_lock_due: Option<Instant>,
+    /// When the claim heartbeat was last written.
+    heartbeat_at: Option<Instant>,
     needs_attention: Option<ErrorCode>,
     /// The mount is in place and usable. A lock attempt that found open files keeps this
     /// (the item is simply still unlocked). One that left the storage or the write state
@@ -127,8 +193,23 @@ impl Active {
             read_only: session.mode == AccessMode::ReadOnly,
             unlocked_at_unix: session.unlocked_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             idle_secs: self.last_activity.elapsed().as_secs(),
+            auto_lock_at_unix: self.auto_lock_due.map(|due| {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                (now + due.saturating_duration_since(Instant::now())).as_secs()
+            }),
             locking: false,
             needs_attention: self.needs_attention,
+        }
+    }
+
+    fn new(session: UnlockedSession) -> Self {
+        Self {
+            session,
+            last_activity: Instant::now(),
+            auto_lock_due: None,
+            heartbeat_at: None,
+            needs_attention: None,
+            healthy: true,
         }
     }
 }
@@ -142,7 +223,65 @@ impl LocalBackend {
             registry: Mutex::default(),
             mount_check: Mutex::default(),
             mount_scan: crate::mounts::default_scan(),
+            auto_lock_notice: None,
+            auto_lock_warning: AUTO_LOCK_WARNING,
         }
+    }
+
+    /// Show `notice` when an idle item is about to lock (the desktop app's warning).
+    pub fn with_auto_lock_notice(mut self, notice: AutoLockNotice) -> Self {
+        self.auto_lock_notice = Some(notice);
+        self
+    }
+
+    /// Make the next [`Backend::maintain_claims`] check this session at once (tests).
+    #[cfg(test)]
+    fn heartbeat_now(&self, session_id: SessionId) {
+        if let Some(active) = self.registry().sessions.get_mut(&session_id) {
+            active.heartbeat_at = None;
+        }
+    }
+
+    /// How an item in a sync folder unlocks, from the setting and the item's last choice.
+    /// `None` for an item outside sync folders.
+    fn sync_view(&self, status: &ItemStatus) -> Option<SyncView> {
+        let service = status.sync_service.clone()?;
+        let policy = self.catalogue.settings().sync_folders;
+        let read_only = match policy {
+            SyncFolderPolicy::ReadOnly => true,
+            SyncFolderPolicy::Ask => !self.catalogue.sync_choice(status.package_id).unwrap_or(false),
+            SyncFolderPolicy::Allow => false,
+        };
+        Some(SyncView { service, policy, read_only })
+    }
+
+    /// Whether an unlock opens read-only: when it was asked for, and for an item in a sync
+    /// folder by the setting. Under `ask`, a choice sent with the request wins and is
+    /// remembered for the item.
+    fn opens_read_only(&self, item: &ItemView, sync: Option<&SyncView>, read_only: bool, edit: Option<bool>) -> bool {
+        let Some(sync) = sync else {
+            return read_only;
+        };
+        let by_setting = match (sync.policy, edit) {
+            (SyncFolderPolicy::Ask, Some(edit)) => {
+                self.catalogue.set_sync_choice(item.package_id, edit);
+                !edit
+            }
+            _ => sync.read_only,
+        };
+        read_only || by_setting
+    }
+
+    /// Take a session out for a check ([`CheckOut`]). `None` when it's gone, being locked
+    /// or already out.
+    fn check_out(&self, session_id: SessionId) -> Option<CheckOut<'_>> {
+        let mut registry = self.registry();
+        if registry.locking.contains_key(&session_id) || registry.checking.contains_key(&session_id) {
+            return None;
+        }
+        let active = registry.sessions.remove(&session_id)?;
+        registry.checking.insert(session_id, (active.view(), active.last_activity));
+        Some(CheckOut { registry: &self.registry, active: Some(active) })
     }
 
     /// Use `scan` instead of looking at this computer's drives (tests).
@@ -210,7 +349,7 @@ impl LocalBackend {
                 sessions.push(LocalSession { package_id: session.package_id, session_id: Some(session.session_id) });
                 own_mounts.push(session.mount_point.clone());
             }
-            for (view, _) in registry.locking.values() {
+            for (view, _) in registry.locking.values().chain(registry.checking.values()) {
                 sessions.push(LocalSession { package_id: view.package_id, session_id: Some(view.session_id) });
                 own_mounts.push(view.mount_point.clone());
             }
@@ -288,6 +427,7 @@ impl Backend for LocalBackend {
                 confirmation: args.confirmation,
                 display_stem: args.display_stem,
                 acknowledged_quiescence: args.acknowledged_quiescence,
+                reminder: args.reminder,
                 original: original_policy(args.keep_original),
             },
             progress,
@@ -314,6 +454,7 @@ impl Backend for LocalBackend {
                 confirmation: args.confirmation,
                 display_stem: args.display_stem,
                 acknowledged_quiescence: args.acknowledged_quiescence,
+                reminder: args.reminder,
                 original: original_policy(args.keep_original),
             },
             progress,
@@ -337,7 +478,8 @@ impl Backend for LocalBackend {
                     .find(|(view, _)| view.package_id == status.package_id)
                     .map(|(v, _)| v.session_id)
             });
-        Ok(item_view(status, current))
+        let sync = self.sync_view(&status);
+        Ok(item_view(status, current, sync))
     }
 
     fn open_item(&self, args: OpenArgs) -> LwResult<OpenOutcome> {
@@ -364,13 +506,14 @@ impl Backend for LocalBackend {
                 ));
             }
             active.session.verify_claim()?;
-            if !active.healthy || !std::fs::metadata(&active.session.mount_point).is_ok_and(|meta| meta.is_dir()) {
+            if !active.healthy || !crate::mounts::is_lockwell_drive(&active.session.mount_point) {
                 return Err(LwError::new(
                     ErrorCode::RecoveryRequired,
                     "the local mount needs attention before it can be reopened",
                 ));
             }
             active.last_activity = Instant::now();
+            active.auto_lock_due = None;
             let mut view = active.view();
             let target = active.session.reopen_target();
             // Opening asks the mount and starts a program, so the registry isn't held for
@@ -385,7 +528,8 @@ impl Backend for LocalBackend {
         if !status.claim.is_free() {
             return Err(LwError::new(ErrorCode::ItemBusy, status.claim.describe()));
         }
-        let info = item_view(status, None);
+        let sync = self.sync_view(&status);
+        let info = item_view(status, None, sync.clone());
         let Some(password) = args.password else {
             // A password is only asked for when it can be used: the check starts a worker,
             // so the registry isn't held for it. The unlock checks again with its own worker.
@@ -396,20 +540,22 @@ impl Backend for LocalBackend {
         registry.opening.insert(info.package_id);
         drop(registry);
         let _opening = MarkGuard { registry: &self.registry, mark: Mark::Opening(info.package_id) };
+        let mode = if self.opens_read_only(&info, sync.as_ref(), args.read_only, args.sync_edit) {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::ReadWrite
+        };
         let session = unlock(
             &self.context,
-            UnlockRequest {
-                launcher: args.path,
-                password,
-                mode: if args.read_only {
-                    AccessMode::ReadOnly
-                } else {
-                    AccessMode::ReadWrite
-                },
-                open_file_manager: args.launch,
-            },
+            UnlockRequest { launcher: args.path, password, mode, open_file_manager: args.launch },
         )?;
-        let active = Active { session, last_activity: Instant::now(), needs_attention: None, healthy: true };
+        let mut active = Active::new(session);
+        if cfg!(windows) && self.catalogue.first_time(JAVA_SAVE_NOTICE_KEY) {
+            active.session.notice = Some(match active.session.notice.take() {
+                Some(first) => format!("{first} {JAVA_SAVE_NOTICE}"),
+                None => JAVA_SAVE_NOTICE.to_string(),
+            });
+        }
         let view = active.view();
         {
             let mut registry = self.registry();
@@ -426,6 +572,9 @@ impl Backend for LocalBackend {
             if registry.locking.contains_key(&session_id) {
                 return Err(LwError::new(ErrorCode::ItemBusy, "a lock attempt for this item is running right now"));
             }
+            if registry.checking.contains_key(&session_id) {
+                return Err(LwError::new(ErrorCode::ItemBusy, CHECK_RUNNING));
+            }
             let active = registry
                 .sessions
                 .remove(&session_id)
@@ -436,17 +585,20 @@ impl Backend for LocalBackend {
             active
         };
         let _locking = MarkGuard { registry: &self.registry, mark: Mark::Locking(session_id) };
-        let last_activity = active.last_activity;
-        let (session, error, healthy) = match lock(&self.context, active.session) {
+        let Active { session, last_activity, auto_lock_due, heartbeat_at, .. } = active;
+        let (session, error, healthy) = match lock(&self.context, session) {
             LockResult::Locked { .. } => return Ok(()),
+            // The session ended with its engine. The claim stays for the guided recovery.
+            LockResult::EngineGone { error, .. } => return Err(error),
             LockResult::Busy { session, error } => (session, error, true),
             LockResult::NeedsAttention { session, error } => (session, error, false),
         };
         let mut registry = self.registry();
         registry.locking.remove(&session_id);
-        registry
-            .sessions
-            .insert(session_id, Active { session, last_activity, needs_attention: Some(error.code), healthy });
+        registry.sessions.insert(
+            session_id,
+            Active { session, last_activity, auto_lock_due, heartbeat_at, needs_attention: Some(error.code), healthy },
+        );
         Err(error)
     }
 
@@ -457,6 +609,7 @@ impl Backend for LocalBackend {
             .values()
             .map(Active::view)
             .chain(registry.locking.values().map(|(view, _)| view.clone()))
+            .chain(registry.checking.values().map(|(view, _)| view.clone()))
             .collect();
         list.sort_by_key(|view| view.session_id);
         list
@@ -476,7 +629,117 @@ impl Backend for LocalBackend {
             last_activity: *last_activity,
             locking: true,
         });
-        unlocked.chain(locking).collect()
+        let checking = registry.checking.values().map(|(view, last_activity)| SessionActivity {
+            session_id: view.session_id,
+            package_id: view.package_id,
+            last_activity: *last_activity,
+            locking: false,
+        });
+        unlocked.chain(locking).chain(checking).collect()
+    }
+
+    fn auto_lock(&self, session_id: SessionId, limit: Duration) -> LwResult<AutoLock> {
+        let Some(mut out) = self.check_out(session_id) else {
+            return Ok(AutoLock::Skipped);
+        };
+        let now = Instant::now();
+        let step = {
+            let active = out.active();
+            match active.session.mount_activity() {
+                Ok(activity) => {
+                    if let Some(used) = now.checked_sub(activity.idle)
+                        && used > active.last_activity
+                    {
+                        active.last_activity = used;
+                    }
+                }
+                // An engine that can't report it: only use through Lockwell counts, as the
+                // settings describe.
+                Err(error) => tracing::info!(code = %error.code, "the drive's file activity can't be read"),
+            }
+            if active.last_activity.elapsed() < limit {
+                active.auto_lock_due = None;
+                AutoLock::Active
+            } else {
+                match active.auto_lock_due {
+                    Some(due) if now >= due => AutoLock::Locked,
+                    Some(_) => AutoLock::Skipped,
+                    None => {
+                        active.auto_lock_due = Some(now + self.auto_lock_warning);
+                        AutoLock::Warned
+                    }
+                }
+            }
+        };
+        let launcher = out.active().session.launcher.clone();
+        drop(out);
+        match step {
+            AutoLock::Locked => self.lock(session_id).map(|()| AutoLock::Locked),
+            AutoLock::Warned => {
+                if let Some(notice) = &self.auto_lock_notice {
+                    notice(&launcher);
+                }
+                Ok(AutoLock::Warned)
+            }
+            // Announced earlier and not due yet.
+            AutoLock::Skipped => Ok(AutoLock::Warned),
+            AutoLock::Active => Ok(AutoLock::Active),
+        }
+    }
+
+    fn keep_unlocked(&self, session_id: SessionId) -> LwResult<SessionView> {
+        let mut registry = self.registry();
+        if registry.checking.contains_key(&session_id) {
+            return Err(LwError::new(ErrorCode::ItemBusy, CHECK_RUNNING));
+        }
+        if registry.locking.contains_key(&session_id) {
+            return Err(LwError::new(ErrorCode::ItemBusy, "a lock attempt for this item is running right now"));
+        }
+        let active = registry
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| LwError::new(ErrorCode::InvalidSelection, "there is no such unlocked session"))?;
+        active.last_activity = Instant::now();
+        active.auto_lock_due = None;
+        Ok(active.view())
+    }
+
+    fn show_reminder(&self, path: &Path) -> LwResult<Option<String>> {
+        lockwell_operations::reminder::item_reminder(path)
+    }
+
+    fn set_reminder(&self, args: SetReminderArgs) -> LwResult<Option<String>> {
+        lockwell_operations::reminder::set_reminder(&self.context, &args.path, &args.password, args.reminder.as_deref())
+    }
+
+    fn maintain_claims(&self) {
+        let due: Vec<SessionId> = self
+            .registry()
+            .sessions
+            .values()
+            .filter(|active| active.heartbeat_at.is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL))
+            .map(|active| active.session.session_id)
+            .collect();
+        for session_id in due {
+            let Some(mut out) = self.check_out(session_id) else {
+                continue;
+            };
+            match out.active().session.heartbeat() {
+                Ok(()) => out.active().heartbeat_at = Some(Instant::now()),
+                Err(error) if error.code == ErrorCode::RecoveryRequired => {
+                    // The claim was cleared or taken over on another device, so that device
+                    // may be writing to the item now. Stop: lock (gracefully, so open files
+                    // keep it unlocked until the next check tries again).
+                    tracing::warn!(code = %error.code, "an unlocked item lost its claim, so it's being locked");
+                    out.active().needs_attention = Some(ErrorCode::RecoveryRequired);
+                    drop(out);
+                    if let Err(error) = self.lock(session_id) {
+                        tracing::warn!(code = %error.code, "an item that lost its claim stays unlocked for now");
+                    }
+                }
+                Err(error) => tracing::info!(code = %error.code, "the claim heartbeat couldn't be written yet"),
+            }
+        }
     }
 
     fn change_password(
@@ -490,6 +753,7 @@ impl Backend for LocalBackend {
             old: args.old,
             new: args.new,
             confirmation: args.confirmation,
+            reminder: args.reminder,
         };
         // A request that can't succeed never locks the item.
         lockwell_operations::rewrap::check_request(&request)?;
@@ -499,6 +763,7 @@ impl Backend for LocalBackend {
             operation_id: op.id,
             journal_operation_id: outcome.operation_id,
             old_password_rejected: outcome.old_password_rejected,
+            notice: outcome.notice,
         })
     }
 
@@ -616,6 +881,8 @@ impl Backend for LocalBackend {
             display_name: report.display_name,
             package_id: report.package_id,
             description: report.claim.describe(),
+            last_seen_unix: report.last_seen_unix,
+            damaged_marker: report.damaged_marker,
             claim: report.claim.into(),
         })
     }
@@ -647,6 +914,10 @@ fn original_policy(keep_original: bool) -> OriginalPolicy {
 }
 
 fn preflight_view(result: ProtectPreflight) -> PreflightView {
+    // The sync note comes first: it's about where the item lives, not a file in it.
+    let sync = result.sync_service.as_deref().map(lockwell_platform::sync_note);
+    let total = result.warnings.len() as u64 + u64::from(sync.is_some());
+    let warnings = sync.into_iter().chain(result.warnings.iter().map(ToString::to_string)).take(MAX_WARNINGS).collect();
     PreflightView {
         source: result.source,
         parent: result.parent,
@@ -655,15 +926,15 @@ fn preflight_view(result: ProtectPreflight) -> PreflightView {
         files: result.inventory.files,
         dirs: result.inventory.dirs,
         bytes: result.inventory.bytes,
-        warnings: result.warnings.iter().take(MAX_WARNINGS).map(ToString::to_string).collect(),
-        warnings_total: result.warnings.len() as u64,
+        warnings,
+        warnings_total: total,
         required_bytes: result.required_bytes,
         available_bytes: result.available_bytes,
         is_network: result.is_network,
     }
 }
 
-fn item_view(status: ItemStatus, unlocked_session: Option<SessionId>) -> ItemView {
+fn item_view(status: ItemStatus, unlocked_session: Option<SessionId>, sync: Option<SyncView>) -> ItemView {
     let (state, purpose) = match &status.claim {
         ClaimStatus::Free => (ClaimState::Free, None),
         ClaimStatus::Held(info) => (ClaimState::Held, Some(info.purpose)),
@@ -682,6 +953,8 @@ fn item_view(status: ItemStatus, unlocked_session: Option<SessionId>) -> ItemVie
             phase: marker.phase,
         }),
         unlocked_session,
+        has_reminder: status.has_reminder,
+        sync,
     }
 }
 
@@ -694,14 +967,14 @@ mod tests {
 
     use lockwell_core::{CancelToken, EngineVaultId, ItemKind, NoProgress, OperationId, Secret};
     use lockwell_engine_api::{
-        CloseReport, EngineInfo, MockController, MockEngine, MountInfo, MountTarget, TreeEntry, TreeSummary,
-        VaultEngine, VaultHandle,
+        CloseReport, EngineInfo, MockController, MockEngine, MountActivity, MountInfo, MountTarget, TreeEntry,
+        TreeSummary, VaultAudit, VaultEngine, VaultHandle,
     };
     use lockwell_operations::context::FakePlatform;
     use lockwell_operations::{EngineFactory, Journal, NoFaults};
 
     use super::*;
-    use crate::protocol::{LongOperation, ObservedClaim};
+    use crate::protocol::{LongOperation, ObservedClaim, SettingsUpdate};
 
     const PASSWORD: &str = "synthetic backend test password";
     const WAIT: Duration = Duration::from_secs(10);
@@ -876,6 +1149,15 @@ mod tests {
         fn read_metadata(&mut self, vault: &VaultHandle, path: &str) -> LwResult<Option<String>> {
             self.inner.read_metadata(vault, path)
         }
+        fn audit_vault(&mut self, vault: &VaultHandle, cancel: &CancelToken) -> LwResult<VaultAudit> {
+            self.inner.audit_vault(vault, cancel)
+        }
+        fn mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {
+            self.inner.mount_activity(vault)
+        }
+        fn has_exited(&mut self) -> bool {
+            self.inner.has_exited()
+        }
         fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
             self.unmount.pass();
             self.inner.unmount(vault)
@@ -898,6 +1180,8 @@ mod tests {
         foreign_mounts: Arc<Mutex<Vec<PathBuf>>>,
         /// The mount points each scan was told to skip.
         scans: Arc<Mutex<Vec<Vec<PathBuf>>>>,
+        /// The launchers of every warning before an automatic lock.
+        notices: Arc<Mutex<Vec<PathBuf>>>,
     }
 
     fn fixture(catalogue: impl FnOnce(&Path) -> Catalogue) -> Fixture {
@@ -930,8 +1214,16 @@ mod tests {
                 foreign_mounts.lock().unwrap().clone()
             })
         };
-        let backend = Arc::new(LocalBackend::new(context, catalogue).with_mount_scan(scan));
-        Fixture { _tmp: tmp, root, engine, platform, spawn, unmount, backend, foreign_mounts, scans }
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let notice: AutoLockNotice = {
+            let notices = Arc::clone(&notices);
+            Arc::new(move |launcher: &Path| notices.lock().unwrap().push(launcher.to_path_buf()))
+        };
+        let mut backend = LocalBackend::new(context, catalogue).with_mount_scan(scan).with_auto_lock_notice(notice);
+        // The lock comes at the next step after the warning.
+        backend.auto_lock_warning = Duration::ZERO;
+        let backend = Arc::new(backend);
+        Fixture { _tmp: tmp, root, engine, platform, spawn, unmount, backend, foreign_mounts, scans, notices }
     }
 
     impl Fixture {
@@ -948,6 +1240,7 @@ mod tests {
                 keep_original: false,
                 display_stem: None,
                 acknowledged_quiescence: true,
+                reminder: None,
             };
             let view = self.backend.protect_folder(&op, args, &mut NoProgress).unwrap();
             self.backend.operations().finish(op.id);
@@ -966,6 +1259,7 @@ mod tests {
                 keep_original: false,
                 display_stem: None,
                 acknowledged_quiescence: true,
+                reminder: None,
             };
             let view = self.backend.protect_file(&op, args, &mut NoProgress).unwrap();
             self.backend.operations().finish(op.id);
@@ -994,7 +1288,13 @@ mod tests {
         }
 
         fn open_with(&self, launcher: &Path, password: Option<Secret>, launch: bool) -> LwResult<OpenOutcome> {
-            self.backend.open_item(OpenArgs { path: launcher.to_path_buf(), password, read_only: false, launch })
+            self.backend.open_item(OpenArgs {
+                path: launcher.to_path_buf(),
+                password,
+                read_only: false,
+                launch,
+                sync_edit: None,
+            })
         }
 
         fn reopen(&self, launcher: &Path, launch: bool) -> SessionView {
@@ -1019,6 +1319,7 @@ mod tests {
                 old: secret(old),
                 new: secret(new),
                 confirmation: secret(new),
+                reminder: None,
             };
             let result = self.backend.change_password(&op, args, &mut NoProgress);
             self.backend.operations().finish(op.id);
@@ -1064,6 +1365,178 @@ mod tests {
         fn clear_claim(&self, launcher: &Path, observed: ObservedClaim, confirmed: bool) -> LwResult<ClaimClearedView> {
             self.backend.clear_stale_claim(ClearStaleClaimArgs { path: launcher.to_path_buf(), observed, confirmed })
         }
+    }
+
+    #[test]
+    fn items_in_sync_folders_open_as_the_setting_and_the_user_say() {
+        let fx = fixture(|_| Catalogue::open_in_memory());
+        let launcher = fx.protect("Synced folder");
+        // Dropbox keeps this marker in the top folder it syncs.
+        std::fs::write(fx.root.join(".dropbox"), b"{}").unwrap();
+        let open = |edit: Option<bool>| {
+            let args = OpenArgs {
+                path: launcher.clone(),
+                password: Some(password()),
+                read_only: false,
+                sync_edit: edit,
+                launch: false,
+            };
+            match fx.backend.open_item(args).unwrap() {
+                OpenOutcome::Unlocked(session) => session,
+                other => panic!("expected an unlock, got {other:?}"),
+            }
+        };
+        let sync = |fx: &Fixture| fx.backend.inspect_item(&launcher).unwrap().sync.expect("in a sync folder");
+        let set = |policy| {
+            let update = SettingsUpdate { sync_folders: Some(policy), ..Default::default() };
+            fx.backend.catalogue.update_settings(&update).unwrap();
+        };
+
+        // The default: read-only, even when editing is asked for.
+        let view = sync(&fx);
+        assert_eq!((view.service.as_str(), view.policy, view.read_only), ("Dropbox", SyncFolderPolicy::ReadOnly, true));
+        let session = open(Some(true));
+        assert!(session.read_only);
+        assert!(session.notice.as_deref().unwrap_or_default().contains("opened read-only"), "{session:?}");
+        fx.backend.lock(session.session_id).unwrap();
+
+        // Ask: read-only the first time, then the user's choice, which is remembered.
+        set(SyncFolderPolicy::Ask);
+        assert!(sync(&fx).read_only);
+        assert!(open(None).read_only, "no choice yet: read-only");
+        fx.backend.lock(fx.backend.list_sessions()[0].session_id).unwrap();
+        let session = open(Some(true));
+        assert!(!session.read_only);
+        fx.backend.lock(session.session_id).unwrap();
+        assert!(!sync(&fx).read_only, "the choice is remembered");
+        let session = open(None);
+        assert!(!session.read_only, "no choice: the last one");
+        fx.backend.lock(session.session_id).unwrap();
+
+        // Allow: editing, with the warning.
+        set(SyncFolderPolicy::Allow);
+        let session = open(Some(false));
+        assert!(!session.read_only, "the choice only counts under ask");
+        assert!(session.notice.as_deref().unwrap_or_default().contains("can conflict"), "{session:?}");
+        fx.backend.lock(session.session_id).unwrap();
+
+        // Outside a sync folder nothing changes.
+        std::fs::remove_file(fx.root.join(".dropbox")).unwrap();
+        assert_eq!(fx.backend.inspect_item(&launcher).unwrap().sync, None);
+    }
+
+    #[test]
+    fn reminders_are_shown_on_request_and_need_the_password_to_change() {
+        let fx = fixture(|_| Catalogue::open_in_memory());
+        let launcher = fx.protect("Reminded folder");
+        assert!(!fx.backend.inspect_item(&launcher).unwrap().has_reminder);
+        assert_eq!(fx.backend.show_reminder(&launcher).unwrap(), None);
+        let set = |password: &str, reminder: Option<&str>| {
+            fx.backend.set_reminder(SetReminderArgs {
+                path: launcher.clone(),
+                password: Secret::from_string(password.to_owned()),
+                reminder: reminder.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            set("a wrong synthetic password", Some("x")).unwrap_err().code,
+            ErrorCode::AuthFailedOrKeyMetadataInvalid
+        );
+        assert_eq!(set(PASSWORD, Some(PASSWORD)).unwrap_err().code, ErrorCode::InvalidSelection);
+        assert_eq!(set(PASSWORD, Some("my first pet")).unwrap().as_deref(), Some("my first pet"));
+        assert!(fx.backend.inspect_item(&launcher).unwrap().has_reminder);
+        assert_eq!(fx.backend.show_reminder(&launcher).unwrap().as_deref(), Some("my first pet"));
+        // A password change without a new reminder removes the old one.
+        let changed = fx.change_password(&launcher, PASSWORD, "a new synthetic password").unwrap();
+        assert_eq!(changed.notice, None);
+        assert!(!fx.backend.inspect_item(&launcher).unwrap().has_reminder);
+    }
+
+    #[test]
+    fn an_idle_item_is_warned_then_locked() {
+        let fx = fixture(|_| Catalogue::open_in_memory());
+        let launcher = fx.protect("Idle folder");
+        let session = fx.unlock(&launcher);
+        let tiny = Duration::from_millis(20);
+        std::thread::sleep(tiny * 2);
+
+        // The first idle step only warns, and the session shows when it locks.
+        assert_eq!(fx.backend.auto_lock(session.session_id, tiny).unwrap(), AutoLock::Warned);
+        assert_eq!(fx.notices.lock().unwrap().as_slice(), std::slice::from_ref(&launcher));
+        let listed = fx.backend.list_sessions();
+        assert!(listed[0].auto_lock_at_unix.is_some(), "{listed:?}");
+
+        // Keep unlocked calls it off and starts the idle time again.
+        let kept = fx.backend.keep_unlocked(session.session_id).unwrap();
+        assert_eq!(kept.auto_lock_at_unix, None);
+        assert_eq!(fx.backend.list_sessions()[0].auto_lock_at_unix, None);
+
+        // Idle again: a warning, then the lock at the next step.
+        std::thread::sleep(tiny * 2);
+        assert_eq!(fx.backend.auto_lock(session.session_id, tiny).unwrap(), AutoLock::Warned);
+        assert_eq!(fx.backend.auto_lock(session.session_id, tiny).unwrap(), AutoLock::Locked);
+        assert!(fx.backend.list_sessions().is_empty());
+        assert_eq!(fx.notices.lock().unwrap().len(), 2);
+        assert_eq!(
+            fx.backend.keep_unlocked(session.session_id).unwrap_err().code,
+            ErrorCode::InvalidSelection,
+            "nothing is left to keep unlocked"
+        );
+    }
+
+    #[test]
+    fn file_activity_on_the_drive_keeps_an_item_unlocked() {
+        let fx = fixture(|_| Catalogue::open_in_memory());
+        let launcher = fx.protect("Busy folder");
+        let session = fx.unlock(&launcher);
+        let tiny = Duration::from_millis(20);
+        std::thread::sleep(tiny * 2);
+        // A file is open on the drive right now.
+        fx.engine.set_mount_activity(MountActivity { open_handles: 1, idle: Duration::ZERO });
+        assert_eq!(fx.backend.auto_lock(session.session_id, tiny).unwrap(), AutoLock::Active);
+        assert!(fx.notices.lock().unwrap().is_empty(), "no warning while the item is used");
+        assert!(fx.backend.list_sessions()[0].idle_secs < 1, "the use counts as activity");
+
+        // A warning already shown is called off by file activity too.
+        fx.engine.set_mount_activity(MountActivity { open_handles: 0, idle: Duration::MAX });
+        std::thread::sleep(tiny * 2);
+        assert_eq!(fx.backend.auto_lock(session.session_id, tiny).unwrap(), AutoLock::Warned);
+        fx.engine.set_mount_activity(MountActivity { open_handles: 0, idle: Duration::ZERO });
+        assert_eq!(fx.backend.auto_lock(session.session_id, tiny).unwrap(), AutoLock::Active);
+        assert_eq!(fx.backend.list_sessions()[0].auto_lock_at_unix, None);
+        fx.backend.lock(session.session_id).unwrap();
+    }
+
+    #[test]
+    fn claims_get_heartbeats_and_a_lost_claim_locks_the_item() {
+        let fx = fixture(|_| Catalogue::open_in_memory());
+        let launcher = fx.protect("Shared folder");
+        let session = fx.unlock(&launcher);
+        let coordination =
+            lockwell_core::PackageLayout::new(launcher.parent().unwrap(), fx.package_id(&launcher)).coordination_dir;
+        fx.backend.maintain_claims();
+        assert!(lockwell_coordinator::read_heartbeat(&coordination).unwrap().is_some(), "a heartbeat was written");
+        assert_eq!(fx.backend.list_sessions().len(), 1);
+
+        // Another device clears the claim (it thought this one was gone) and takes it.
+        let observed = lockwell_coordinator::inspect(&coordination).unwrap();
+        lockwell_coordinator::clear_stale(&coordination, &observed).unwrap();
+        let theirs = lockwell_coordinator::acquire(
+            &coordination,
+            lockwell_coordinator::ClaimPurpose::Session,
+            lockwell_coordinator::ClaimIds { session_id: Some(SessionId::new_random()), operation_id: None },
+            Some("Other laptop"),
+        )
+        .unwrap();
+        // The next check finds out and locks the item here, leaving their claim alone.
+        fx.backend.heartbeat_now(session.session_id);
+        fx.backend.maintain_claims();
+        assert!(fx.backend.list_sessions().is_empty(), "the item was locked here");
+        assert!(matches!(
+            lockwell_coordinator::inspect(&coordination).unwrap(),
+            lockwell_coordinator::ClaimStatus::Held(info) if info.device_label.as_deref() == Some("Other laptop")
+        ));
+        lockwell_coordinator::release(theirs).unwrap();
     }
 
     #[test]
@@ -1232,6 +1705,7 @@ mod tests {
             old: password(),
             new: secret(NEW_PASSWORD),
             confirmation: secret("a different synthetic confirmation"),
+            reminder: None,
         };
         let error = f.backend.change_password(&op, mismatched, &mut NoProgress).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSelection);
@@ -1338,7 +1812,13 @@ mod tests {
         let backend = Arc::clone(&f.backend);
         let path = second.clone();
         let slow = std::thread::spawn(move || {
-            backend.open_item(OpenArgs { path, password: Some(password()), read_only: false, launch: false })
+            backend.open_item(OpenArgs {
+                path,
+                password: Some(password()),
+                read_only: false,
+                launch: false,
+                sync_edit: None,
+            })
         });
         f.spawn.wait_caught();
         let release = || f.spawn.release();
@@ -1350,7 +1830,15 @@ mod tests {
         let path = second.clone();
         let again = finishes_in_time(
             "a second unlock of the same item",
-            move || backend.open_item(OpenArgs { path, password: Some(password()), read_only: false, launch: false }),
+            move || {
+                backend.open_item(OpenArgs {
+                    path,
+                    password: Some(password()),
+                    read_only: false,
+                    launch: false,
+                    sync_edit: None,
+                })
+            },
             release,
         );
         assert_eq!(again.unwrap_err().code, ErrorCode::ItemBusy);
@@ -1388,7 +1876,9 @@ mod tests {
         let path = first.clone();
         let reopen = finishes_in_time(
             "opening the item being locked",
-            move || backend.open_item(OpenArgs { path, password: None, read_only: false, launch: false }),
+            move || {
+                backend.open_item(OpenArgs { path, password: None, read_only: false, launch: false, sync_edit: None })
+            },
             release,
         );
         assert_eq!(reopen.unwrap_err().code, ErrorCode::ItemBusy);
@@ -1448,7 +1938,9 @@ mod tests {
         assert_eq!(session.kind, ItemKind::File);
         let primary = session.mount_point.join("Tax return 2025.pdf");
         assert_eq!(session.primary_file.as_ref(), Some(&primary));
-        assert_eq!(session.notice, None);
+        // The first unlock on Windows carries the one-time notice about Java programs.
+        let expected_notice = cfg!(windows).then_some(JAVA_SAVE_NOTICE);
+        assert_eq!(session.notice.as_deref(), expected_notice);
         assert_eq!(f.opened(), (vec![], vec![]));
 
         // Opened again: the file opens with its default app, and nothing else does.

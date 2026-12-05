@@ -2,15 +2,16 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { advance, bytes, canCancel, counted, FIRST_WARNINGS, itemKind, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, originalChoice, recoveryPlan, warningsCut, type Kind, type OperationEvent, type ProgressState, type RecoveryDecision } from './model';
 import './style.css';
 
-type Route = { action: 'manage' | 'invalid' } | { action: 'open' | 'lock' | 'protect' | 'protectFile' | 'changePassword' | 'restore'; path: string };
+type Route = { action: 'manage' | 'invalid' } | { action: 'open' | 'lock' | 'autoLock' | 'reminder' | 'protect' | 'protectFile' | 'changePassword' | 'restore'; path: string };
+type SyncPolicy = 'readOnly' | 'ask' | 'allow';
 type Problem = { code: string; message: string; userAction?: string };
-type Item = { displayName: string; launcher: string; kind: string; packageId: string; unlockedSession?: string; claim?: { state: string; description?: string }; pendingOperation?: object };
-type Session = { sessionId: string; displayName: string; launcher: string; packageId: string; kind?: string; mountPoint?: string; primaryFile?: string; notice?: string; needsAttention?: string };
+type Item = { displayName: string; launcher: string; kind: string; packageId: string; unlockedSession?: string; claim?: { state: string; description?: string }; pendingOperation?: object; hasReminder?: boolean; sync?: { service: string; policy: SyncPolicy; readOnly: boolean } };
+type Session = { sessionId: string; displayName: string; launcher: string; packageId: string; kind?: string; mountPoint?: string; primaryFile?: string; notice?: string; needsAttention?: string; autoLockAtUnix?: number };
 type Opened = { needsPassword?: { item: Item }; unlocked?: { session: Session }; alreadyUnlocked?: { session: Session } };
 type Pending = { operationId: string; kind: string; phase: string; parent: string; description: string; needsPassword: boolean; lastError?: string };
 type Unreadable = { path: string; message: string; code: string };
 type Preflight = { name: string; source: string; kind: string; files: number; bytes: number; availableBytes: number; requiredBytes: number; warnings: string[]; warningsTotal: number };
-type Settings = { idleTimeoutSecs: number; lockOnSessionLock: boolean; idleDefinition: string; sessionEventsSupported: boolean; keepOriginal: boolean };
+type Settings = { idleTimeoutSecs: number; lockOnSessionLock: boolean; idleDefinition: string; sessionEventsSupported: boolean; keepOriginal: boolean; syncFolders?: SyncPolicy };
 type Diagnostics = { engine?: string; java?: string; mountProviders: string[]; logFolder: string; issue?: Problem };
 
 const app = document.querySelector<HTMLElement>('#app')!;
@@ -153,6 +154,60 @@ function cleanupChoice(legend: string, keepText: string, deleteText: string) {
   return { group, keep: options[0], delete: options[1] };
 }
 
+const REMINDER_NOTE = 'Anyone who can see this item’s folder can read the reminder, so don’t put the password or part of it in it.';
+
+// The reminder is kept with the item and isn't encrypted. It's only shown when asked for.
+function reminderButton(path: string): HTMLElement {
+  const box = el('div', undefined, 'reminder');
+  const text = el('p', '', 'outcome');
+  text.setAttribute('role', 'status');
+  text.hidden = true;
+  const reveal = button('Show password reminder', async () => {
+    reveal.disabled = true;
+    try {
+      const { reminder } = await request<{ reminder: { reminder?: string } }>('showReminder', { path });
+      text.textContent = reminder.reminder ? `Reminder: ${reminder.reminder}` : 'This item has no password reminder.';
+      text.hidden = false;
+      reveal.hidden = true;
+    } catch (error) { box.append(alert(error)); reveal.disabled = false; }
+  }, 'quiet');
+  box.append(reveal, text);
+  return box;
+}
+
+function reminderField(label: string, value = '') {
+  const reminder = field(label);
+  reminder.input.maxLength = 200;
+  reminder.input.autocomplete = 'off';
+  reminder.input.spellcheck = false;
+  reminder.input.value = value;
+  const note = el('p', REMINDER_NOTE, 'muted');
+  note.id = `reminder-note-${Math.random().toString(36).slice(2)}`;
+  reminder.input.setAttribute('aria-describedby', note.id);
+  return { row: reminder.row, input: reminder.input, note };
+}
+
+// An item in a folder a sync service copies to other devices: what the unlock does there.
+function syncChoice(sync: NonNullable<Item['sync']>) {
+  const group = el('fieldset');
+  group.append(el('legend', `This item is in a folder that ${sync.service} syncs`));
+  if (sync.policy !== 'ask') {
+    group.append(el('p', sync.policy === 'readOnly'
+      ? 'It opens read-only, so 2 devices can’t make conflicting changes. You can change this in Lockwell’s settings.'
+      : 'Unlock it on 1 device at a time, and let the service finish syncing before you unlock it on another device. Edits made on 2 devices before they sync can conflict.', 'muted'));
+    return { group, edit: undefined as HTMLInputElement | undefined };
+  }
+  const [readOnly, edit] = ['Open read-only (2 devices can’t make conflicting changes)', 'Allow editing (only if no other device has it open)'].map(text => {
+    const option = checked(text);
+    option.input.type = 'radio';
+    option.input.name = 'sync';
+    group.append(option.row);
+    return option.input;
+  });
+  (sync.readOnly ? readOnly : edit).checked = true;
+  return { group, edit };
+}
+
 function form(title: string, path: string, submit: string, fields: Node[], task: () => Promise<void>, focus?: HTMLInputElement, pending?: string) {
   const element = el('form');
   const feedback = el('div', undefined, 'feedback');
@@ -224,8 +279,15 @@ async function open(path: string) {
     const note = el('p', 'Wrong passwords make the next try wait longer. This delay doesn’t stop someone with a copy of the encrypted files from guessing offline.', 'muted');
     note.id = 'password-note';
     password.input.setAttribute('aria-describedby', note.id);
-    form(`Unlock ${item.displayName}`, item.launcher, 'Unlock', [password.row, note], async () => {
-      const reply = await sendSecrets<Opened>('openProtectedItem', { path }, { password: password.input });
+    const fields: Node[] = [password.row];
+    if (item.hasReminder) fields.push(reminderButton(item.launcher));
+    fields.push(note);
+    const sync = item.sync ? syncChoice(item.sync) : undefined;
+    if (sync) fields.push(sync.group);
+    form(`Unlock ${item.displayName}`, item.launcher, 'Unlock', fields, async () => {
+      const args: Record<string, unknown> = { path };
+      if (sync?.edit) args.syncEdit = sync.edit.checked;
+      const reply = await sendSecrets<Opened>('openProtectedItem', args, { password: password.input });
       if (reply.needsPassword) throw { code: 'INTERNAL', message: 'The password didn’t reach the controller. Enter it again.' };
       opened(reply, kind);
     }, password.input, 'Checking the password…');
@@ -328,14 +390,15 @@ async function protect(path: string, kind: Kind = 'folder') {
     details.append(el('strong', kind === 'file' ? bytes(preflight.bytes) : `${counted(preflight.files, 'file')} · ${bytes(preflight.bytes)}`), el('p', `${bytes(preflight.requiredBytes)} needed · ${bytes(preflight.availableBytes)} available`));
     const warnings = preflightWarnings(preflight);
     if (warnings) details.append(warnings);
-    form(`Lock ${preflight.name}`, preflight.source, text.lock, [details, password.row, confirmation.row, policy.group, policyNote, acknowledgement.row], async () => {
+    const reminder = reminderField('Password reminder (optional)');
+    form(`Lock ${preflight.name}`, preflight.source, text.lock, [details, password.row, confirmation.row, reminder.row, reminder.note, policy.group, policyNote, acknowledgement.row], async () => {
       if (password.input.value !== confirmation.input.value) {
         password.input.value = confirmation.input.value = '';
         throw { code: 'INVALID_SELECTION', message: 'The passwords don’t match.' };
       }
       try {
         const { protected: outcome } = await sendSecrets<{ protected: { launcher: string; original: { retained?: { path: string } } } }>(commands.protect, {
-          path, keepOriginal: !policy.delete.checked, acknowledgedQuiescence: acknowledgement.input.checked,
+          path, keepOriginal: !policy.delete.checked, acknowledgedQuiescence: acknowledgement.input.checked, reminder: reminder.input.value.trim() || undefined,
         }, { password: password.input, confirmation: confirmation.input }, operation(text.locking, path, true));
         const retained = outcome.original.retained;
         done(retained ? 'Encrypted copy created' : text.locked, retained ? text.keptAt(retained.path) : text.unlockHint, outcome.launcher);
@@ -368,6 +431,75 @@ async function lock(path: string) {
   } catch (error) { errorPage(text.lockFailed, path, error, () => void lock(path)); }
 }
 
+// The warning before an automatic lock. The controller starts it when an unlocked item has
+// gone unused for its whole timeout, and locks the item about a minute later unless it's
+// used or kept unlocked first.
+async function autoLock(path: string) {
+  const text = kindText(launcherKind(path));
+  show(heading('Locking soon', path), el('p', 'Checking the item…', 'muted'));
+  const unlocked = async () => {
+    const [{ item }, { sessions }] = await Promise.all([
+      request<{ item: Item }>('inspectItem', { path }),
+      request<{ sessions: { sessions: Session[] } }>('listSessions'),
+    ]);
+    return { item, session: sessions.sessions.find(entry => entry.sessionId === item.unlockedSession) };
+  };
+  try {
+    const { item, session } = await unlocked();
+    if (!session?.autoLockAtUnix) { close(); return; }
+    const lockAt = session.autoLockAtUnix;
+    // No live region: the countdown changes every 2 seconds, and a screen reader would read
+    // every change. The heading and the focused Keep unlocked button say what's going on.
+    const message = el('p', '', 'outcome');
+    let timer = 0;
+    const stop = () => window.clearInterval(timer);
+    const update = async () => {
+      const left = Math.max(0, Math.round(lockAt - Date.now() / 1000));
+      if (left > 0) {
+        message.textContent = `${item.displayName} hasn’t been used for a while. It locks in about ${left} seconds unless you keep it unlocked.`;
+        return;
+      }
+      message.textContent = `Locking ${item.displayName}…`;
+      const now = await unlocked().catch(() => undefined);
+      if (!now) return;
+      if (!now.session) { stop(); done(text.locked, `${item.displayName} is locked.`, path); }
+      else if (!now.session.autoLockAtUnix) { stop(); close(); }
+    };
+    void update();
+    timer = window.setInterval(() => void update(), 2000);
+    const actions = el('div', undefined, 'actions');
+    const keep = button('Keep unlocked', async () => {
+      stop();
+      try {
+        await request('keepUnlocked', { sessionId: session.sessionId });
+        close();
+      } catch (error) { errorPage('Couldn’t keep the item unlocked', path, error, () => void autoLock(path)); }
+    }, 'primary');
+    const lockNow = button('Lock now', () => { stop(); void lock(path); }, 'secondary');
+    actions.append(lockNow, keep);
+    show(heading('Locking soon', path), message, el('p', 'Save your work first. A program that keeps unsaved changes in memory can’t save them to the item once it’s locked.', 'muted'), actions);
+    keep.focus();
+  } catch (error) { errorPage(text.lockFailed, path, error, () => void autoLock(path)); }
+}
+
+// Set, change or remove an item's reminder. The password proves it's the owner, and a
+// reminder that holds the password is refused.
+async function reminderDialog(path: string) {
+  show(heading('Password reminder', path), el('p', 'Reading the item…', 'muted'));
+  try {
+    const [{ item }, { reminder: current }] = await Promise.all([
+      request<{ item: Item }>('inspectItem', { path }),
+      request<{ reminder: { reminder?: string } }>('showReminder', { path }),
+    ]);
+    const password = passwordField('Password');
+    const reminder = reminderField('Reminder (leave empty to remove it)', current.reminder ?? '');
+    form(`Password reminder for ${item.displayName}`, item.launcher, 'Save reminder', [password.row, reminder.row, reminder.note], async () => {
+      const { reminderSet } = await sendSecrets<{ reminderSet: { reminder?: string } }>('setReminder', { path, reminder: reminder.input.value.trim() || undefined }, { password: password.input });
+      done('Password reminder', reminderSet.reminder ? 'The reminder is saved.' : 'The reminder is removed.', path);
+    }, password.input, 'Checking the password…');
+  } catch (error) { errorPage('Couldn’t read the item', path, error, () => void reminderDialog(path)); }
+}
+
 function maintenance(path: string, restore: boolean) {
   const text = kindText(launcherKind(path));
   const title = restore ? 'Remove protection' : 'Change password';
@@ -377,7 +509,9 @@ function maintenance(path: string, restore: boolean) {
   const destination = field(text.restoredName);
   const acknowledgement = checked(text.plaintext, true);
   const choice = cleanupChoice('Encrypted package', 'Keep the encrypted package', 'Delete the package after verifying the restore');
-  const fields = restore ? [old.row, destination.row, acknowledgement.row, choice.group] : [old.row, replacement.row, confirm.row, el('p', 'Backups and snapshots may still accept the original password.', 'muted')];
+  const reminder = reminderField('Password reminder for the new password (optional)');
+  const fields = restore ? [old.row, reminderButton(path), destination.row, acknowledgement.row, choice.group]
+    : [old.row, reminderButton(path), replacement.row, confirm.row, reminder.row, reminder.note, el('p', 'The current reminder is replaced. Backups and snapshots may still accept the original password.', 'muted')];
   form(title, path, restore ? text.restore : 'Change password', fields, async () => {
     const events = operation(title, path);
     try {
@@ -390,8 +524,8 @@ function maintenance(path: string, restore: boolean) {
         const extra = result.extraFiles ? ` The other files from its unlocked folder are in ${result.extraFiles}` : '';
         done(text.restored, `${outcome}${extra}`, result.restored);
       } else {
-        await sendSecrets('changePassword', { path }, { old: old.input, new: replacement.input, confirmation: confirm.input }, events);
-        done('Password changed', 'Backups and snapshots may still accept the original password.', path);
+        const { passwordChanged } = await sendSecrets<{ passwordChanged: { notice?: string } }>('changePassword', { path, reminder: reminder.input.value.trim() || undefined }, { old: old.input, new: replacement.input, confirmation: confirm.input }, events);
+        done('Password changed', passwordChanged?.notice ?? 'Backups and snapshots may still accept the original password.', path);
       }
     } catch (error) { errorPage(restore ? text.restoreFailed : 'Couldn’t change password', path, error, () => maintenance(path, restore)); }
   }, old.input);
@@ -520,9 +654,18 @@ async function folders(header: HTMLElement, content: HTMLElement) {
       const row = el('article', undefined, 'item');
       const info = el('div');
       const active = sessions.find(session => session.packageId === item.packageId);
-      info.append(el('h2', item.displayName), el('p', item.launcher, 'path'), el('p', `${item.kind === 'directory' ? 'Folder' : 'File'} · ${active?.needsAttention ? 'Still unlocked · needs attention' : active ? 'Unlocked' : 'No local session'}`, 'item-state'));
+      const state = active?.needsAttention ? 'Still unlocked · needs attention' : active?.autoLockAtUnix ? `Unlocked · locks at ${new Date(active.autoLockAtUnix * 1000).toLocaleTimeString()} unless it’s used` : active ? 'Unlocked' : 'No local session';
+      info.append(el('h2', item.displayName), el('p', item.launcher, 'path'), el('p', `${item.kind === 'directory' ? 'Folder' : 'File'} · ${state}`, 'item-state'));
       const options = el('div', undefined, 'item-actions');
-      for (const [verb, label] of [['open', 'Open'], ['lock', 'Lock now'], ['change-password', 'Change password'], ['restore', 'Remove protection']]) {
+      if (active?.autoLockAtUnix) {
+        const keep = button('Keep unlocked', async () => {
+          try { await request('keepUnlocked', { sessionId: active.sessionId }); void management(); }
+          catch (error) { content.prepend(alert(error)); }
+        }, 'secondary');
+        keep.setAttribute('aria-label', `Keep unlocked ${item.displayName}`);
+        options.append(keep);
+      }
+      for (const [verb, label] of [['open', 'Open'], ['lock', 'Lock now'], ['change-password', 'Change password'], ['reminder', 'Password reminder'], ['restore', 'Remove protection']]) {
         const action = button(label, () => void dialog(verb, item.launcher).catch(error => content.prepend(alert(error))), verb === 'open' ? 'secondary' : 'quiet');
         // The visible label comes first, so voice control still finds the button by it.
         action.setAttribute('aria-label', `${label} ${item.displayName}`);
@@ -564,12 +707,28 @@ async function pending(content: HTMLElement) {
 
 async function settings(content: HTMLElement) {
   const { settings } = await request<{ settings: Settings }>('getSettings');
-  const timeout = field('Idle timeout (seconds)', 'number');
-  timeout.input.min = '60'; timeout.input.max = '86400'; timeout.input.required = true;
+  const timeout = field('Idle timeout in seconds (0 turns the automatic lock off)', 'number');
+  timeout.input.min = '0'; timeout.input.max = '86400'; timeout.input.required = true;
   timeout.input.value = String(settings.idleTimeoutSecs);
+  timeout.input.oninput = () => {
+    const secs = timeout.input.valueAsNumber;
+    timeout.input.setCustomValidity(secs > 0 && secs < 60 ? 'Use 0 to turn the automatic lock off, or at least 60 seconds.' : '');
+  };
   const sessionLock = checked('Lock when I lock my Windows session');
   sessionLock.input.checked = settings.lockOnSessionLock;
   sessionLock.input.disabled = !settings.sessionEventsSupported;
+  const syncRow = el('label', undefined, 'field');
+  const syncSelect = el('select');
+  for (const [value, label] of [['readOnly', 'Read-only (recommended)'], ['ask', 'Ask each time I unlock'], ['allow', 'Allow editing, with a warning']]) {
+    const option = el('option', label);
+    option.value = value;
+    syncSelect.append(option);
+  }
+  syncSelect.value = settings.syncFolders ?? 'readOnly';
+  syncRow.append(el('span', 'Items in sync folders (OneDrive, Dropbox and others)'), syncSelect);
+  const syncNote = el('p', 'A sync service gives each device its own copy. If 2 devices change an item before they sync, the changes can conflict. Read-only unlocks can’t conflict.', 'muted');
+  syncNote.id = 'sync-note';
+  syncSelect.setAttribute('aria-describedby', syncNote.id);
   const keepOriginal = checked('Keep the original after locking');
   keepOriginal.input.checked = settings.keepOriginal;
   // Always shown, on or off: it says what turning this on costs.
@@ -583,12 +742,12 @@ async function settings(content: HTMLElement) {
   feedback.setAttribute('aria-live', 'polite');
   preferences.append(timeout.row, el('p', settings.idleDefinition, 'muted'), sessionLock.row);
   if (!settings.sessionEventsSupported) preferences.append(el('p', 'Windows session lock detection is unavailable in this build.', 'muted'));
-  preferences.append(keepOriginal.row, disclaimer, save, feedback);
+  preferences.append(syncRow, syncNote, keepOriginal.row, disclaimer, save, feedback);
   preferences.onsubmit = async event => {
     event.preventDefault();
     save.disabled = true;
     try {
-      await request('updateSettings', { idleTimeoutSecs: timeout.input.valueAsNumber, lockOnSessionLock: sessionLock.input.checked, keepOriginal: keepOriginal.input.checked });
+      await request('updateSettings', { idleTimeoutSecs: timeout.input.valueAsNumber, lockOnSessionLock: sessionLock.input.checked, keepOriginal: keepOriginal.input.checked, syncFolders: syncSelect.value });
       feedback.replaceChildren(el('p', 'Settings saved.', 'status'));
     } catch (error) { feedback.replaceChildren(alert(error)); }
     finally { save.disabled = false; }
@@ -622,6 +781,8 @@ async function boot() {
   if (route.action === 'protect') return protect(route.path);
   if (route.action === 'protectFile') return protect(route.path, 'file');
   if (route.action === 'lock') return lock(route.path);
+  if (route.action === 'autoLock') return autoLock(route.path);
+  if (route.action === 'reminder') return reminderDialog(route.path);
   maintenance(route.path, route.action === 'restore');
 }
 

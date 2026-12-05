@@ -29,10 +29,17 @@ final class CountingChannels {
     private CountingChannels() {
     }
 
-    /** A file channel. {@code close()} runs {@link #implCloseChannel()} once at most. */
+    /**
+     * A file channel. {@code close()} runs {@link #implCloseChannel()} once at most. A channel
+     * that changed the file forces it to storage before it closes, so a file a program saved and
+     * closed is on storage, not only in a cache, by the time the mount reports nothing open and a
+     * lock can go ahead.
+     */
     static final class File extends FileChannel {
         private final FileChannel inner;
         private final OpenHandles.Ticket ticket;
+        /** Set by every call that can change the file. Read once, at close. */
+        private volatile boolean changed;
 
         File(FileChannel inner, OpenHandles.Ticket ticket) {
             this.inner = inner;
@@ -51,11 +58,13 @@ final class CountingChannels {
 
         @Override
         public int write(ByteBuffer src) throws IOException {
+            changed = true;
             return inner.write(src);
         }
 
         @Override
         public long write(ByteBuffer[] srcs, int offset, int length) throws IOException {
+            changed = true;
             return inner.write(srcs, offset, length);
         }
 
@@ -77,6 +86,7 @@ final class CountingChannels {
 
         @Override
         public FileChannel truncate(long size) throws IOException {
+            changed = true;
             inner.truncate(size);
             return this;
         }
@@ -93,6 +103,7 @@ final class CountingChannels {
 
         @Override
         public long transferFrom(ReadableByteChannel src, long position, long count) throws IOException {
+            changed = true;
             return inner.transferFrom(src, position, count);
         }
 
@@ -103,16 +114,19 @@ final class CountingChannels {
 
         @Override
         public int write(ByteBuffer src, long position) throws IOException {
+            changed = true;
             return inner.write(src, position);
         }
 
         @Override
         public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
+            changed |= mode != MapMode.READ_ONLY;
             return inner.map(mode, position, size);
         }
 
         @Override
         public MemorySegment map(MapMode mode, long offset, long size, Arena arena) throws IOException {
+            changed |= mode != MapMode.READ_ONLY;
             return inner.map(mode, offset, size, arena);
         }
 
@@ -129,7 +143,18 @@ final class CountingChannels {
         @Override
         protected void implCloseChannel() throws IOException {
             try {
+                IOException forceFailed = null;
+                if (changed) {
+                    try {
+                        inner.force(true);
+                    } catch (IOException e) {
+                        forceFailed = e;
+                    }
+                }
                 inner.close();
+                if (forceFailed != null) {
+                    throw forceFailed;
+                }
             } finally {
                 ticket.release();
             }

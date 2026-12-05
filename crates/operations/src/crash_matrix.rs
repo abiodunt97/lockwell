@@ -388,6 +388,8 @@ impl Fixture {
                     original,
                     display_stem: None,
                     acknowledged_quiescence: true,
+                    // Every interruption point runs with a reminder in the package too.
+                    reminder: Some("synthetic reminder".into()),
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -402,6 +404,7 @@ impl Fixture {
                     original,
                     display_stem: None,
                     acknowledged_quiescence: true,
+                    reminder: Some("synthetic reminder".into()),
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -439,6 +442,7 @@ impl Fixture {
                     old: old_password(),
                     new: new_password(),
                     confirmation: new_password(),
+                    reminder: None,
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -932,6 +936,7 @@ fn failed_abort_reports_recovery_required() {
             old: Secret::from_string("not the folder password".into()),
             new: new_password(),
             confirmation: new_password(),
+            reminder: None,
         },
         &mut NoProgress,
         &CancelToken::new(),
@@ -958,6 +963,7 @@ fn wrong_password_is_never_reported_as_damage() {
             old: wrong(),
             new: new_password(),
             confirmation: new_password(),
+            reminder: None,
         },
         &mut NoProgress,
         &CancelToken::new(),
@@ -1023,6 +1029,44 @@ fn wrong_password_is_never_reported_as_damage() {
     assert_eq!(error.code, ErrorCode::AuthFailedOrKeyMetadataInvalid, "{error}");
     fx.recover_all("change password with wrong passwords");
     assert_eq!(fx.assert_consistent(Workflow::ChangePassword, "change password"), EndState::Done);
+}
+
+#[test]
+fn a_half_written_maintenance_claim_doesnt_block_recovery() {
+    let fx = interrupted(Workflow::ChangePassword, "changePassword:after-acquire", Fault::Crash);
+    // The claim folder exists, but its record never reached storage.
+    let item = lockwell_descriptor::load(&fx.launcher()).unwrap();
+    let coordination = item.layout.coordination_dir.clone();
+    fs::remove_file(coordination.join("claim").join("claim.json")).unwrap();
+    assert!(matches!(
+        lockwell_coordinator::inspect(&coordination).unwrap(),
+        lockwell_coordinator::ClaimStatus::Incomplete
+    ));
+
+    // Nothing was changed yet, so recovery finishes and leaves the folder it can't prove is
+    // its own.
+    recover_with(&fx, RecoveryDecision::Automatic).unwrap();
+    assert!(crate::list_pending(&fx.ctx).unwrap().operations.is_empty());
+    // With no journal record left, the guided stale claim recovery can clear the folder.
+    let local = crate::stale_claim::LocalUse::default();
+    let report = crate::stale_claim::inspect_stale_claim(&fx.ctx, &fx.launcher(), &local).unwrap();
+    let request =
+        crate::stale_claim::ClearClaimRequest { launcher: fx.launcher(), observed: report.claim, confirmed: true };
+    assert!(crate::stale_claim::clear_stale_claim(&fx.ctx, request, &local).unwrap().cleared);
+    assert!(lockwell_coordinator::inspect(&coordination).unwrap().is_free());
+}
+
+#[test]
+fn a_committed_password_change_recovers_with_the_passwords_swapped() {
+    let fx = interrupted(Workflow::ChangePassword, "changePassword:after-committed", Fault::Crash);
+    let op = pending_op(&fx);
+    // The user types the new password as the current one and the old one as the new one.
+    let outcome =
+        recover_password_change(&fx.ctx, op, &new_password(), &old_password(), &mut NoProgress, &CancelToken::new())
+            .unwrap();
+    assert!(outcome.message.contains("entered as the current one is the new password"), "{}", outcome.message);
+    assert!(crate::list_pending(&fx.ctx).unwrap().operations.is_empty());
+    assert_eq!(fx.assert_consistent(Workflow::ChangePassword, "swapped passwords"), EndState::Done);
 }
 
 #[test]

@@ -157,7 +157,7 @@ Request: `{}`. Result:
 {"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.8.0","javaVersion":"25.0.5",
  "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,"exportTree":true,
                  "rewrap":true,"importFile":true,"exportFile":true,"metadata":true,"mountRoot":true,
-                 "mount":true,"mountProviders":["WinFsp"]}}
+                 "auditVault":true,"mountActivity":true,"mount":true,"mountProviders":["WinFsp"]}}
 ```
 
 `mount` is true only when at least one supported, local-only mount provider reports
@@ -165,7 +165,8 @@ itself available on this machine. `mountProviders` lists the available ones.
 
 `importFile`, `exportFile`, `metadata` (`writeMetadata` and `readMetadata`) and `mountRoot`
 (the `root` field of `mount`) were added for protected files without a new protocol version:
-they're new operations and a new optional field. A worker that doesn't report a flag doesn't
+they're new operations and a new optional field. `auditVault` (4.18) and `mountActivity`
+(4.17) were added the same way. A worker that doesn't report a flag doesn't
 have the feature, and the Rust client refuses it locally (section 6). A worker without
 `mountRoot` would refuse the unknown `root` field with `PROTOCOL`.
 
@@ -308,9 +309,13 @@ Request: `{"vaultDir": "...", "operationId": "<uuid>", "oldPassword": "...", "ne
   (cryptolib 2.2.0 keeps the original file version and scrypt cost, writes a fresh salt and
   always uses block size 8. The worker also checks that the old key verifies the vault
   config, so a key file from another vault can't be staged.)
-- Writes them to `masterkey.cryptomator.lockwell-new-<operationId>` with `CREATE_NEW` and
-  forces them to storage. A staged file that already exists for this operation gives
-  `DESTINATION_EXISTS` and is never overwritten.
+- Writes them to `masterkey.cryptomator.lockwell-new-<operationId>` and forces them to
+  storage. Every key file the worker writes (this one, the backup in 4.9 and the key file of
+  a new vault in 4.2) goes to `<name>.lockwell-tmp` first, is forced to storage, and is then
+  renamed to its name without replacing anything. A stop during the write leaves only the
+  temporary file, never a partly written key file, and the next write of that name removes
+  it. A staged file that already exists for this operation gives `DESTINATION_EXISTS` and is
+  never overwritten.
 - Reads that file back and checks that `newPassword` loads the same raw key.
 - Result: `{}`. The live key file is unchanged.
 
@@ -323,8 +328,9 @@ Request: `{"vaultDir": "...", "operationId": "...", "newPassword": "..."}`.
   succeeds if the backup exists and the live file accepts `newPassword` (the move already
   happened), else it gives `RECOVERY_REQUIRED`.
 - Copies the live `masterkey.cryptomator` to `masterkey.cryptomator.lockwell-old-<operationId>`
-  (`CREATE_NEW`, forced to storage). A backup that already exists is reused if it's
-  byte-identical to the live file. One that differs gives `RECOVERY_REQUIRED`.
+  (written as in 4.8: temporary file, forced, renamed without replacing). A backup that
+  already exists is reused if it's byte-identical to the live file. One that differs gives
+  `RECOVERY_REQUIRED`.
 - Moves the staged file over the live one with `ATOMIC_MOVE` and `REPLACE_EXISTING`.
   If the atomic move isn't supported: `UNSUPPORTED_FS`, nothing replaced.
   (Java correction: when `ATOMIC_MOVE` is given, `Files.move` ignores every other option, and
@@ -341,15 +347,20 @@ Request: `{"vaultDir": "...", "operationId": "...", "newPassword": "..."}`.
 `rewrapFinish {"vaultDir","operationId","newPassword","oldPassword"}`: checks that the
 live file accepts `newPassword` (`AUTH_FAILED_OR_KEY_METADATA_INVALID` otherwise) and
 rejects `oldPassword` (`VERIFICATION_FAILED` otherwise), then deletes the `lockwell-old-`
-backup and any leftover `lockwell-new-` file for this operation. Result:
-`{"oldPasswordRejected": true}`. The value is always true: a live file that still accepts the
-old password is an error, never `false`.
+backup and any leftover `lockwell-new-` file for this operation. It also deletes every
+other `masterkey.cryptomator.lockwell-old-<uuid>` and `-new-<uuid>` file (and their
+`.lockwell-tmp` files) that earlier, interrupted password changes left: each holds the same
+key wrapped with an older password, so it's never needed to read the vault, and it would
+still open it with that password. Only regular files with exactly those names are deleted.
+Result: `{"oldPasswordRejected": true}`. The value is always true: a live file that still
+accepts the old password is an error, never `false`.
 
-`rewrapAbort {"vaultDir","operationId"}`: with no `lockwell-new-` file for this operation it
-does nothing. Otherwise it deletes that file only if the live file is byte-identical to the
-`lockwell-old-` backup or no backup exists yet. If a backup exists and differs from the live
-file (the commit happened), it keeps the staged file and gives `RECOVERY_REQUIRED`. It never
-touches the live file and never deletes the backup. Result: `{}`.
+`rewrapAbort {"vaultDir","operationId"}`: if a `lockwell-old-` backup exists and differs
+from the live file (the commit happened), it changes nothing and gives `RECOVERY_REQUIRED`.
+Otherwise it deletes the `lockwell-new-` file, the backup (byte-identical to the live file,
+so nothing is lost) and their temporary files, whichever exist. It never touches the live
+file. Result: `{}`. Before 2026-12-05 the backup was kept, which left a second key file that
+opened with the same password for good.
 
 ### 4.11 `mount` and `unmount`
 
@@ -379,6 +390,26 @@ touches the live file and never deletes the backup. Result: `{}`.
   installed.
 - Result: `{"mountPoint": "...", "provider": "WinFsp"}` after the mount is ready.
 
+The mount is private to the current user (plan section 4.4, threat model T6):
+
+- WinFsp turns a FUSE file's owner, group and other permission bits into an access control
+  list for the owner, the owner's primary group and Everyone. fuse-nio-adapter reports `0555`
+  or more for every item of a vault on Windows, so without a mask every local account could
+  read and run the unlocked files through the volume's device path, even though only the
+  owner's session sees the drive letter (measured with WinFsp 2.2: Everyone had read and
+  execute). On Windows the worker therefore always passes `-oumask=0077` (`0277` for a
+  read-only mount, instead of WinFsp's own read-only switch, which uses a mask that lets
+  everyone read). Items then show as `0700` (`0500`).
+- After the mount is ready, the worker reads the access control list Windows reports for the
+  mount root. Its owner must be the current user, and no entry for any other account but
+  SYSTEM may allow reading, writing, running, deleting or changing anything. The baseline
+  WinFsp gives Everyone on every item (read attributes, the access list, extended attributes,
+  synchronize) is allowed: fuse-nio-adapter turns extended attributes off on Windows. If the
+  check fails, the worker unmounts again and answers `MOUNT_FAILED`. A provider without mount
+  flags can't be made private on Windows and also gives `MOUNT_FAILED`.
+- On macOS and Linux, a FUSE mount without `allow_other` is only reachable by the user who
+  mounted it, and the mount folder must be private (checked above).
+
 Nothing outside `root` can be reached through the mount. The counting view below is confined
 to the root folder (`CountingFileSystem` with a root):
 
@@ -390,19 +421,32 @@ to the root folder (`CountingFileSystem` with a root):
   when it follows one (`../.lockwell/item.json` from `content/` reaches the metadata), and the
   adapter opens files without `NOFOLLOW_LINKS`. cryptofs never follows a link in the middle of a
   path, so a link as a folder on the way fails as a missing folder.
-- New links can't be created, and the root folder can't be deleted, moved or replaced.
+- The root folder can't be deleted, moved or replaced.
 - The view hands cryptofs the normalised path it checked, so the check and the use always see
   the same path.
 
 Without `root` the view behaves as before: links in a vault made by another client are followed
 the way cryptofs follows them.
 
+On every mount, with or without `root`, new links (symbolic and hard) can't be created: the
+program gets access denied. Lockwell can't restore a vault that holds a link (remove
+protection stops with `PATH_UNSAFE`), so a package manager or version control tool on macOS
+or Linux that makes one gets an error then, instead of a vault that can't be turned back
+into a folder later.
+
+A file channel that changed its file forces it to storage before it closes. So a file a
+program saved and closed is on storage, not only in a cache, by the time the mount reports
+nothing open and a lock can go ahead.
+
 Java programs on a Windows mount: `java.nio.file.Files.move` without `ATOMIC_MOVE` compares the
 volume serial number and file index of source and target first and does nothing if they're
 equal. fuse-nio-adapter 7.0.1 reports no file index (every file has index 0), so such a move on
 the mount silently does nothing, measured with Temurin 25.0.5.1 and WinFsp 2.2. `ATOMIC_MOVE`
 calls `MoveFileEx` directly and works, as does every native rename (`MoveFileExW`, `ReplaceFileW`,
-Rust's `fs::rename`, editors). This affects whole-vault mounts the same way.
+Rust's `fs::rename`, editors). This affects whole-vault mounts the same way. jfuse 0.8.1, which
+fuse-nio-adapter is built on, has no way to report a file's inode number, so the worker can't
+fix it. The controller tells the user once, on the first unlock on a computer, and how to
+avoid it in JetBrains IDEs (turn off "safe write").
 
 `unmount {"handle"}`: graceful unmount only. Result:
 `{"status": "clean" | "openHandles" | "storageUnavailable" | "uncertain"}`. `clean` means
@@ -460,11 +504,61 @@ The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.0.1:
 - On macOS, `Mount.close()` force-unmounts when a graceful unmount hasn't succeeded yet, and
   the shared `close()` stops the FUSE loop whatever is open. The worker calls `close()` only
   after `unmount()` succeeded and never calls `unmountForced()`.
-- The upstream Linux FUSE provider has no read-only capability, so `readOnly: true` gives
-  `MOUNT_FAILED` there.
+- A read-only mount (`readOnly: true`) is enforced by the counting view itself: opening for
+  writing, creating, deleting, moving, copying to and setting attributes (also through an
+  attribute view) are refused with access denied, whatever the provider does. The
+  provider's own read-only switch is used only where it exists and isn't WinFsp's (which
+  uses a mask that lets everyone read, see above). The upstream Linux FUSE provider has none,
+  and read-only mounts work there through the view. On Windows a program's delete is
+  reported as done before the file system is asked (the deletion happens when the file
+  closes), so a refused delete looks successful to the program, but the file stays on the
+  drive and in the vault (measured on WinFsp 2.2). Writes, new files, new folders and
+  renames get access denied as usual.
 - FUSE-T is disabled by default. Its default mount flags select an SMB backend served
   through a local loopback server. The development override is the Java system property
   `lockwell.mount.allowFuseT`, which the Rust launcher leaves unset.
+
+### 4.17 `mountActivity`
+
+`mountActivity {"handle"}`: what is happening on the handle's mount. Result:
+`{"openHandles": 0, "idleMillis": 41250}`. `openHandles` counts what is open through the
+mount right now (as for `unmount` above). `idleMillis` is the time since a file or folder
+was last opened or closed through the mount, or since the mount started if nothing ever
+was, and 0 while anything is open: a program reading or writing through an open handle is
+activity too. A handle that isn't mounted gives `INVALID_SELECTION`.
+
+The controller's inactivity lock counts this as use of the item (plan section 6.4, "observed
+filesystem activity"). A program that keeps unsaved changes in memory and doesn't touch the
+drive isn't seen, so the controller warns before it locks.
+
+### 4.18 `auditVault`
+
+`auditVault {"handle"}`: checks that a listing of the vault shows every item its storage
+holds. Result: `{"listedItems": 9, "storedItems": 9, "hiddenItems": 0}`.
+
+cryptofs 2.8.0 leaves out of a listing, with only a log warning, every item it can't read: a
+name that doesn't decrypt, a folder whose `dir.c9r` is empty or damaged, a folder whose
+content folder is missing, a long name whose `name.c9s` is missing, and a content folder no
+item points to. Every check built on a listing (`listTree`, `exportTree`, the hashes) then
+agrees with a tree that lacks those items, and deleting the package after a restore would
+delete them for good. So the worker counts the storage itself:
+
+- Every `.c9r` or `.c9s` name in a content folder (`d/XX/YYYY...`) is 1 item, except the
+  folder ID backup `dirid.c9r`. The listing must show the same number of items (files,
+  folders and links).
+- Every content folder belongs to 1 listed folder, and 1 to the vault root, so there are
+  listed folders plus 1 of them.
+- A link in the storage counts as hidden too: cryptofs never makes one.
+
+`hiddenItems` is the sum of the differences. Only 0 means every item can be read and copied.
+Names without either suffix (`desktop.ini`, `.DS_Store`) aren't vault items and are ignored.
+Nothing is changed and no file content is read. A mounted handle gives `ITEM_BUSY`, a missing
+`d/` folder `PAYLOAD_MISSING`. The walk can be cancelled.
+
+The Rust workflows require `hiddenItems: 0` before they delete an original after a lock
+(every verifying listing) and before they delete a package after a restore (right before the
+package is moved aside, and again on the moved package). A restore that keeps the package
+doesn't require it: nothing is deleted, and every readable file is restored.
 
 ### 4.12 `cancel`
 
@@ -626,10 +720,21 @@ Error messages never repeat a path from an `entry` event. Vault paths and metada
 requests are `InnerStr` values, whose `Debug` output shows only their length, and the `Debug`
 output of a `readMetadata` result hides the document.
 
-The `VaultEngine` trait gives the 5 new methods (`mount_with_root`, `import_file`,
-`export_file`, `write_metadata`, `read_metadata`) default implementations, so engines and
-wrappers written before them still compile. The defaults fail closed with `INTERNAL` (only
-`mount_with_root` with no root is served, by `mount`). A wrapper must forward all 5.
+The `VaultEngine` trait gives the newer methods (`mount_with_root`, `import_file`,
+`export_file`, `write_metadata`, `read_metadata`, `audit_vault`, `mount_activity` and
+`has_exited`) default implementations, so engines and wrappers written before them still
+compile. The defaults fail closed with `INTERNAL` (only `mount_with_root` with no root is
+served, by `mount`), and `has_exited` says false. A wrapper must forward all of them.
+
+`has_exited` is true once the worker's process has exited. A lock that fails on Windows
+because the worker exited ends the session (a WinFsp drive ends with the process that served
+it) and keeps the claim for the guided stale claim recovery, because whether every write
+reached storage isn't known.
+
+Release builds ignore `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR` (`WorkerConfig::discover`)
+and only start the runtime and the worker installed next to the program. The worker receives
+every password, so a variable left in the environment, or set by another program, must never
+be able to swap it. Debug builds (tests, CI and the e2e harness) still read both.
 
 ## 7. Conformance tests
 

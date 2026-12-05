@@ -117,6 +117,34 @@ pub const WINDOWS_REFUSED_EXTENSIONS: &[&str] = &[
     "printerexport",
     "mcf",
     "rdp",
+    // Office documents that hold macros, and Office add-ins: opening one can run its code.
+    // A document without macros opens as before.
+    "docm",
+    "dotm",
+    "xlsm",
+    "xltm",
+    "xlam",
+    "xlsb",
+    "pptm",
+    "potm",
+    "ppam",
+    "ppsm",
+    "sldm",
+    // Access databases run their startup macros and code when opened.
+    "accdb",
+    "accde",
+    "accdr",
+    "accda",
+    "mdb",
+    "mde",
+    "mda",
+    "ade",
+    "adp",
+    // Disk images: opening one mounts it as a new drive, whose own files can then run.
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
 ];
 
 /// Programs that run the file they're given as code: script hosts, interpreters,
@@ -675,12 +703,28 @@ mod tests {
             "file.txt::$DATA",
             "a.Url",
             "x.appref-ms",
+            "budget.xlsm",
+            "letter.DOCM",
+            "deck.pptm",
+            "contacts.accdb",
+            "old.mdb",
+            "installer.iso",
+            "disk.vhdx",
         ] {
             assert!(windows_refuses_auto_open(name, None), "{name} must be refused");
         }
-        for name in
-            ["report.pdf", "notes.txt", "photo.JPG", "doc.docx", "exe", "archive.zip", "noext", ".hidden", "a.exe.txt"]
-        {
+        for name in [
+            "report.pdf",
+            "notes.txt",
+            "photo.JPG",
+            "doc.docx",
+            "sheet.xlsx",
+            "exe",
+            "archive.zip",
+            "noext",
+            ".hidden",
+            "a.exe.txt",
+        ] {
             assert!(!windows_refuses_auto_open(name, None), "{name} must be allowed");
         }
     }

@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use lockwell_coordinator::{self as coordination, ClaimIds, ClaimPurpose, ClaimStatus, TxnMarker};
-use lockwell_core::layout::{TXN_MARKER_FILE, launcher_file_name, retired_name, staging_dir_name, temp_name};
+use lockwell_core::layout::{
+    REMINDER_FILE, TXN_MARKER_FILE, launcher_file_name, retired_name, staging_dir_name, temp_name,
+};
 use lockwell_core::secret::validate_new_password;
 use lockwell_core::{
     CancelToken, EngineVaultId, ErrorCode, ItemKind, ItemState, LwError, LwResult, OperationId, OperationKind,
@@ -33,12 +35,27 @@ use crate::context::{OpContext, is_injected_crash};
 use crate::item_meta::{FileItem, content_path};
 use crate::journal::{JournalRecord, now_unix};
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
+use crate::reminder::{check_reminder, write_reminder};
 use crate::selection::{
     ProtectPreflight, check_directory_chain, exists, holds_no_data, preflight, preflight_file_with, require_absent,
     write_error,
 };
 use crate::tx::Tx;
-use crate::verify::{Expected, compare, expected_from_entries, expected_from_inventory};
+use crate::verify::{Expected, compare, expected_from_entries, expected_from_inventory, require_no_hidden_items};
+
+/// The files of a new package that nothing flushed while they were written: the records
+/// cryptofs keeps next to the encrypted files (`dir.c9r` folder IDs, `dirid.c9r` backups,
+/// `name.c9s` long names, `symlink.c9r` links), plus the vault's key and config files and
+/// the marker, which are flushed already and cost nothing to flush again.
+const VAULT_RECORDS: &[&str] = &[
+    "dir.c9r",
+    "dirid.c9r",
+    "name.c9s",
+    "symlink.c9r",
+    "masterkey.cryptomator",
+    "vault.cryptomator",
+    lockwell_core::layout::TXN_MARKER_FILE,
+];
 
 /// Folder in the data root that holds the claim of a conversion running in this parent.
 pub(crate) const CONVERSION_COORDINATION: &str = ".conversion";
@@ -63,6 +80,8 @@ pub struct ProtectRequest {
     /// The user confirmed that programs writing to the folder are closed and that backups
     /// and snapshots may still hold plaintext (plan 6.2 step 2). Required.
     pub acknowledged_quiescence: bool,
+    /// A password reminder to keep with the item ([`crate::reminder`]). Not encrypted.
+    pub reminder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +107,8 @@ pub struct ProtectFileRequest {
     /// The user confirmed that programs writing to the file are closed and that backups and
     /// snapshots may still hold plaintext. Required.
     pub acknowledged_quiescence: bool,
+    /// A password reminder to keep with the item ([`crate::reminder`]). Not encrypted.
+    pub reminder: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,9 +163,17 @@ pub fn protect_file(
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> LwResult<ProtectOutcome> {
-    let ProtectFileRequest { source, password, confirmation, original, display_stem, acknowledged_quiescence } =
-        request;
-    let request = ProtectRequest { source, password, confirmation, original, display_stem, acknowledged_quiescence };
+    let ProtectFileRequest {
+        source,
+        password,
+        confirmation,
+        original,
+        display_stem,
+        acknowledged_quiescence,
+        reminder,
+    } = request;
+    let request =
+        ProtectRequest { source, password, confirmation, original, display_stem, acknowledged_quiescence, reminder };
     convert(ctx, ItemKind::File, request, progress, cancel)
 }
 
@@ -163,6 +192,7 @@ fn convert(
     }
     validate_new_password(&request.password, &request.confirmation)
         .map_err(|e| LwError::new(ErrorCode::InvalidSelection, e.to_string()))?;
+    let reminder = check_reminder(request.reminder.as_deref(), &request.password)?;
     let _local_lock = ctx.journal.lock_conversion()?;
     report_phase(progress, ProgressPhase::Enumerating, 0, 0);
     let selection = select(ctx, kind, &request.source, request.display_stem.as_deref(), cancel)?;
@@ -211,6 +241,8 @@ fn convert(
         tx.set_marker_dir(Some(&staging.coordination_dir));
         tx.phase("staged")?;
         ctx.fault("protect:after-create-stage")?;
+        // Kept in the package next to the vault, so it moves with it when it's promoted.
+        write_reminder(&staging.staging_dir, reminder.as_deref(), op)?;
 
         let baseline = snapshot_original(kind, &selection.inventory, progress, cancel)?;
         let expected = expected_vault(&baseline, item.as_ref())?;
@@ -244,6 +276,14 @@ fn convert(
         let verified = read_vault(engine.as_mut(), &staging.vault_dir, &request.password, id, progress, cancel)?;
         compare(&expected, &expected_from_entries(&verified)?)?;
         verify_timestamps(&copied, &verified)?;
+        // The engine flushes every file it copies, but the vault's own small records
+        // (folder IDs and their backups, long names, links) are written without a flush. A
+        // power cut after the original is gone could leave one of them empty and cut off
+        // everything in that folder. So they, the vault's key and config files, the marker
+        // and every folder go to storage before the original is touched.
+        fsx::sync_tree(&staging.staging_dir, fsx::SyncScope::Named(VAULT_RECORDS))
+            .map_err(|error| write_error(ErrorCode::WriteOutcomeUnknown, "flushing the encrypted copy", &error))?;
+        ctx.fault("protect:after-flush")?;
 
         let current = scan_original(ctx, kind, &paths.source, cancel)?;
         if !diff_inventories(&selection.inventory, &current).is_empty() {
@@ -578,8 +618,13 @@ fn rollback(
         if marker.is_some() {
             require_marker(marker.as_ref(), record)?;
         } else {
-            let temp = staging.coordination_dir.join(temp_name(TXN_MARKER_FILE, record.operation_id));
-            if !holds_no_data(&staging.staging_dir, &[temp])? {
+            // The reminder isn't data the user could lose: it's a copy of what they typed.
+            let allowed = [
+                staging.coordination_dir.join(temp_name(TXN_MARKER_FILE, record.operation_id)),
+                staging.staging_dir.join(REMINDER_FILE),
+                staging.staging_dir.join(temp_name(REMINDER_FILE, record.operation_id)),
+            ];
+            if !holds_no_data(&staging.staging_dir, &allowed)? {
                 return Err(needs_recovery("the staging folder holds data but not this conversion's marker"));
             }
             unmarked_stage = true;
@@ -607,6 +652,16 @@ fn rollback(
         // folder that still has its marker or holds no data, and rollback can run again.
         if !unmarked_stage && exists(&staging.vault_dir)? {
             remove_app_owned_tree(&staging.vault_dir)?;
+        }
+        for reminder in [
+            staging.staging_dir.join(REMINDER_FILE),
+            staging.staging_dir.join(temp_name(REMINDER_FILE, record.operation_id)),
+        ] {
+            match fsx::remove_file_nofollow(&reminder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(write_error(ErrorCode::WriteOutcomeUnknown, "removing staging", &error)),
+            }
         }
         remove_app_owned_tree(&staging.staging_dir)?;
     }
@@ -697,6 +752,10 @@ pub(crate) fn authenticate(
     Ok(handle)
 }
 
+/// Authenticate, list the vault with hashes and close it. Also refuses a vault whose storage
+/// holds items the listing doesn't show ([`require_no_hidden_items`]), so a tree read here is
+/// the whole vault: every check that decides whether to delete an original or a package
+/// reads the vault this way.
 pub(crate) fn read_vault(
     engine: &mut dyn VaultEngine,
     dir: &Path,
@@ -705,9 +764,37 @@ pub(crate) fn read_vault(
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> LwResult<Vec<TreeEntry>> {
+    read_vault_with(engine, dir, password, id, true, progress, cancel)
+}
+
+/// [`read_vault`] without the hidden items check: what a listing shows, for a restore that
+/// keeps the package (nothing is deleted, so items that can't be read stay where they are).
+pub(crate) fn list_vault(
+    engine: &mut dyn VaultEngine,
+    dir: &Path,
+    password: &Secret,
+    id: EngineVaultId,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<Vec<TreeEntry>> {
+    read_vault_with(engine, dir, password, id, false, progress, cancel)
+}
+
+fn read_vault_with(
+    engine: &mut dyn VaultEngine,
+    dir: &Path,
+    password: &Secret,
+    id: EngineVaultId,
+    whole: bool,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<Vec<TreeEntry>> {
     let handle = authenticate(engine, dir, password, id)?;
     let mut entries = Vec::new();
-    let read = engine.list_tree(&handle, true, &mut |entry| entries.push(entry), progress, cancel);
+    let mut read = engine.list_tree(&handle, true, &mut |entry| entries.push(entry), progress, cancel).map(drop);
+    if whole && read.is_ok() {
+        read = require_no_hidden_items(engine, &handle, cancel);
+    }
     let closed = engine.close(handle);
     read?;
     closed?;
@@ -1071,6 +1158,7 @@ mod tests {
             original: OriginalPolicy::Delete,
             display_stem: None,
             acknowledged_quiescence: true,
+            reminder: None,
         };
         (ctx, faults, request)
     }
@@ -1199,6 +1287,7 @@ mod tests {
                 old: password(),
                 new: new_password(),
                 confirmation: new_password(),
+                reminder: None,
             },
             &mut progress,
             &cancel,
@@ -1258,6 +1347,7 @@ mod tests {
                 original: OriginalPolicy::Delete,
                 display_stem: Some("Document".into()),
                 acknowledged_quiescence: true,
+                reminder: None,
             },
             &mut NoProgress,
             &CancelToken::new(),
@@ -1303,6 +1393,7 @@ mod tests {
                 old: password(),
                 new: new_password(),
                 confirmation: new_password(),
+                reminder: None,
             },
             &mut NoProgress,
             &CancelToken::new(),
@@ -1348,6 +1439,7 @@ mod tests {
                 old: password(),
                 new: new_password(),
                 confirmation: new_password(),
+                reminder: None,
             },
             &mut progress,
             &cancel,

@@ -25,6 +25,7 @@ pub mod open;
 pub mod registry;
 pub mod session;
 pub mod storage;
+pub mod sync;
 
 #[cfg(all(test, windows))]
 mod test_support;
@@ -35,9 +36,10 @@ mod win;
 
 pub use appdirs::{AppDirs, HOME_OVERRIDE_ENV, ensure_private_dir};
 pub use assoc::{DOCUMENT_TYPES, DocumentType, RegistryData, RegistryValue};
-pub use identity::user_identity;
+pub use identity::{ADMINISTRATOR_REFUSAL, started_as_administrator, user_identity};
 pub use locations::{check_selectable, is_drive_root, is_system_location, is_system_location_with};
 pub use mount::{MountTargetSpec, allocate_mount_target, release_mount_target};
 pub use open::{check_openable_file, check_openable_folder, open_folder, open_with_default_app};
 pub use session::{NoSessionEvents, SessionEvent, SessionEventHandler, SessionEvents, platform_session_events};
 pub use storage::{StorageKind, storage_kind};
+pub use sync::{sync_note, sync_read_only_note, sync_service};

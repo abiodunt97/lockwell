@@ -297,6 +297,13 @@ pub(crate) fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Flush the regular file at `path` to storage without following a link. A read-only
+/// descriptor is enough for `fsync` and `F_FULLFSYNC`.
+pub(crate) fn sync_file_nofollow(path: &Path) -> io::Result<()> {
+    let file = open_read_nofollow(path)?;
+    sync_file(&file)
+}
+
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(path)?;
     match sync_file(&dir) {

@@ -25,6 +25,7 @@ pub mod journal;
 mod maintenance;
 pub mod protect;
 pub mod recovery;
+pub mod reminder;
 pub mod restore;
 pub mod rewrap;
 pub mod selection;
