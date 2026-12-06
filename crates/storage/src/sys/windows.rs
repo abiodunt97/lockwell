@@ -1150,6 +1150,11 @@ mod tests {
     /// itself, which cleanup gets past.
     #[test]
     fn delete_permission_comes_from_the_cleanup_open() {
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, RevertToSelf, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
         // Use the well-known Everyone SID on the disposable fixture. The runner's
         // environment variables don't identify the access token doing the open.
         const EVERYONE: &str = "*S-1-1-0";
@@ -1186,6 +1191,41 @@ mod tests {
             println!("SKIPPED: can't add deny entries here ({on_file:?} {on_folder:?})");
             return;
         }
+
+        // The cleanup open uses backup semantics so it can open directories too. An elevated
+        // test runner can have restore privileges that override the fixture's ACL. Disable
+        // privileges in this thread's token for these checks, leaving the process token alone.
+        struct RevertThreadToken;
+        impl Drop for RevertThreadToken {
+            fn drop(&mut self) {
+                // SAFETY: this guard is dropped on the thread that installed the token.
+                assert_ne!(unsafe { RevertToSelf() }, 0, "reverting the test token: {}", io::Error::last_os_error());
+            }
+        }
+        // SAFETY: impersonate the process itself on the calling thread only.
+        assert_ne!(
+            unsafe { ImpersonateSelf(SecurityImpersonation) },
+            0,
+            "creating the test token: {}",
+            io::Error::last_os_error()
+        );
+        let _revert = RevertThreadToken;
+        let mut token = std::ptr::null_mut();
+        // SAFETY: token is a valid output slot for the owned handle returned on success.
+        assert_ne!(
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token) },
+            0,
+            "opening the test token: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: OpenThreadToken succeeded, so token is a valid, owned handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        // SAFETY: the handle is live. Disabling all privileges takes no new state, and the
+        // optional previous-state buffer and size are omitted.
+        let disabled = unsafe {
+            AdjustTokenPrivileges(raw(&token), 1, std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_ne!(disabled, 0, "disabling privileges in the test token: {}", io::Error::last_os_error());
         let error = open_handle(&denied, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS)
             .expect_err("the fixture must refuse delete access");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
