@@ -291,7 +291,9 @@ fn read_tree(root: &Path) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
                 dirs.push(relative);
                 stack.push(path);
             } else {
-                files.insert(relative, std::fs::read(&path).unwrap());
+                let bytes =
+                    std::fs::read(&path).unwrap_or_else(|error| panic!("couldn't read {}: {error}", path.display()));
+                files.insert(relative, bytes);
             }
         }
     }
@@ -934,11 +936,11 @@ fn protect_inspect_open_change_password_and_restore_with_the_real_worker() {
     assert!(!Path::new(&launcher).exists(), "--delete-package removes the launcher");
 
     assert_eq!(home.run(&["pending"]).ok().stdout.trim(), "");
-    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
-    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
-
+    // Windows holds a byte-range lock on the endpoint lock file until the controller exits.
     home.run(&["shutdown"]).ok();
     assert_eq!(controller.exit_code(QUICK), Some(0));
+    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
+    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
 }
 
 #[test]
@@ -1092,10 +1094,10 @@ fn protect_file_open_lock_change_password_and_restore_with_the_real_worker() {
     }
     assert!(Path::new(&launcher).is_file(), "without --delete-package the package stays");
     assert_eq!(home.run(&["pending"]).ok().stdout.trim(), "");
-    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
-    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
     home.run(&["shutdown"]).ok();
     assert_eq!(controller.exit_code(QUICK), Some(0));
+    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
+    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
 }
 
 #[cfg(debug_assertions)]
