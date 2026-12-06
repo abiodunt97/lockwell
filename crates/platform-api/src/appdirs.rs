@@ -183,11 +183,19 @@ fn xdg_layout(state_base: &Path, runtime_base: &Path) -> AppDirs {
 /// * Unix: the final directory is created with mode `0700`, then opened with `O_NOFOLLOW |
 ///   O_DIRECTORY`. A symlink fails with `PATH_UNSAFE`. Through that handle the owner must be
 ///   the effective user (else `PATH_UNSAFE`) and the mode is set to exactly `0700`.
+/// * macOS also: an extended ACL is removed through the same handle. An "allow" entry
+///   there overrides mode `0700`, and a folder made below one with an inheritable entry
+///   (anywhere `LOCKWELL_HOME` points) gets one. The unlocked views are mounted with
+///   `noowners`, so these folders are what keeps them private. `PATH_UNSAFE` when the ACL
+///   can't be removed.
 /// * Windows: the directory is created and then read without following links. A junction,
 ///   symbolic link or other reparse point fails with `PATH_UNSAFE`. Through a no-follow
-///   handle it then gets a protected ACL that allows only the current user and SYSTEM, so
-///   it stays private even when `LOCKWELL_HOME` points below a folder other users can
-///   read. A volume without ACLs (FAT, exFAT) fails with `PERMISSION_DENIED`.
+///   handle its owner must be the current user (or SYSTEM or the Administrators group,
+///   which can change it anyway), else `PATH_UNSAFE`: another user who made the folder
+///   first could give itself access again later. It then gets a protected ACL that allows
+///   only the current user and SYSTEM, so it stays private even when `LOCKWELL_HOME` points
+///   below a folder other users can read. A volume without ACLs (FAT, exFAT) fails with
+///   `PERMISSION_DENIED`.
 ///
 /// Parents are created with default permissions and may be links (for example a home
 /// folder on another volume). Only the final component is checked.
@@ -259,7 +267,98 @@ fn verify_private(path: &Path) -> LwResult<()> {
             return Err(LwError::new(ErrorCode::PermissionDenied, "private directory mode couldn't be set to 0700"));
         }
     }
+    #[cfg(target_os = "macos")]
+    remove_extended_acl(&dir)?;
     Ok(())
+}
+
+/// macOS: remove the extended ACL of the open private directory, if it has one.
+#[cfg(target_os = "macos")]
+fn remove_extended_acl(dir: &std::fs::File) -> LwResult<()> {
+    use std::os::fd::AsRawFd;
+    let read_failed =
+        |e: std::io::Error| LwError::from_io(ErrorCode::PermissionDenied, "read private directory ACL", &e);
+    let fd = dir.as_raw_fd();
+    if !macos_acl::has_entries(fd).map_err(read_failed)? {
+        return Ok(());
+    }
+    macos_acl::clear(fd)
+        .map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "remove private directory ACL", &e))?;
+    if macos_acl::has_entries(fd).map_err(read_failed)? {
+        return Err(LwError::new(
+            ErrorCode::PathUnsafe,
+            "private directory keeps an access control list that gives other accounts access",
+        ));
+    }
+    Ok(())
+}
+
+/// The macOS ACL calls Lockwell needs, from `<sys/acl.h>` in the system library. The `libc`
+/// crate doesn't declare them.
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::{c_int, c_void};
+    use std::io;
+
+    type Acl = *mut c_void;
+    type AclEntry = *mut c_void;
+    /// `ACL_TYPE_EXTENDED`: macOS's own ACL type (`acl_type_t` is a C enum).
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    /// `ACL_FIRST_ENTRY` (`acl_entry_id_t`).
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> Acl;
+        fn acl_set_fd_np(fd: c_int, acl: Acl, acl_type: c_int) -> c_int;
+        fn acl_init(count: c_int) -> Acl;
+        fn acl_free(obj: *mut c_void) -> c_int;
+        fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
+    }
+
+    /// True when the open file `fd` has an extended ACL with at least 1 entry. A file system
+    /// without ACLs has none.
+    pub(super) fn has_entries(fd: c_int) -> io::Result<bool> {
+        // SAFETY: `fd` is an open descriptor. The result is null or an ACL freed below.
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+                _ => Err(e),
+            };
+        }
+        let mut entry: AclEntry = std::ptr::null_mut();
+        // SAFETY: `acl` is a valid ACL and `entry` is a writable entry pointer.
+        let found = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+        // SAFETY: `acl` came from acl_get_fd_np and is freed exactly once.
+        unsafe { acl_free(acl) };
+        Ok(found)
+    }
+
+    /// Replace the extended ACL of the open file `fd` with an empty one.
+    pub(super) fn clear(fd: c_int) -> io::Result<()> {
+        // SAFETY: acl_init allocates an empty ACL, freed below.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is an open descriptor and `empty` a valid ACL.
+        let failed = unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) } != 0;
+        let err = failed.then(io::Error::last_os_error);
+        // SAFETY: `empty` came from acl_init and is freed exactly once.
+        unsafe { acl_free(empty) };
+        err.map_or(Ok(()), Err)
+    }
+}
+
+/// True when a private directory owned by `owner` (a SID as text) is safe for `user`: the
+/// user, or SYSTEM or the Administrators group, which can change any folder anyway. Any
+/// other owner could give itself access again later, whatever ACL Lockwell sets.
+#[cfg(any(windows, test))]
+pub(crate) fn owner_may_hold_private_dir(owner: &str, user: &str) -> bool {
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    owner.eq_ignore_ascii_case(user) || owner == SYSTEM || owner == ADMINISTRATORS
 }
 
 #[cfg(windows)]
@@ -404,6 +503,51 @@ mod tests {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&open, &link).unwrap();
         assert_eq!(ensure_private_dir(&link).unwrap_err().code, ErrorCode::PathUnsafe);
+    }
+
+    /// macOS: a folder made below one with an inheritable "allow" entry gets that entry,
+    /// which overrides mode 0700. The private folders must not keep it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_private_dir_removes_an_inherited_acl_on_macos() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let out = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list,search,add_file,file_inherit,directory_inherit"])
+            .arg(&shared)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let has_acl = |dir: &Path| macos_acl::has_entries(std::fs::File::open(dir).unwrap().as_raw_fd()).unwrap();
+        // A folder that already inherited it, and fresh ones below it.
+        let existing = shared.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        assert!(has_acl(&existing), "the test needs an inherited entry to start with");
+        let dirs = AppDirs::under_base(&shared.join("lw")).unwrap();
+        ensure_private_dir(&existing).unwrap();
+        dirs.ensure_all().unwrap();
+        for dir in std::iter::once(existing.as_path()).chain(dirs.private_dirs()) {
+            assert!(!has_acl(dir), "{} kept its ACL", dir.display());
+        }
+        // A session folder made later inherits nothing either.
+        let session = dirs.mount_root.join("session");
+        std::fs::create_dir(&session).unwrap();
+        assert!(!has_acl(&session));
+        assert!(has_acl(&shared), "the folder above isn't Lockwell's and is left alone");
+    }
+
+    #[test]
+    fn private_dir_owners() {
+        let me = "S-1-5-21-1-2-3-1001";
+        assert!(owner_may_hold_private_dir(me, me));
+        assert!(owner_may_hold_private_dir("s-1-5-21-1-2-3-1001", me));
+        assert!(owner_may_hold_private_dir("S-1-5-18", me), "SYSTEM");
+        assert!(owner_may_hold_private_dir("S-1-5-32-544", me), "Administrators");
+        assert!(!owner_may_hold_private_dir("S-1-5-21-1-2-3-1002", me), "another user");
+        assert!(!owner_may_hold_private_dir("S-1-5-32-545", me), "Users");
+        assert!(!owner_may_hold_private_dir("S-1-1-0", me), "Everyone");
     }
 
     #[cfg(windows)]

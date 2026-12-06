@@ -11,6 +11,11 @@
     "allow-choose-folder",
     "allow-choose-file",
     "allow-diagnostics",
-    "allow-show-locked"
+    "allow-show-locked",
+    "allow-touch-id-state",
+    "allow-unlock-with-touch-id",
+    "allow-macfuse-status",
+    "allow-install-macfuse",
+    "allow-open-macfuse-settings"
   ]
 }

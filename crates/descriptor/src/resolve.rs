@@ -168,8 +168,10 @@ pub(crate) fn read_error(path: &Path, err: &io::Error) -> ReadFailure {
 /// `INVALID_DESCRIPTOR` or `PAYLOAD_MISSING`.
 ///
 /// The launcher's parent directory itself isn't checked for links, because a user's own
-/// path may legitimately pass through one (for example `/tmp` on macOS). Unix mount points
-/// inside the package aren't detected (creating one needs administrator rights).
+/// path may legitimately pass through one (for example `/tmp` on macOS). A Unix mount point
+/// inside the package isn't detected here, though any user can mount a disk image, sshfs or
+/// rclone without administrator rights. Every walk that deletes refuses one instead: the
+/// storage crate's scan and removal never enter a folder on another device or mount.
 pub fn load(path: &Path) -> LwResult<ResolvedPackage> {
     let (launcher, descriptor) = read_launcher(path)?;
     let layout = PackageLayout::new(&launcher.parent, descriptor.package_id);

@@ -89,7 +89,8 @@ class WorkerEndToEndIT {
             assertTrue(((String) r.result().get("javaVersion")).startsWith("25"));
             @SuppressWarnings("unchecked")
             Map<String, Object> caps = (Map<String, Object>) r.result().get("capabilities");
-            for (String cap : List.of("initialize", "authenticate", "importTree", "listTree", "exportTree", "rewrap")) {
+            for (String cap : List.of("initialize", "authenticate", "importTree", "listTree", "exportTree", "rewrap", "auditVault",
+                    "mountActivity", "failedWrites")) {
                 assertEquals(true, caps.get(cap), cap);
             }
             List<?> providers = (List<?>) caps.get("mountProviders");
@@ -324,6 +325,11 @@ class WorkerEndToEndIT {
         // Two names that differ only in Unicode form collide in the vault.
         Files.writeString(source.resolve("\u00e9.txt"), "nfc");
         Files.writeString(source.resolve("e\u0301.txt"), "nfd");
+        // APFS treats both forms as 1 name, so the second write replaced the first and there's
+        // no collision to refuse.
+        try (var names = Files.list(source)) {
+            assumeTrue(names.count() == 2, "this file system stores both Unicode forms as 1 name");
+        }
         Path vault = tmp.resolve("vault");
         try (WorkerProcess w = start()) {
             initialize(w, vault, PASSWORD);
@@ -589,12 +595,17 @@ class WorkerEndToEndIT {
             assumeTrue(Boolean.FALSE.equals(caps.get("mount")), "a mount provider is installed here");
             initialize(w, vault, PASSWORD);
             String handle = authenticate(w, vault, PASSWORD);
-            assertError(w.call("mount", f("handle", handle, "mountPoint", "V:\\", "readOnly", false, "volumeName", "Personal")),
+            // A drive letter on Windows, an absolute folder on macOS and Linux. Either passes the
+            // path check, so the missing provider is what's refused.
+            String mountPoint = MountProviders.Os.current() == MountProviders.Os.WINDOWS
+                    ? "V:\\"
+                    : tmp.resolve("mnt").toAbsolutePath().toString();
+            assertError(w.call("mount", f("handle", handle, "mountPoint", mountPoint, "readOnly", false, "volumeName", "Personal")),
                     "DEPENDENCY_MISSING");
-            assertError(w.call("mount", f("handle", handle, "mountPoint", "V:\\", "volumeName", "a,allow_other")), "PROTOCOL");
+            assertError(w.call("mount", f("handle", handle, "mountPoint", mountPoint, "volumeName", "a,allow_other")), "PROTOCOL");
             WorkerProcess.Response unmount = w.call("unmount", f("handle", handle));
             assertTrue(unmount.ok());
-            assertEquals("clean", unmount.result().get("status"));
+            assertEquals(Map.of("status", "clean", "mounted", false, "failedWrites", 0L), unmount.result());
         }
     }
 

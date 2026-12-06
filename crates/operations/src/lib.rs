@@ -38,9 +38,13 @@ pub use context::{
     EngineFactory, FaultInjector, NoFaults, OpContext, PlatformHooks, RealPlatform, WorkerEngineFactory,
 };
 pub use journal::{Journal, JournalRecord};
+/// The text of scan warnings for people, with dropped metadata grouped per kind.
+pub use lockwell_storage::describe_warnings;
 pub use recovery::{
     PendingOperation, PendingReport, RecoveryDecision, RecoveryOutcome, UnreadableRecord, list_pending, recover,
 };
 pub use stale_claim::{
-    ClaimReport, ClearClaimRequest, ClearedClaim, LocalSession, LocalUse, clear_stale_claim, inspect_stale_claim,
+    ClaimReport, ClearClaimRequest, ClearConversionClaimRequest, ClearedClaim, ClearedConversionClaim,
+    ConversionClaimReport, LocalSession, LocalUse, clear_stale_claim, clear_stale_conversion_claim,
+    inspect_conversion_claim, inspect_stale_claim,
 };

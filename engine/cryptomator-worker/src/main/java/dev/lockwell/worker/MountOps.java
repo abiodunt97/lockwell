@@ -117,30 +117,29 @@ final class MountOps {
         checkMountPoint(mountPoint, caps, MountProviders.Os.current());
         Mount mount;
         // The view enforces read-only itself, also where the provider can't.
-        CountingFileSystem view = new CountingFileSystem(session.fs, rootPath, readOnly);
+        CountingFileSystem view = new CountingFileSystem(session.fs, rootPath, readOnly, session.failedWrites);
         boolean windows = selected.allowed().os() == MountProviders.Os.WINDOWS;
+        boolean linux = selected.allowed().os() == MountProviders.Os.LINUX;
+        boolean macFuse = "macFUSE".equals(selected.allowed().protocolName());
         if (windows && !caps.contains(MountCapability.MOUNT_FLAGS)) {
             throw new WorkerException(ErrorCode.MOUNT_FAILED, "the mount provider can't make the drive private");
         }
+        boolean fskit = macFuse && MountProviders.macFuseUsesFskit(System.getProperty("os.version"));
         try {
-            MountBuilder builder = service.forFileSystem(view.getPath(rootPath == null ? "/" : rootPath.toString()));
-            if (caps.contains(MountCapability.MOUNT_FLAGS)) {
-                String flags = MountProviders.sanitizeFlags(service.getDefaultMountFlags());
-                if (windows) {
-                    flags = MountProviders.withUmask(flags, readOnly ? MountPrivacy.READ_ONLY_UMASK : MountPrivacy.UMASK);
-                }
-                builder.setMountFlags(flags);
+            Path viewRoot = view.getPath(rootPath == null ? "/" : rootPath.toString());
+            if (macFuse) {
+                // MacFuseMount serves fuse-nio-adapter's file system with Lockwell's flush and what
+                // FSKit needs on top (see FskitAdapter), through FSKit or the kernel extension.
+                mount = MacFuseMount.mount(viewRoot, mountPoint, macFuseFlags(service.getDefaultMountFlags(), fskit), readOnly,
+                        volumeName);
+            } else if (linux) {
+                // fuse-nio-adapter's own Linux mount, with a flush and a rename that refuses
+                // flags on top (see LinuxFuseAdapter).
+                mount = LinuxFuseMount.mount(viewRoot, mountPoint, MountProviders.sanitizeFlags(service.getDefaultMountFlags()),
+                        readOnly);
+            } else {
+                mount = mountWithProvider(service, caps, viewRoot, mountPoint, readOnly, volumeName, windows);
             }
-            builder.setMountpoint(mountPoint);
-            // WinFsp's own read-only switch replaces the mask with one that lets everyone
-            // read, so on Windows the private read-only mask above does the job instead.
-            if (readOnly && !windows && caps.contains(MountCapability.READ_ONLY)) {
-                builder.setReadOnly(true);
-            }
-            if (volumeName.isPresent() && caps.contains(MountCapability.VOLUME_NAME)) {
-                builder.setVolumeName(volumeName.get());
-            }
-            mount = builder.mount();
         } catch (MountFailedException e) {
             LOG.warn("Mount failed with provider {}", selected.allowed().protocolName());
             throw new WorkerException(ErrorCode.MOUNT_FAILED, "mount failed");
@@ -148,9 +147,50 @@ final class MountOps {
             LOG.warn("Mount failed with provider {} ({})", selected.allowed().protocolName(), e.getClass().getSimpleName());
             throw new WorkerException(ErrorCode.MOUNT_FAILED, "mount failed");
         }
+        return finishMount(session, mount, selected, mountPoint, view, windows);
+    }
+
+    /**
+     * The mount flags of a macFUSE mount: the provider's defaults without options that would
+     * expose the mount, owner-only permissions on every item, and with {@code fskit} the FSKit
+     * backend. FSKit doesn't check the mounting user by itself, so there the mask is what keeps
+     * other users out. The kernel extension checks the user, and the mask is a second line.
+     */
+    static String macFuseFlags(String defaultFlags, boolean fskit) {
+        String flags = MountProviders.withUmask(MountProviders.sanitizeFlags(defaultFlags), MountPrivacy.UMASK);
+        return fskit ? MountProviders.withBackend(flags, "fskit") : flags;
+    }
+
+    /** The provider's own mount builder, for WinFsp and an opted-in FUSE-T. */
+    private static Mount mountWithProvider(MountService service, Set<MountCapability> caps, Path viewRoot, Path mountPoint,
+                                           boolean readOnly, Optional<String> volumeName, boolean windows)
+            throws MountFailedException {
+        MountBuilder builder = service.forFileSystem(viewRoot);
+        if (caps.contains(MountCapability.MOUNT_FLAGS)) {
+            String flags = MountProviders.sanitizeFlags(service.getDefaultMountFlags());
+            if (windows) {
+                flags = MountProviders.withUmask(flags, readOnly ? MountPrivacy.READ_ONLY_UMASK : MountPrivacy.UMASK);
+            }
+            builder.setMountFlags(flags);
+        }
+        builder.setMountpoint(mountPoint);
+        // WinFsp's own read-only switch replaces the mask with one that lets everyone
+        // read, so on Windows the private read-only mask above does the job instead.
+        if (readOnly && !windows && caps.contains(MountCapability.READ_ONLY)) {
+            builder.setReadOnly(true);
+        }
+        if (volumeName.isPresent() && caps.contains(MountCapability.VOLUME_NAME)) {
+            builder.setVolumeName(volumeName.get());
+        }
+        return builder.mount();
+    }
+
+    private static Map<String, Object> finishMount(Session session, Mount mount, MountProviders.Selected selected, Path mountPoint,
+                                                   CountingFileSystem view, boolean windows) throws WorkerException {
         session.mount = mount;
         session.provider = selected.allowed().protocolName();
         session.mountPoint = mountPoint;
+        session.mountReadOnly = view.refusesChanges();
         session.openHandles = view.handles();
         if (windows) {
             String problem = MountPrivacy.problem(mountPoint);
@@ -221,8 +261,9 @@ final class MountOps {
 
     /**
      * {@code mountActivity} (protocol section 4.17): how many files and folders are open through
-     * the mount right now, and how long nothing was opened or closed through it (0 while
-     * something is open). {@link ErrorCode#INVALID_SELECTION} when the handle isn't mounted.
+     * the mount right now, how long nothing was opened or closed through it (0 while something is
+     * open), and how many files' changes failed to reach storage so far.
+     * {@link ErrorCode#INVALID_SELECTION} when the handle isn't mounted.
      */
     static Map<String, Object> activity(Session session) throws WorkerException {
         OpenHandles handles = session.openHandles;
@@ -232,6 +273,19 @@ final class MountOps {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("openHandles", (long) handles.count());
         result.put("idleMillis", handles.idleMillis());
+        result.put("failedWrites", session.failedWrites.count());
+        return result;
+    }
+
+    /**
+     * The {@code unmount} result (protocol section 4.11): the status, whether the mount is still
+     * there, and how many files' changes failed to reach storage through the handle's mounts.
+     */
+    static Map<String, Object> unmountResult(Session session, UnmountStatus status) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", status.wire);
+        result.put("mounted", session.isMounted());
+        result.put("failedWrites", session.failedWrites.count());
         return result;
     }
 
@@ -245,20 +299,39 @@ final class MountOps {
      * be free: nothing open through the mount, and the provider's own graceful unmount not
      * refusing as busy (a running operation, unsaved changes, or on Linux and macOS a busy
      * mount). Answers {@code openHandles} if it isn't free by then, and the mount stays as it
-     * is. While a file is open the provider isn't asked at all. On success the mount resources
-     * are released and the session is no longer mounted. On any other answer the mount stays in
-     * place.
+     * is. While a file is open the provider isn't asked at all. Once the provider unmounted, the
+     * mount resources are released and the session is no longer mounted, and on macOS and Linux
+     * the vault's volume is synced ({@link VolumeSync}) before the answer is {@code clean}.
+     *
+     * <p>A volume that went away without Lockwell (ejected in the file manager,
+     * {@code diskutil unmount}, {@code fusermount3 -u}) isn't waited for: its open files can't
+     * close any more. It's {@code clean} when the mount was read-only, or when nothing was open,
+     * no save had failed and the volume sync works. Otherwise it's {@code uncertain}.
+     *
+     * <p>{@code uncertain} with the mount gone (releasing the mount failed, an ejected volume
+     * that may have lost a change, the FUSE loop didn't stop in time, or the sync failed) sticks
+     * to the session: every later unmount answers {@code uncertain} too, never {@code clean}. On
+     * any other answer the mount stays in place.
      */
     static UnmountStatus unmount(Session session, long waitMillis) {
         Mount mount = session.mount;
         if (mount == null) {
-            return UnmountStatus.CLEAN;
+            return session.writeStateUnknown ? UnmountStatus.UNCERTAIN : UnmountStatus.CLEAN;
         }
+        // A volume that went away without Lockwell can't have its open files closed any more:
+        // a program's close never reaches the worker. Waiting for them would never end.
+        LockwellFuseMount fuse = mount instanceof LockwellFuseMount own ? own : null;
+        boolean gone = fuse != null && !fuse.stillMounted();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitMillis));
+        int openAtDetach;
         while (true) {
-            if (!awaitNoOpenHandles(session.openHandles, deadline)) {
-                return UnmountStatus.OPEN_HANDLES;
+            if (!gone && !awaitNoOpenHandles(session.openHandles, deadline)) {
+                gone = fuse != null && !fuse.stillMounted();
+                if (!gone) {
+                    return UnmountStatus.OPEN_HANDLES;
+                }
             }
+            openAtDetach = session.openHandles == null ? 0 : session.openHandles.count();
             try {
                 mount.unmount();
                 break;
@@ -280,6 +353,7 @@ final class MountOps {
             }
         }
         // Graceful unmount succeeded. close() now only releases the FUSE loop and open file handles.
+        boolean hadOpenHandles = openAtDetach > 0 || session.openHandles != null && session.openHandles.count() > 0;
         UnmountStatus status = UnmountStatus.CLEAN;
         try {
             mount.close();
@@ -287,10 +361,30 @@ final class MountOps {
             LOG.warn("Releasing mount resources failed ({})", e.getClass().getSimpleName());
             status = UnmountStatus.UNCERTAIN;
         }
+        boolean readOnly = session.mountReadOnly;
+        if (fuse != null) {
+            if (fuse.writeStateUnknown()) {
+                status = UnmountStatus.UNCERTAIN;
+            } else if ((gone || fuse.vanished()) && !readOnly && (hadOpenHandles || session.failedWrites.count() > 0)) {
+                // Ejected while a program had a file open, or after a save failed: a change may
+                // not have reached the worker. Ejected with nothing open and nothing failed, a
+                // read-write mount is clean once the volume sync below works, and a read-only
+                // mount is clean as it is: it can't have lost anything.
+                LOG.warn("The volume was ejected while something on it may not have been saved");
+                status = UnmountStatus.UNCERTAIN;
+            }
+        }
         session.mount = null;
         session.mountPoint = null;
         session.provider = null;
         session.openHandles = null;
+        session.mountReadOnly = false;
+        if (status == UnmountStatus.CLEAN && !readOnly && !VolumeSync.sync(session.vaultDir)) {
+            status = UnmountStatus.UNCERTAIN;
+        }
+        if (status != UnmountStatus.CLEAN) {
+            session.writeStateUnknown = true;
+        }
         return status;
     }
 
@@ -332,7 +426,7 @@ final class MountOps {
 
     /**
      * The output of a failed unmount command, if {@code t} carries one. On Linux and macOS,
-     * fuse-nio-adapter 7.0.1 runs {@code fusermount3 -u} or {@code umount} and throws a
+     * fuse-nio-adapter 7.1.0 runs {@code fusermount3 -u} or {@code umount} and throws a
      * package-private {@code ProcessHelper.CommandFailedException} whose message only says the
      * command failed. The reason ("Device or resource busy", "Resource busy") is in its private
      * {@code stderr} field, so without it a mount with open files would look uncertain instead

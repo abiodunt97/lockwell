@@ -46,10 +46,18 @@ for the `lockwell` command-line tool. The user guide is the [README](../README.m
 - `open` needs a mount driver (WinFsp on Windows). Without one it reports
   `DEPENDENCY_MISSING`. Real mounting has only been tested on Windows 11 with WinFsp 2.2,
   on a local disk.
+- macOS and Linux (2026-12-05): the full Rust suite with the real worker, the worker's own
+  tests, clippy and fmt pass on macOS 26 (Apple Silicon, no mount driver) and on Ubuntu 24.04
+  (arm64, in a container with FUSE 3 and no locale set). On Linux that includes real FUSE
+  mounts, and a run of the CLI that checks mount privacy (another account and root are
+  refused) and the recovery after a killed worker. On macOS the app bundle opens a
+  double-clicked `.lwfolder` in its unlock prompt, and with macFUSE 5.5 (FSKit) the real
+  mount tests pass and a round trip of creating, editing, copying, renaming and deleting
+  files through an unlocked item works.
 - Not tested yet: SMB shares and a second device, reboots, a full disk, denied writes,
-  real Explorer activation and default apps, and macOS and Linux runs (the Unix code is
-  compile-checked only).
-- OS session-lock events, macOS and Linux mounting, and NAS validation are open.
+  real Explorer and Nautilus activation and default apps, and mount privacy on macOS with a
+  second account.
+- OS session-lock events and NAS validation are open.
 - Open items found in testing (details in [docs/limitations.md](limitations.md)):
   - Restore doesn't bring back the read-only state of a file. The vault can't keep it
     safely, so protecting a folder now warns about every read-only file instead.
@@ -62,7 +70,7 @@ for the `lockwell` command-line tool. The user guide is the [README](../README.m
   - On macOS SMB, protection may be refused when the server doesn't support a no-replace
     rename (`renamex_np` with `RENAME_EXCL`). That fails closed. Not tested on a real share.
   - On a Lockwell drive, a Java program's `Files.move` with `REPLACE_EXISTING` does
-    nothing and reports success, because the mount layer (fuse-nio-adapter 7.0.1) gives
+    nothing and reports success, because the mount layer (fuse-nio-adapter 7.1.0) gives
     every file the same file index. Native renames, as most programs use, work.
   - 2 controllers (2 Windows users, or 2 `LOCKWELL_HOME` values) can pick the same free
     drive letter at the same moment. The second unlock then fails and keeps its claim,
@@ -123,8 +131,8 @@ Layout from plan section 12. Rows marked planned have no code yet.
 | `README.md`, `NOTICE.md` | User guide and third-party notices | |
 | `docs/developers.md` | This file | |
 | `docs/` | Architecture, threat model, package format, recovery runbook, limitations, error codes, ADRs, developer setup | Draft |
-| `apps/launcher/` | `lockwell` binary and cold-start controller client | Windows development CLI |
-| `apps/desktop/` | Tauri 2 Windows desktop client and TypeScript UI | Windows development build |
+| `apps/launcher/` | `lockwell` binary and cold-start controller client | Development CLI for Windows, macOS and Linux |
+| `apps/desktop/` | Tauri 2 desktop client and TypeScript UI | Development build for Windows, macOS and Linux |
 | `crates/core/` | Domain types, state machine, errors, secrets, layout | First version done |
 | `crates/operations/` | Durable workflows and reconciliation | Protect, unlock and lock, password change, restore and recovery for folders and single files |
 | `crates/descriptor/` | Launcher schema and safe path resolution | WP1 |
@@ -134,8 +142,10 @@ Layout from plan section 12. Rows marked planned have no code yet.
 | `crates/platform-api/` | App directories, mount paths, OS events, opening the file manager | WP1 |
 | `crates/controller/` | IPC, session supervisor, catalogue | WP1 and later |
 | `engine/cryptomator-worker/` | Java worker around upstream Cryptomator libraries | WP1. AGPLv3 libraries, shipped under Lockwell's AGPL-3.0-or-later |
-| `native/windows-shell/`, `native/macos-finder/`, `native/linux-nautilus/` | File manager integrations | Planned |
-| `packaging/windows/`, `packaging/macos/`, `packaging/linux/` | Installers and signing | Linux desktop entry and MIME file, macOS plist fragment and Windows notes (runtime install path, shell registration) exist. Installers and signing planned |
+| `native/macos-touchid/` | Touch ID unlock helper: Secure Enclave sealing and the Touch ID prompt | Built by `scripts/bundle-macos.sh`. Opt-in (ADR-005). The prompt is tested by hand |
+| `native/macos-finder/` | Finder Sync extension: Finder's right-click entries | Built by `scripts/bundle-macos.sh`, turned on by `lockwell register-shell`. Accepted by macOS 26 with an ad-hoc signature. No badges yet |
+| `native/windows-shell/`, `native/linux-nautilus/` | File manager integrations | Planned. Until then: Explorer verbs in the registry, and a Nautilus script |
+| `packaging/windows/`, `packaging/macos/`, `packaging/linux/` | Installers and signing | Notes for each OS. Linux desktop entry and MIME file, per-user registration (`lockwell register-shell`), and a macOS app bundle script (`scripts/bundle-macos.sh`, ad-hoc signed) exist. Installers and release signing planned |
 | `tests/fixtures/`, `tests/integration/`, `tests/smb/`, `tests/interoperability/`, `tests/fault-injection/`, `tests/e2e/` | Cross-crate and system tests | `tests/e2e/` holds the end-to-end CLI suite and its coverage map. READMEs, a disposable Samba share setup and a fixture generator test exist. The other suites are planned |
 | `scripts/` | Developer tools, such as the synthetic fixture generator | WP1 |
 | `.github/workflows/` | CI | Windows, macOS and Linux configuration |
@@ -175,8 +185,9 @@ cargo build -p lockwell-desktop -p lockwell-launcher
 ```
 
 Run `npm --prefix apps/desktop test` for frontend logic. The browser suite uses a
-mocked command layer. Set `LOCKWELL_PLAYWRIGHT_CHANNEL=msedge` to use installed Edge,
-then run `npm --prefix apps/desktop run test:ui`. See the [Explorer registration notes](../packaging/windows/README.md).
+mocked command layer. Set `LOCKWELL_PLAYWRIGHT_CHANNEL=msedge` to use installed Edge
+(`chrome` for installed Google Chrome, which also works on a Mac whose Playwright browser
+download doesn't match the pinned Playwright), then run `npm --prefix apps/desktop run test:ui`. See the [Explorer registration notes](../packaging/windows/README.md).
 
 ### Windows development CLI
 
@@ -292,12 +303,23 @@ These flags work before or after the command name:
   has the item open. Without it, `recover-claim` refuses when there's no terminal to ask in.
 
 Exit codes: `0` success, `1` error, `2` usage error, `3` the error needs recovery
-(`RECOVERY_REQUIRED`, `PLAINTEXT_CLEANUP_INCOMPLETE` or `WRITE_OUTCOME_UNKNOWN`). An error
-prints `Error CODE: <user action>` and then `Details: <message>` on standard error.
+(`RECOVERY_REQUIRED`, `PLAINTEXT_CLEANUP_INCOMPLETE` or `WRITE_OUTCOME_UNKNOWN`), `4` `lock`
+locked the item, but the last changes to some files didn't reach storage (a full disk, a share
+that went away while they were saved). An error prints `Error CODE: <user action>` and then
+`Details: <message>` on standard error. Exit code `4` prints `Warning: <message>`, which says how
+many files, never which.
 
 `LOCKWELL_HOME=<absolute folder>` keeps the catalogue, journals, crash files and the
 controller endpoint under that folder, so a test never touches the real profile or its
 controller. Every value gets its own controller.
+
+The controller's endpoint lives in the private `run` folder. On macOS and Linux it's the
+socket `control.sock`. On Windows the pipe gets a new random name at every start, which the
+controller writes to `control.pipe` there, so look for the pipe through that file. Both hold
+`control.lock` while they run, so 1 controller runs per folder. The controller starts in a
+session of its own (`setsid`) on macOS and Linux, so Ctrl-C in the terminal that started it,
+or closing that terminal, doesn't stop it: stop it with `lockwell shutdown`. The macOS
+desktop app keeps its own `desktop.sock` there to hand a second start to the first.
 
 ```powershell
 $env:LOCKWELL_HOME = "$env:TEMP\lockwell-e2e-home"

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { advance, bytes, canCancel, counted, itemKind, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, originalChoice, recoveryPlan, warningsCut, type Progress } from './model';
+import { advance, bytes, canCancel, counted, itemKind, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, lostChangesWarning, noticeFor, originalChoice, recoveryPlan, warningsCut, type Progress } from './model';
 
 const progress = (phase: string): Progress => ({ phase, filesDone: 2, filesTotal: 3, bytesDone: 1000, bytesTotal: 3000 });
 
@@ -107,5 +107,23 @@ describe('keeping the original', () => {
     // The wording the user picked, character for character (the CLI's settings prints the same).
     expect(KEEP_ORIGINAL_DISCLAIMER).toBe("Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can read your files until you delete it yourself.");
     expect(KEEP_ORIGINAL_DISCLAIMER).not.toMatch(/;|—|\b(could|does|do|is|are|can) not\b|\bplain(er|ly)?\b|honest|showy|crowds|reads well/i);
+  });
+});
+
+describe('lost changes after a lock', () => {
+  it('warns only when files lost their last changes, and never names them', () => {
+    expect(lostChangesWarning('Finance', undefined)).toBeUndefined();
+    expect(lostChangesWarning('Finance', 0)).toBeUndefined();
+    expect(lostChangesWarning('Finance', 1)).toContain('Finance is locked, but the last changes to 1 file didn’t reach storage');
+    expect(lostChangesWarning('Finance', 3)).toContain('to 3 files didn’t');
+  });
+});
+
+describe('lock notices', () => {
+  it('picks the notice of the item the window is for', () => {
+    const notice = (launcher: string) => ({ packageId: launcher, launcher, displayName: 'x', message: 'm', atUnix: 1 });
+    const notices = [notice('/a/One.lwfolder'), notice('/a/Two.lwfile')];
+    expect(noticeFor(notices, '/a/Two.lwfile')?.packageId).toBe('/a/Two.lwfile');
+    expect(noticeFor(notices, '/a/Three.lwfolder')).toBeUndefined();
   });
 });

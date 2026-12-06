@@ -26,10 +26,19 @@
 //!    ([`coordination::clear_stale`], `ITEM_BUSY` otherwise), so a claim that changed in
 //!    between, such as a new unlock on another device, is never cleared.
 //! 6. The claim's heartbeat isn't recent (`ITEM_BUSY`). A device with the item unlocked
-//!    writes it every minute, so a heartbeat from the last [`RECENT_HEARTBEAT_SECS`] seconds
-//!    means that device is running with the item open right now. An old or missing heartbeat
-//!    proves nothing either way (the device may be asleep), so it never allows a clear by
-//!    itself: the confirmation still decides.
+//!    writes it every 25 to 30 seconds, so a heartbeat from the last
+//!    [`RECENT_HEARTBEAT_SECS`] seconds means that device is running with the item open right
+//!    now. Its age is taken by the share's clock: the heartbeat file's time is compared with
+//!    that of a probe file written next to the claim just now
+//!    ([`coordination::heartbeat_age_on_share`]), so a holder whose clock is wrong can't hide.
+//!    The time written inside the heartbeat counts too, compared with this computer's clock.
+//!    Either one being recent stops the clear. An old or missing heartbeat proves nothing
+//!    either way (the device may be asleep), so it never allows a clear by itself: the
+//!    confirmation still decides.
+//!
+//! [`clear_stale_conversion_claim`] does the same for the claim that lets only 1 protect
+//! run at a time in a folder (`.lockwell-data/.conversion/claim`), which a protect that
+//! stopped while taking it can leave without a readable record. Its checks are listed there.
 //!
 //! Clearing is 1 step (the claim folder is renamed to a tombstone, checked and deleted), so
 //! there's nothing to resume after a crash and it isn't journaled. A leftover
@@ -39,20 +48,21 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lockwell_coordinator::{self as coordination, ClaimStatus};
-use lockwell_core::layout::path_tag;
-use lockwell_core::{ErrorCode, LwError, LwResult, PackageId, SessionId};
+use lockwell_core::layout::{RESERVED_DATA_DIR, path_tag};
+use lockwell_core::{ErrorCode, LwError, LwResult, OperationKind, PackageId, SessionId};
 use lockwell_descriptor::ResolvedPackage;
 
 use crate::context::OpContext;
+use crate::selection::{check_directory_chain, exists};
 use crate::session::resolve_item;
 
 /// A claim heartbeat younger than this, in seconds, stops a clear: the device holding the
-/// claim was running Lockwell with the item unlocked moments ago. Devices write it every
-/// minute while an item is unlocked.
+/// claim was running Lockwell with the item unlocked moments ago. Devices write it every 25
+/// to 30 seconds while an item is unlocked.
 pub const RECENT_HEARTBEAT_SECS: u64 = 180;
 
 /// A heartbeat time further in the future than this is a clock that's wrong, not a
-/// heartbeat. It's shown, but it doesn't stop a clear.
+/// heartbeat. It's shown, but it doesn't stop a clear by itself.
 const CLOCK_SKEW_SECS: u64 = 300;
 
 /// What this computer knows about its own use of Lockwell items. The controller fills it
@@ -135,7 +145,7 @@ pub fn clear_stale_claim(ctx: &OpContext, request: ClearClaimRequest, local: &Lo
     if current.is_free() && damaged_marker.is_none() {
         return Ok(ClearedClaim { report, cleared: false });
     }
-    if let Some(age) = recent_heartbeat(&item, &current) {
+    if let Some(age) = recent_heartbeat(&item, &current)? {
         return Err(LwError::new(
             ErrorCode::ItemBusy,
             format!(
@@ -194,15 +204,31 @@ fn heartbeat_of(item: &ResolvedPackage, claim: &ClaimStatus) -> Option<u64> {
     }
 }
 
-/// Seconds since the heartbeat of `claim`, when that's under [`RECENT_HEARTBEAT_SECS`].
-fn recent_heartbeat(item: &ResolvedPackage, claim: &ClaimStatus) -> Option<u64> {
-    let beat = heartbeat_of(item, claim)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    if beat > now.saturating_add(CLOCK_SKEW_SECS) {
-        return None;
+/// Seconds since the heartbeat of `claim`, when that's under [`RECENT_HEARTBEAT_SECS`] by
+/// the share's clock or by the time written in it (check 6 of the module docs). Writing the
+/// clock probe can fail like any write to the share: then nothing is cleared.
+fn recent_heartbeat(item: &ResolvedPackage, claim: &ClaimStatus) -> LwResult<Option<u64>> {
+    let ClaimStatus::Held(info) = claim else {
+        return Ok(None);
+    };
+    if let Some(age) = coordination::heartbeat_age_on_share(&item.layout.coordination_dir, &info.token)?
+        && let Some(age) = recent(age)
+    {
+        return Ok(Some(age));
     }
-    let age = now.saturating_sub(beat);
-    (age < RECENT_HEARTBEAT_SECS).then_some(age)
+    Ok(heartbeat_of(item, claim).and_then(age_by_local_clock).and_then(recent))
+}
+
+/// `age` in seconds, when that's recent: under [`RECENT_HEARTBEAT_SECS`], or ahead by no
+/// more than [`CLOCK_SKEW_SECS`] (counted as 0). Further ahead is a clock that's wrong.
+fn recent(age: i64) -> Option<u64> {
+    (-(CLOCK_SKEW_SECS as i64)..RECENT_HEARTBEAT_SECS as i64).contains(&age).then_some(age.max(0) as u64)
+}
+
+/// Seconds since `unix`, a time written by another device, by this computer's clock.
+fn age_by_local_clock(unix: u64) -> Option<i64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(i64::try_from(now).unwrap_or(i64::MAX) - i64::try_from(unix).unwrap_or(i64::MAX))
 }
 
 /// Checks 2 to 4 of the module docs. Returns the claim as it is now, and why the operation
@@ -282,6 +308,176 @@ fn check_unused_here(
     Ok((claim, damaged_marker))
 }
 
+/// The claim on a folder that lets only 1 protect run in it at a time
+/// (`<folder>/.lockwell-data/.conversion/claim`), as it was read for the guided clear.
+#[derive(Debug, Clone)]
+pub struct ConversionClaimReport {
+    /// The folder protects run in: the one that holds `.lockwell-data`.
+    pub folder: PathBuf,
+    pub claim: ClaimStatus,
+}
+
+/// A request to clear the protect claim of `folder`.
+#[derive(Debug, Clone)]
+pub struct ClearConversionClaimRequest {
+    pub folder: PathBuf,
+    /// The claim exactly as the user was shown it (from [`inspect_conversion_claim`]).
+    pub observed: ClaimStatus,
+    /// The user confirmed that no device is protecting anything in the folder.
+    pub confirmed: bool,
+}
+
+/// Result of [`clear_stale_conversion_claim`].
+#[derive(Debug, Clone)]
+pub struct ClearedConversionClaim {
+    /// The folder, with the claim as it was before it was cleared.
+    pub report: ConversionClaimReport,
+    /// False when the claim was already gone, so there was nothing to clear.
+    pub cleared: bool,
+}
+
+/// Read the protect claim of `folder` for the guided clear. Refuses what
+/// [`clear_stale_conversion_claim`] would refuse before it looks at the claim's age. A free
+/// claim is reported, not refused. Read-only.
+pub fn inspect_conversion_claim(ctx: &OpContext, folder: &Path) -> LwResult<ConversionClaimReport> {
+    let claim = check_conversion_unused_here(ctx, folder)?;
+    Ok(ConversionClaimReport { folder: folder.to_path_buf(), claim })
+}
+
+/// Clear the protect claim of a folder after the user confirmed that no device is
+/// protecting anything in it. A protect that stopped while it was taking the claim (a full
+/// disk, a lost network, a crash) can leave one whose record is missing or damaged, which no
+/// protect can match and remove, so every later protect in the folder says `ITEM_BUSY`.
+///
+/// It refuses, and changes nothing, when:
+///
+/// * the user didn't confirm (`INVALID_SELECTION`),
+/// * a protect, its recovery, a password change or a restore runs on this computer right
+///   now (`ITEM_BUSY`, from the local conversion lock, which it holds until it's done),
+/// * this computer's journal has an unfinished protect in the folder, or the operation the
+///   claim names (`RECOVERY_REQUIRED`): its recovery releases a claim that's its own,
+/// * the claim or anything in its folder was written less than [`RECENT_HEARTBEAT_SECS`]
+///   seconds ago, by the share's clock (a probe file, as for item heartbeats) or by the times
+///   written in the claim and its heartbeat (`ITEM_BUSY`): a protect may be starting or
+///   running on another device,
+/// * the claim isn't exactly the one the user was shown (`ITEM_BUSY`).
+///
+/// A claim without a readable record counts as left behind once it's old enough. So does a
+/// readable one: protects write no heartbeat, so its age is all there is, and the
+/// confirmation decides, as for item claims. A protect on another device that still runs
+/// stops when it finds its claim gone, and its own recovery finishes or undoes it.
+pub fn clear_stale_conversion_claim(
+    ctx: &OpContext,
+    request: ClearConversionClaimRequest,
+) -> LwResult<ClearedConversionClaim> {
+    if !request.confirmed {
+        return Err(LwError::new(
+            ErrorCode::InvalidSelection,
+            "clearing a protect claim needs a confirmation that no device is protecting anything in the folder. \
+             Nothing was cleared",
+        ));
+    }
+    // No protect or recovery can start on this computer until the clear is done.
+    let _local_lock = ctx.journal.lock_conversion()?;
+    let current = check_conversion_unused_here(ctx, &request.folder)?;
+    let report = ConversionClaimReport { folder: request.folder.clone(), claim: request.observed };
+    if current.is_free() {
+        return Ok(ClearedConversionClaim { report, cleared: false });
+    }
+    let dir = conversion_dir(&request.folder);
+    if let Some(age) = recent_conversion_claim(&dir, &current)? {
+        return Err(LwError::new(
+            ErrorCode::ItemBusy,
+            format!(
+                "the protect claim in {} was written {age} seconds ago, so a protect may be starting or running \
+                 there. Let it finish, or if it stopped, wait 3 minutes and try again. Nothing was cleared",
+                request.folder.display()
+            ),
+        ));
+    }
+    // Refuses with ITEM_BUSY, and changes nothing, unless the claim is still exactly the
+    // one the user was shown.
+    coordination::clear_stale(&dir, &report.claim)?;
+    let (state, operation) = match &report.claim {
+        ClaimStatus::Held(info) => ("held", info.operation_id.map(|op| op.to_string())),
+        ClaimStatus::Incomplete => ("incomplete", None),
+        ClaimStatus::Unreadable(_) => ("unreadable", None),
+        ClaimStatus::Free => ("free", None),
+    };
+    tracing::warn!(
+        folder = %path_tag(&request.folder),
+        state,
+        operation = operation.as_deref().unwrap_or("unknown"),
+        "a protect claim was cleared by guided recovery after the user confirmed that no device is protecting \
+         anything in the folder"
+    );
+    Ok(ClearedConversionClaim { report, cleared: true })
+}
+
+fn conversion_dir(folder: &Path) -> PathBuf {
+    folder.join(RESERVED_DATA_DIR).join(crate::protect::CONVERSION_COORDINATION)
+}
+
+/// The checks of [`clear_stale_conversion_claim`] that don't need the claim's age. Returns
+/// the claim as it is now.
+fn check_conversion_unused_here(ctx: &OpContext, folder: &Path) -> LwResult<ClaimStatus> {
+    if !folder.is_absolute() {
+        return Err(LwError::new(ErrorCode::InvalidSelection, "give the folder as an absolute path"));
+    }
+    check_directory_chain(folder)?;
+    let unfinished = |record: &crate::journal::JournalRecord| {
+        LwError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "protect operation {} in {} didn't finish on this computer (phase {}). Recover it first (lockwell \
+                 pending, then lockwell recover). Its recovery releases the claim it took. Nothing was cleared",
+                record.operation_id,
+                record.parent.display(),
+                record.phase
+            ),
+        )
+    };
+    // A journal file that can't be read can't be matched to anything. `pending` lists it.
+    let records: Vec<_> = ctx.journal.list()?.into_iter().flatten().collect();
+    if let Some(record) = records.iter().find(|record| record.kind == OperationKind::Protect && record.parent == folder)
+    {
+        return Err(unfinished(record));
+    }
+    let data_root = folder.join(RESERVED_DATA_DIR);
+    if !exists(&data_root)? {
+        return Ok(ClaimStatus::Free);
+    }
+    check_directory_chain(&data_root)?;
+    let dir = conversion_dir(folder);
+    if exists(&dir)? {
+        check_directory_chain(&dir)?;
+    }
+    let claim = coordination::inspect(&dir)?;
+    if let ClaimStatus::Held(info) = &claim
+        && let Some(record) = records.iter().find(|record| Some(record.operation_id) == info.operation_id)
+    {
+        return Err(unfinished(record));
+    }
+    Ok(claim)
+}
+
+/// Seconds since the protect claim in `dir` was last written, when that's recent: anything
+/// in its folder by the share's clock, or the time in its record or heartbeat by this
+/// computer's clock.
+fn recent_conversion_claim(dir: &Path, claim: &ClaimStatus) -> LwResult<Option<u64>> {
+    if let Some(age) = coordination::claim_age_on_share(dir)?.and_then(recent) {
+        return Ok(Some(age));
+    }
+    let ClaimStatus::Held(info) = claim else {
+        return Ok(None);
+    };
+    let beat = match coordination::read_heartbeat(dir) {
+        Ok(Some(beat)) if beat.token.ct_eq(&info.token) => Some(beat.updated_at_unix),
+        _ => None,
+    };
+    Ok([Some(info.created_at_unix), beat].into_iter().flatten().filter_map(age_by_local_clock).find_map(recent))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -323,6 +519,10 @@ mod tests {
     /// A protected synthetic folder with a mock engine that can mount.
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
+        // macOS temp folders sit under /var, a link Lockwell refuses above an item.
+        #[cfg(unix)]
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        #[cfg(not(unix))]
         let root = tmp.path().to_path_buf();
         let engine = MockController::new();
         engine.enable_fake_mount(true);
@@ -441,7 +641,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn an_engine_that_stops_during_a_lock_ends_the_session_and_keeps_the_claim() {
         let f = fixture();
         let session = f.unlock();
@@ -505,6 +704,51 @@ mod tests {
         assert!(error.message.contains("seconds ago"), "{error}");
         assert_eq!(f.claim(), held, "nothing was cleared");
         assert!(matches!(lock(&f.ctx, session), LockResult::Locked { .. }));
+    }
+
+    /// Write the claim's heartbeat as a holder whose clock says `written_at_unix` would.
+    fn write_heartbeat(f: &Fixture, claim: &ClaimStatus, written_at_unix: u64) -> PathBuf {
+        let ClaimStatus::Held(info) = claim else { panic!("no claim to write a heartbeat for") };
+        let beat = coordination::Heartbeat {
+            schema_version: coordination::CLAIM_SCHEMA_VERSION,
+            token: info.token.clone(),
+            app_version: lockwell_core::APP_VERSION.into(),
+            updated_at_unix: written_at_unix,
+        };
+        let path = f.layout.coordination_dir.join("claim").join(coordination::HEARTBEAT_FILE);
+        fs::write(&path, serde_json::to_vec(&beat).unwrap()).unwrap();
+        path
+    }
+
+    /// The holder's clock doesn't decide whether its heartbeat is recent: the share's does. A
+    /// live holder whose clock is far off still stops a clear, and no probe is left behind.
+    #[test]
+    fn a_live_holder_with_a_wrong_clock_still_stops_a_clear() {
+        let f = fixture();
+        let stale = f.stale_session_claim();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        for (clock, written) in [("an hour slow", now - 3600), ("an hour fast", now + 3600)] {
+            // The holder wrote its heartbeat just now, by its own clock.
+            write_heartbeat(&f, &stale, written);
+            let error = f.clear(&stale, &nothing_local()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ItemBusy, "{clock}: {error}");
+            assert!(error.message.contains("seconds ago"), "{clock}: {error}");
+            assert_eq!(f.claim(), stale, "{clock}: nothing was cleared");
+        }
+        let mut names: Vec<String> = fs::read_dir(&f.layout.coordination_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["claim"], "the clock probe was removed");
+
+        // The share wrote the heartbeat an hour ago, and its content says so too: the holder
+        // stopped. The confirmation decides.
+        let path = write_heartbeat(&f, &stale, now - 3600);
+        let an_hour_ago = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(an_hour_ago).unwrap();
+        assert!(f.clear(&stale, &nothing_local()).unwrap().cleared);
+        assert!(f.claim().is_free());
     }
 
     #[test]
@@ -675,5 +919,150 @@ mod tests {
         let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
         assert!(f.clear(&report.claim, &nothing_local()).unwrap().cleared);
         assert!(f.claim().is_free());
+    }
+
+    mod protect_claims {
+        use super::*;
+        use crate::crash_matrix::backdate;
+
+        /// A folder of a protected item (the fixture's share), and its protect claim folder.
+        fn folder(f: &Fixture) -> (PathBuf, PathBuf) {
+            let folder = f.layout.parent.clone();
+            let claim = folder.join(".lockwell-data").join(".conversion").join("claim");
+            (folder, claim)
+        }
+
+        fn clear(f: &Fixture, folder: &Path, observed: &ClaimStatus) -> LwResult<ClearedConversionClaim> {
+            let request = ClearConversionClaimRequest {
+                folder: folder.to_path_buf(),
+                observed: observed.clone(),
+                confirmed: true,
+            };
+            clear_stale_conversion_claim(&f.ctx, request)
+        }
+
+        fn backdate_claim(claim: &Path) {
+            for path in [claim.join("claim.json"), claim.join(coordination::HEARTBEAT_FILE), claim.to_path_buf()] {
+                if path.exists() {
+                    backdate(&path);
+                }
+            }
+        }
+
+        /// A protect that stopped while it took its claim left it without a record. The guided
+        /// clear removes it once it's old, after the confirmation, and protect runs again.
+        #[test]
+        fn a_broken_protect_claim_is_cleared_only_when_nothing_uses_it() {
+            let f = fixture();
+            let (folder, claim) = folder(&f);
+            fs::create_dir_all(&claim).unwrap();
+            let report = inspect_conversion_claim(&f.ctx, &folder).unwrap();
+            assert_eq!(report.claim, ClaimStatus::Incomplete);
+            assert_eq!(report.folder, folder);
+
+            // Without the confirmation nothing is cleared.
+            let unconfirmed = ClearConversionClaimRequest {
+                folder: folder.clone(),
+                observed: report.claim.clone(),
+                confirmed: false,
+            };
+            let error = clear_stale_conversion_claim(&f.ctx, unconfirmed).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidSelection, "{error}");
+            // Just written: a protect may be starting on another device right now.
+            let error = clear(&f, &folder, &report.claim).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+            assert!(error.message.contains("seconds ago"), "{error}");
+            assert!(claim.is_dir());
+            backdate_claim(&claim);
+
+            // An unfinished protect in this folder on this computer: its recovery comes first.
+            let mut record =
+                JournalRecord::new(OperationId::new_random(), OperationKind::Protect, "validated", &folder).unwrap();
+            record.package_id = Some(PackageId::new_random());
+            f.ctx.journal.begin(&record).unwrap();
+            for error in
+                [inspect_conversion_claim(&f.ctx, &folder).unwrap_err(), clear(&f, &folder, &report.claim).unwrap_err()]
+            {
+                assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+                assert!(error.message.contains(&record.operation_id.to_string()), "{error}");
+            }
+            f.ctx.journal.complete(record.operation_id).unwrap();
+
+            // A protect, a recovery or another change running on this computer right now.
+            let running = f.ctx.journal.lock_conversion().unwrap();
+            assert_eq!(clear(&f, &folder, &report.claim).unwrap_err().code, ErrorCode::ItemBusy);
+            drop(running);
+            assert!(claim.is_dir(), "nothing was cleared");
+
+            let cleared = clear(&f, &folder, &report.claim).unwrap();
+            assert!(cleared.cleared);
+            assert_eq!(cleared.report.claim, ClaimStatus::Incomplete, "the report shows what was cleared");
+            assert!(!claim.exists());
+            let left: Vec<_> = fs::read_dir(claim.parent().unwrap()).unwrap().collect();
+            assert!(left.is_empty(), "no clock probe or tombstone is left: {left:?}");
+            assert!(!clear(&f, &folder, &report.claim).unwrap().cleared, "already gone");
+            assert!(inspect_conversion_claim(&f.ctx, &folder).unwrap().claim.is_free());
+        }
+
+        /// A readable claim: refused while its operation is in this computer's journal, while
+        /// it's recent by the share's clock or by the time in it, and when it changed since it
+        /// was shown. Cleared once it's old.
+        #[test]
+        fn a_readable_protect_claim_follows_the_same_rules_as_item_claims() {
+            let f = fixture();
+            let (folder, claim) = folder(&f);
+            let op = OperationId::new_random();
+            let ids = ClaimIds { operation_id: Some(op), session_id: None };
+            let held =
+                coordination::acquire(claim.parent().unwrap(), ClaimPurpose::Conversion, ids, Some("Laptop")).unwrap();
+            // Its operation is unfinished on this computer, in whatever folder it recorded.
+            let elsewhere = folder.parent().unwrap().to_path_buf();
+            let record = JournalRecord::new(op, OperationKind::Protect, "copying", &elsewhere).unwrap();
+            f.ctx.journal.begin(&record).unwrap();
+            let error = inspect_conversion_claim(&f.ctx, &folder).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+            f.ctx.journal.complete(op).unwrap();
+
+            // Taken just now, by the share's clock and by its own time.
+            let shown = inspect_conversion_claim(&f.ctx, &folder).unwrap().claim;
+            assert!(matches!(shown, ClaimStatus::Held(ref info) if info.operation_id == Some(op)));
+            assert_eq!(clear(&f, &folder, &shown).unwrap_err().code, ErrorCode::ItemBusy);
+            // Old on the share, but the time in the record is recent: still refused.
+            backdate_claim(&claim);
+            assert_eq!(clear(&f, &folder, &shown).unwrap_err().code, ErrorCode::ItemBusy);
+            drop(held);
+
+            // A claim another device left an hour ago.
+            let mut info = match shown {
+                ClaimStatus::Held(info) => info,
+                other => panic!("{other:?}"),
+            };
+            info.created_at_unix -= 3600;
+            fs::write(claim.join("claim.json"), info.to_json().unwrap()).unwrap();
+            backdate_claim(&claim);
+            let stale = inspect_conversion_claim(&f.ctx, &folder).unwrap().claim;
+            // Changed after it was shown: refused.
+            assert_eq!(clear(&f, &folder, &ClaimStatus::Incomplete).unwrap_err().code, ErrorCode::ItemBusy);
+            assert!(clear(&f, &folder, &stale).unwrap().cleared);
+            assert!(!claim.exists());
+
+            // Damaged content is cleared the same way.
+            fs::create_dir_all(&claim).unwrap();
+            fs::write(claim.join("claim.json"), b"{ not a claim").unwrap();
+            backdate_claim(&claim);
+            let broken = inspect_conversion_claim(&f.ctx, &folder).unwrap().claim;
+            assert!(matches!(broken, ClaimStatus::Unreadable(_)), "{broken:?}");
+            assert!(clear(&f, &folder, &broken).unwrap().cleared);
+
+            // A folder without Lockwell data has nothing to clear.
+            let empty = folder.join("Plain folder");
+            fs::create_dir(&empty).unwrap();
+            assert!(inspect_conversion_claim(&f.ctx, &empty).unwrap().claim.is_free());
+            assert!(!clear(&f, &empty, &ClaimStatus::Free).unwrap().cleared);
+            assert_eq!(
+                inspect_conversion_claim(&f.ctx, Path::new("relative")).unwrap_err().code,
+                ErrorCode::InvalidSelection
+            );
+        }
     }
 }

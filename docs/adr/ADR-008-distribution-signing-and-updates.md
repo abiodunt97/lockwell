@@ -27,7 +27,10 @@ won't break an open session or a vault, and that uninstalling won't delete their
 - Registers the document types and native integration, checks dependencies, gives the
   user a choice and clear instructions.
 - Never installs privileged drivers silently or changes security settings. Normal use as
-  a standard user. No remote services and no NAS components.
+  a standard user. No remote services and no NAS components. On macOS the app can install
+  macFUSE, but only after the user clicks Install, through macOS's password prompt, and only
+  a pinned release that passes its checks (ADR-004). The user turns on its file system
+  extension in System Settings: no app can.
 
 ### Updates
 

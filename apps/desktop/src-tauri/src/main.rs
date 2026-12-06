@@ -1,14 +1,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod desktop;
+#[cfg(target_os = "macos")]
+mod macfuse;
+#[cfg(target_os = "macos")]
+mod single_instance;
+#[cfg(target_os = "macos")]
+mod touch_id;
 
-#[cfg(windows)]
 fn main() {
     desktop::run();
-}
-
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("This Lockwell desktop build targets Windows.");
 }

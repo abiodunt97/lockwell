@@ -93,7 +93,8 @@ impl Client {
 ///
 /// The controller inherits this process's environment (`LOCKWELL_HOME` and, in debug
 /// builds, `LOCKWELL_DEBUG_CRASH_AT` included) and runs in the program's folder, so it
-/// never keeps the caller's working folder in use. Its standard handles are null.
+/// never keeps the caller's working folder in use. Its standard handles are null. On macOS
+/// and Linux it runs in a session of its own, away from the caller's terminal.
 pub fn start_controller_beside(file_name: Option<&str>) -> LwResult<()> {
     start_controller_at(&controller_program(file_name)?)
 }
@@ -123,10 +124,34 @@ fn start_controller_at(program: &Path) -> LwResult<()> {
         command.creation_flags(CREATE_NO_WINDOW);
         keep_std_handles_out_of_children();
     }
+    #[cfg(unix)]
+    in_own_session(&mut command);
     command
         .spawn()
         .map_err(|error| LwError::from_io(ErrorCode::DependencyMissing, "starting the local controller", &error))?;
     Ok(())
+}
+
+/// Start the process in a session (and process group) of its own, without a terminal. The
+/// controller outlives the command that started it, and it must never get the terminal's
+/// signals: Ctrl-C after `lockwell protect` started it, or closing the terminal that started
+/// the desktop app, would otherwise stop it with its workers, halfway through an import or
+/// with items still mounted.
+#[cfg(unix)]
+fn in_own_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed. It makes 1 such call, setsid, which can only fail
+    // when the child already leads a process group. A fresh child never does, and a failure
+    // is reported to `spawn` as an error instead of being ignored.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Windows hands every inheritable handle of a process to the processes it starts, and
@@ -243,6 +268,26 @@ mod tests {
         let sibling = controller_program(Some("lockwell.exe")).unwrap();
         assert_eq!(sibling.parent(), this.parent());
         assert_eq!(sibling.file_name().unwrap(), "lockwell.exe");
+    }
+
+    /// A controller started from a terminal must not share its session or process group, or
+    /// Ctrl-C and a closed terminal would stop it.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_process_runs_in_a_session_of_its_own() {
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("5");
+        in_own_session(&mut command);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: plain queries by process ID. 0 means this process.
+        let (ours, theirs) = unsafe { ((libc::getsid(0), libc::getpgid(0)), (libc::getsid(pid), libc::getpgid(pid))) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(theirs.0, -1, "the child's session can be read");
+        assert_eq!(theirs, (pid, pid), "the child leads its own session and process group");
+        assert_ne!(theirs.0, ours.0);
+        assert_ne!(theirs.1, ours.1);
     }
 
     #[test]

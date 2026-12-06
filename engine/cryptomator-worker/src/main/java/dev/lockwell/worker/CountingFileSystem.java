@@ -46,7 +46,7 @@ import java.util.concurrent.ExecutorService;
  * A view of another filesystem that counts what is open through it: file channels, byte
  * channels, streams and directory streams (protocol section 4.11). The worker mounts this view
  * of the vault, so {@code unmount} can tell whether a program still has a file open on the
- * mount. fuse-nio-adapter 7.0.1 only reports unsaved changes, not open files.
+ * mount. fuse-nio-adapter 7.1.0 only reports unsaved changes, not open files.
  *
  * <p>Every call goes to the wrapped filesystem unchanged. Paths of this view wrap the paths of
  * the wrapped filesystem, so that {@code java.nio.file.Files} sends every call here. They're
@@ -78,6 +78,8 @@ final class CountingFileSystem extends FileSystem {
     private final FileSystem delegate;
     private final Provider provider;
     private final OpenHandles handles = new OpenHandles();
+    /** Files whose changes failed to reach storage (see {@link CountingChannels}). */
+    private final FailedWrites failedWrites;
     /** The folder of the wrapped filesystem this view is confined to, or null for none. */
     private final Path root;
     /** True when nothing may change through this view. */
@@ -97,7 +99,13 @@ final class CountingFileSystem extends FileSystem {
      * changed through the view.
      */
     CountingFileSystem(FileSystem delegate, Path root, boolean readOnly) {
+        this(delegate, root, readOnly, new FailedWrites());
+    }
+
+    /** Like {@link #CountingFileSystem(FileSystem, Path, boolean)}, counting failed writes in {@code failedWrites}. */
+    CountingFileSystem(FileSystem delegate, Path root, boolean readOnly, FailedWrites failedWrites) {
         this.readOnly = readOnly;
+        this.failedWrites = Objects.requireNonNull(failedWrites);
         this.delegate = Objects.requireNonNull(delegate);
         this.provider = new Provider(this, delegate.provider());
         if (root == null) {
@@ -114,6 +122,26 @@ final class CountingFileSystem extends FileSystem {
     /** What is open through this view. */
     OpenHandles handles() {
         return handles;
+    }
+
+    /** How many files lost changes through this view. */
+    long failedWrites() {
+        return failedWrites.count();
+    }
+
+    /** A new failure count for 1 handle of {@code inner}, a path of the wrapped filesystem. */
+    private CountingChannels.FailureCount failureCount(Path inner) {
+        return new CountingChannels.FailureCount(failedWrites, inner.toAbsolutePath().normalize().toString());
+    }
+
+    /** True if {@code options} open a channel that can change the file. */
+    private static boolean writes(Set<? extends OpenOption> options) {
+        return options.contains(StandardOpenOption.WRITE) || options.contains(StandardOpenOption.APPEND);
+    }
+
+    /** True when nothing can be changed through this view. */
+    boolean refusesChanges() {
+        return readOnly;
     }
 
     /** True when the view is confined to a folder. */
@@ -538,10 +566,11 @@ final class CountingFileSystem extends FileSystem {
                 ticket.release();
                 throw t;
             }
+            boolean writable = writes(options);
             if (channel instanceof FileChannel file) {
-                return new CountingChannels.File(file, ticket);
+                return new CountingChannels.File(file, ticket, writable, fs.failureCount(inner));
             }
-            return new CountingChannels.Seekable(channel, ticket);
+            return new CountingChannels.Seekable(channel, ticket, writable ? fs.failureCount(inner) : null);
         }
 
         @Override
@@ -558,7 +587,7 @@ final class CountingFileSystem extends FileSystem {
                 ticket.release();
                 throw t;
             }
-            return new CountingChannels.File(channel, ticket);
+            return new CountingChannels.File(channel, ticket, writes(options), fs.failureCount(inner));
         }
 
         @Override
@@ -576,7 +605,7 @@ final class CountingFileSystem extends FileSystem {
                 ticket.release();
                 throw t;
             }
-            return new CountingChannels.Async(channel, ticket);
+            return new CountingChannels.Async(channel, ticket, writes(options) ? fs.failureCount(inner) : null);
         }
 
         @Override
@@ -607,7 +636,7 @@ final class CountingFileSystem extends FileSystem {
                 ticket.release();
                 throw t;
             }
-            return new CountingChannels.Output(stream, ticket);
+            return new CountingChannels.Output(stream, ticket, fs.failureCount(inner));
         }
 
         @Override

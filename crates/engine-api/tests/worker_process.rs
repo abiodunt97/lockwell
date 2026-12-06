@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lockwell_core::{AccessMode, CancelToken, ErrorCode, NoProgress, OperationId, Progress, ProgressPhase, Secret};
 use lockwell_engine_api::{
     ClientState, ClientTimings, CloseReport, ITEM_METADATA_PATH, MountTarget, TreeEntry, TreeEntryKind, TreeSummary,
-    VaultEngine, WorkerConfig, WorkerEngine,
+    UnmountOutcome, VaultEngine, WorkerConfig, WorkerEngine,
 };
 
 const FAKE_WORKER: &str = env!("CARGO_BIN_EXE_lockwell-fake-worker");
@@ -578,4 +578,76 @@ fn a_metadata_document_that_breaks_the_rule_is_unsupported_format() {
     let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
     assert_eq!(engine.read_metadata(&h, ITEM_METADATA_PATH).unwrap_err().code, ErrorCode::UnsupportedFormat);
     assert_eq!(engine.client_state(), ClientState::Ready);
+}
+
+/// Protocol section 4.11: `failedWrites` and `mounted` come through, and a worker from before
+/// them reads as no failed writes.
+#[test]
+fn failed_writes_and_the_mount_state_come_through() {
+    let s = setup("lost-writes");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    assert!(engine.info().capabilities.failed_writes);
+    let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
+    engine.mount(&h, &MountTarget::Directory(s.root.join("mnt")), AccessMode::ReadWrite, "Personal").unwrap();
+    assert_eq!(engine.mount_activity(&h).unwrap().failed_writes, 2);
+    let outcome = engine.unmount_outcome(&h).unwrap();
+    assert_eq!(outcome, UnmountOutcome { report: CloseReport::Clean, mounted: Some(false), failed_writes: 2 });
+    assert!(!outcome.gone_uncertain());
+    assert!(!engine.mount_possibly_active());
+    engine.close(h).unwrap();
+    Box::new(engine).shutdown().unwrap();
+
+    let s = setup("normal");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
+    engine.mount(&h, &MountTarget::Directory(s.root.join("mnt")), AccessMode::ReadWrite, "Personal").unwrap();
+    assert_eq!(
+        engine.unmount_outcome(&h).unwrap(),
+        UnmountOutcome { report: CloseReport::Clean, mounted: Some(false), failed_writes: 0 }
+    );
+    engine.close(h).unwrap();
+    Box::new(engine).shutdown().unwrap();
+}
+
+/// A mount that ended with an uncertain answer isn't counted as mounted any more: the handle
+/// can be closed, and nothing keeps the worker alive for a mount that's gone. Its shutdown
+/// still says the write state is unknown.
+#[test]
+fn a_mount_that_ended_uncertain_isnt_counted_as_mounted() {
+    let s = setup("vanished");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
+    engine.mount(&h, &MountTarget::Directory(s.root.join("mnt")), AccessMode::ReadWrite, "Personal").unwrap();
+    assert!(engine.mount_possibly_active());
+    let outcome = engine.unmount_outcome(&h).unwrap();
+    assert_eq!(outcome, UnmountOutcome { report: CloseReport::Uncertain, mounted: Some(false), failed_writes: 0 });
+    assert!(outcome.gone_uncertain());
+    assert!(!engine.mount_possibly_active());
+    engine.close(h).unwrap();
+    assert_eq!(Box::new(engine).shutdown().unwrap_err().code, ErrorCode::WriteOutcomeUnknown);
+}
+
+/// Unix: every worker leads a process group of its own, so Ctrl-C or a hang-up in the terminal
+/// that started the controller doesn't reach the workers that serve mounts.
+#[cfg(unix)]
+#[test]
+fn workers_run_in_a_process_group_of_their_own() {
+    let s = setup("normal");
+    let engine = WorkerEngine::spawn(&s.config).unwrap();
+    let pid = engine.process_id();
+    assert_eq!(process_group(pid), pid, "the worker leads its own group");
+    assert_ne!(process_group(std::process::id()), pid);
+    Box::new(engine).shutdown().unwrap();
+}
+
+/// The process group of `pid`: field 5 of `/proc/<pid>/stat` on Linux, `ps` elsewhere.
+#[cfg(unix)]
+fn process_group(pid: u32) -> u32 {
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The name in field 2 is in parentheses and may hold spaces.
+        let rest = &stat[stat.rfind(')').unwrap() + 2..];
+        return rest.split(' ').nth(2).unwrap().parse().unwrap();
+    }
+    let out = std::process::Command::new("/bin/ps").args(["-o", "pgid=", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
 }

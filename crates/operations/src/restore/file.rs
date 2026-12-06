@@ -42,7 +42,7 @@ use crate::protect::{authenticate, rename, snapshot, tree_digest};
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
 use crate::selection::{check_directory_chain, exists, require_absent, write_error};
 use crate::tx::Tx;
-use crate::verify::{Expected, compare, expected_from_entries};
+use crate::verify::{Expected, compare, expected_from_entries, inventory_for_compare};
 
 /// Key of the restored file in a file restore's verified map.
 const PRIMARY_KEY: &str = "content";
@@ -210,7 +210,7 @@ pub(super) fn restored_map(
     let parent = file.parent().ok_or_else(|| LwError::internal("a restored file without a folder"))?;
     check_directory_chain(parent)?;
     let inventory = match scan_file(file, &ctx.scan_policy, cancel) {
-        Ok(report) => report.into_inventory()?,
+        Ok(report) => inventory_for_compare(report)?,
         Err(error) if error.code == ErrorCode::InvalidSelection => return Err(changed("file is gone or replaced")),
         Err(error) => return Err(error),
     };
@@ -228,7 +228,7 @@ pub(super) fn restored_map(
             return Err(changed("folder of extra files was replaced"));
         }
         check_directory_chain(extras)?;
-        let inventory = scan_tree(extras, &ctx.scan_policy, cancel)?.into_inventory()?;
+        let inventory = inventory_for_compare(scan_tree(extras, &ctx.scan_policy, cancel)?)?;
         map.insert(EXTRA_KEY.to_string(), Expected::Dir);
         for (key, value) in snapshot(&inventory, progress, cancel)? {
             map.insert(format!("{EXTRA_KEY}/{key}"), value);

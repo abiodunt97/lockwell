@@ -922,6 +922,544 @@ fn kept_original_may_change_before_recovery() {
     }
 }
 
+/// Runbook section 4.2 after a crash past the commit point: the user checks the encrypted
+/// copy and deletes the retired original by hand (or moves it). Recovery checks the vault
+/// with the password, finds nothing to delete, finishes and says so, with either cleanup
+/// policy. Without the vault check it never finishes.
+#[test]
+fn recovery_finishes_when_the_retired_original_is_gone() {
+    for workflow in
+        [Workflow::ProtectDelete, Workflow::ProtectKeep, Workflow::ProtectFileDelete, Workflow::ProtectFileKeep]
+    {
+        for point in ["protect:before-promoted", "protect:after-promoted", "protect:after-published"] {
+            let label = format!("{workflow:?} at {point}");
+            let fx = interrupted(workflow, point, Fault::Crash);
+            let retired = fx.retired_dirs().pop().unwrap_or_else(|| panic!("{label}: no retired original"));
+            let op = pending_op(&fx);
+            if fx.kind == ItemKind::Directory {
+                fs::remove_dir_all(&retired).unwrap();
+            } else {
+                fs::remove_file(&retired).unwrap();
+            }
+            let without_password =
+                crate::recover(&fx.ctx, op, None, RecoveryDecision::Automatic, &mut NoProgress, &CancelToken::new());
+            assert_eq!(without_password.unwrap_err().code, ErrorCode::RecoveryRequired, "{label}: vault unchecked");
+
+            let outcome = recover_with(&fx, RecoveryDecision::Automatic).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(outcome.state, lockwell_core::ItemState::Locked, "{label}");
+            assert!(outcome.message.contains("no longer at"), "{label}: {}", outcome.message);
+            assert!(outcome.message.contains("deleted nothing"), "{label}: {}", outcome.message);
+            // The same end state as a conversion that deleted its original.
+            let done = if fx.kind == ItemKind::Directory {
+                Workflow::ProtectDelete
+            } else {
+                Workflow::ProtectFileDelete
+            };
+            assert_eq!(fx.assert_consistent(done, &label), EndState::Done, "{label}");
+        }
+    }
+}
+
+/// Set the modification time of `path`, a file or a folder, to an hour ago: something a
+/// device wrote long before, by the share's clock.
+pub(crate) fn backdate(path: &Path) {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS so a folder opens too.
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    options.open(path).unwrap().set_modified(an_hour_ago).unwrap();
+}
+
+/// Clear the protect claim of the fixture's folder through the guided clear, as
+/// `lockwell recover-claim <folder> --yes` does, after it was left long enough ago.
+fn clear_protect_claim(fx: &Fixture) {
+    let claim = fx.data_root().join(".conversion").join("claim");
+    for path in [claim.join("claim.json"), claim.clone()] {
+        if path.exists() {
+            backdate(&path);
+        }
+    }
+    let report = crate::stale_claim::inspect_conversion_claim(&fx.ctx, &fx.share).unwrap();
+    let request = crate::stale_claim::ClearConversionClaimRequest {
+        folder: fx.share.clone(),
+        observed: report.claim,
+        confirmed: true,
+    };
+    assert!(crate::stale_claim::clear_stale_conversion_claim(&fx.ctx, request).unwrap().cleared);
+    assert!(!claim.exists());
+}
+
+/// A conversion claim folder without a readable record (a protect stopped between creating
+/// the folder and writing its record, or the disk filled up) matches no conversion. It never
+/// leaves a journal record that can't finish, protect says how to clear it, and clearing it
+/// with `lockwell recover-claim <folder>`, or by hand as the runbook describes, lets protect
+/// run again.
+#[test]
+fn a_broken_conversion_claim_never_leaves_a_stuck_journal_record() {
+    let fx = Fixture::new(Workflow::ProtectDelete);
+    let claim = fx.data_root().join(".conversion").join("claim");
+    fs::create_dir_all(&claim).unwrap();
+    for record in [None, Some(&b"{ cut off by a full disk"[..])] {
+        if let Some(bytes) = record {
+            fs::write(claim.join("claim.json"), bytes).unwrap();
+        }
+        let error = fx.protect(OriginalPolicy::Delete).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains("lockwell recover-claim and this folder"), "{error}");
+        assert!(fx.ctx.journal.list().unwrap().is_empty(), "no journal record is left behind");
+        assert_eq!(plain_tree(&fx.source()), Some(original_tree()));
+        assert!(claim.is_dir(), "a claim nothing proves is this protect's is left alone");
+    }
+    clear_protect_claim(&fx);
+    fx.protect(OriginalPolicy::Delete).unwrap();
+    assert_eq!(fx.assert_consistent(Workflow::ProtectDelete, "after the guided clear"), EndState::Done);
+
+    // A protect stopped right after it took its claim, before it journaled the claim's token,
+    // and the claim's record was lost since (it never reached the disk).
+    let fx = interrupted(Workflow::ProtectDelete, "protect:before-claimed", Fault::Crash);
+    let claim = fx.data_root().join(".conversion").join("claim");
+    fs::write(claim.join("claim.json"), b"").unwrap();
+    let outcome = recover_with(&fx, RecoveryDecision::Automatic).unwrap();
+    assert_eq!(outcome.state, lockwell_core::ItemState::Unprotected);
+    assert!(fx.ctx.journal.list().unwrap().is_empty());
+    assert!(claim.is_dir(), "left for the guided clear");
+    fs::remove_dir_all(&claim).unwrap();
+    fx.protect(OriginalPolicy::Delete).unwrap();
+    assert_eq!(fx.assert_consistent(Workflow::ProtectDelete, "after recovery and the manual clear"), EndState::Done);
+}
+
+/// Recovery doesn't need the conversion's claim on the folder once it has staging or a
+/// package: whatever it removes or renames carries the operation ID and is checked against
+/// the journal and the verified vault. A claim that was removed, or whose record was damaged
+/// since, never makes it refuse for good. A damaged one is left for the guided clear.
+#[test]
+fn recovery_doesnt_need_the_conversion_claim_once_it_has_staging() {
+    for (point, damage, end) in [
+        ("protect:after-copying", "removed", EndState::Undone),
+        ("protect:after-copying", "damaged", EndState::Undone),
+        ("protect:after-retired", "damaged", EndState::Undone),
+        ("protect:after-promoted", "removed", EndState::Done),
+        ("protect:after-published", "damaged", EndState::Done),
+    ] {
+        let label = format!("{point}, claim {damage}");
+        let fx = interrupted(Workflow::ProtectDelete, point, Fault::Crash);
+        let claim = fx.data_root().join(".conversion").join("claim");
+        if damage == "removed" {
+            fs::remove_dir_all(&claim).unwrap();
+        } else {
+            fs::write(claim.join("claim.json"), b"{ damaged by a sync conflict").unwrap();
+        }
+        recover_with(&fx, RecoveryDecision::Automatic).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}");
+        assert_eq!(claim.is_dir(), damage == "damaged", "{label}: only this conversion's claim is removed");
+        if damage == "damaged" {
+            clear_protect_claim(&fx);
+        }
+        assert_eq!(fx.assert_consistent(Workflow::ProtectDelete, &label), end, "{label}");
+    }
+}
+
+/// Recovery runbook section 4.2 for a conversion that promoted its package but never
+/// published its launcher (or whose item doesn't open): the user renames the retired
+/// original back. Recovery then keeps both, deletes nothing, clears the operation's records
+/// and claim, and says what's left. `--finish` is refused. Deleting the leftover package by
+/// hand leaves the folder as it was before the protect.
+#[test]
+fn recovery_keeps_an_original_renamed_back_after_the_package_was_promoted() {
+    for workflow in [Workflow::ProtectDelete, Workflow::ProtectKeep, Workflow::ProtectFileDelete] {
+        for point in ["protect:before-promoted", "protect:after-promoted", "protect:after-published"] {
+            let label = format!("{workflow:?} at {point}");
+            let fx = interrupted(workflow, point, Fault::Crash);
+            let retired = fx.retired_dirs().pop().unwrap_or_else(|| panic!("{label}: no retired original"));
+            fs::rename(&retired, fx.source()).unwrap();
+            let package =
+                fx.vault_dirs().pop().unwrap_or_else(|| panic!("{label}: no package")).parent().unwrap().to_path_buf();
+            let launcher = fx.launcher().exists();
+
+            let finish = recover_with(&fx, RecoveryDecision::RollForward).unwrap_err();
+            assert_eq!(finish.code, ErrorCode::RecoveryRequired, "{label}: {finish}");
+            assert!(finish.message.contains("without --finish"), "{label}: {finish}");
+            let outcome = recover_with(&fx, RecoveryDecision::Automatic).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(outcome.state, lockwell_core::ItemState::Unprotected, "{label}");
+            assert!(outcome.message.contains(&fx.source().display().to_string()), "{label}: {}", outcome.message);
+            assert!(outcome.message.contains(&package.display().to_string()), "{label}: {}", outcome.message);
+            assert!(outcome.message.contains("Nothing was deleted"), "{label}: {}", outcome.message);
+            if launcher {
+                assert!(outcome.message.contains(&fx.launcher().display().to_string()), "{label}");
+            } else {
+                assert!(outcome.message.contains("isn't used by anything"), "{label}: {}", outcome.message);
+            }
+
+            // Nothing was deleted, and nothing of the operation is left.
+            assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}");
+            assert_eq!(fx.cleartext(&fx.source()), fx.original(workflow), "{label}: the original");
+            assert_eq!(fx.vault_content(&package.join("vault"), &old_password()), fx.original(workflow), "{label}");
+            assert!(!package.join("coordination").join("txn.json").exists(), "{label}: the marker was cleared");
+            assert!(lockwell_coordinator::inspect(&fx.data_root().join(".conversion")).unwrap().is_free(), "{label}");
+            assert_eq!(fx.launcher().exists(), launcher, "{label}: a launcher is never removed");
+
+            // The user checks the original, then deletes what the message named.
+            if launcher {
+                fs::remove_file(fx.launcher()).unwrap();
+            }
+            fs::remove_dir_all(&package).unwrap();
+            assert_eq!(fx.assert_consistent(workflow, &label), EndState::Undone, "{label}");
+            fx.protect(OriginalPolicy::Delete).unwrap_or_else(|e| panic!("{label}: protecting again: {e}"));
+        }
+    }
+}
+
+#[test]
+fn recovery_preserves_an_unrelated_replacement_at_the_source_name() {
+    for workflow in [Workflow::ProtectDelete, Workflow::ProtectFileDelete] {
+        let fx = interrupted(workflow, "protect:after-published", Fault::Crash);
+        let moved = fx.share.join("Moved original");
+        fs::rename(fx.retired_dirs().pop().unwrap(), &moved).unwrap();
+        let source = fx.source();
+        if fx.kind == ItemKind::Directory {
+            fs::create_dir(&source).unwrap();
+        }
+        let file = if fx.kind == ItemKind::Directory {
+            source.join("new.txt")
+        } else {
+            source
+        };
+        fs::write(&file, b"unrelated data").unwrap();
+
+        let outcome = recover_with(&fx, RecoveryDecision::Automatic).unwrap();
+        assert_eq!(outcome.state, lockwell_core::ItemState::Locked);
+        assert!(outcome.message.contains("separate unencrypted data"), "{}", outcome.message);
+        assert!(!outcome.message.contains("you can delete"), "{}", outcome.message);
+        assert_eq!(fs::read(file).unwrap(), b"unrelated data");
+        assert_eq!(fx.cleartext(&moved), fx.original(workflow));
+        assert_eq!(fx.vault_content(&fx.package_vault().unwrap(), &old_password()), fx.original(workflow));
+        assert!(fx.ctx.journal.list().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn rollback_keeps_verified_staging_if_the_renamed_back_original_changed() {
+    for workflow in [Workflow::ProtectDelete, Workflow::ProtectFileDelete] {
+        let fx = interrupted(workflow, "protect:after-retired", Fault::Crash);
+        let source = fx.source();
+        fs::rename(fx.retired_dirs().pop().unwrap(), &source).unwrap();
+        let edited = if fx.kind == ItemKind::Directory {
+            source.join("nested/content.txt")
+        } else {
+            source
+        };
+        fs::write(&edited, b"edited original").unwrap();
+
+        let error = recover_with(&fx, RecoveryDecision::Automatic).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(error.message.contains("encrypted staging copy was kept"));
+        assert_eq!(fs::read(edited).unwrap(), b"edited original");
+        assert_eq!(fx.vault_content(&fx.vault_dirs().pop().unwrap(), &old_password()), fx.original(workflow));
+        assert_eq!(fx.ctx.journal.list().unwrap().len(), 1);
+    }
+}
+
+/// `chflags uchg` (Finder's Locked box) on a path for as long as it lives. Dropping it
+/// unlocks again, also when the test fails, so the temp folder can be removed.
+#[cfg(target_os = "macos")]
+struct FinderLock(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl FinderLock {
+    fn new(path: &Path) -> Self {
+        assert!(Self::chflags("uchg", path), "chflags uchg {}", path.display());
+        FinderLock(path.to_path_buf())
+    }
+
+    fn chflags(flag: &str, path: &Path) -> bool {
+        std::process::Command::new("/usr/bin/chflags").arg(flag).arg(path).status().is_ok_and(|status| status.success())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FinderLock {
+    fn drop(&mut self) {
+        Self::chflags("nouchg", &self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_finder_locked_child_can_be_kept_with_the_original() {
+    let fx = Fixture::new(Workflow::ProtectKeep);
+    let source = fx.source();
+    let child = "nested/content.txt";
+    let mut locked = FinderLock::new(&source.join(child));
+    let preflight = crate::selection::preflight_folder(&fx.ctx, &source).unwrap();
+    assert!(preflight.warnings.iter().any(crate::selection::only_blocks_cleanup));
+    assert_eq!(fx.protect(OriginalPolicy::Delete).unwrap_err().code, ErrorCode::PermissionDenied);
+
+    fx.protect(OriginalPolicy::Keep).unwrap();
+    let retired = fx.retired_dirs().pop().unwrap();
+    locked.0 = retired.join(child);
+    assert_eq!(fx.cleartext(&retired), fx.original(Workflow::ProtectKeep));
+    assert_eq!(fx.vault_content(&fx.package_vault().unwrap(), &old_password()), fx.original(Workflow::ProtectKeep));
+}
+
+/// Locks `rel` in the retired original when the protect reaches `point`: a file the user
+/// locked in Finder after the protect checked the folder.
+#[cfg(target_os = "macos")]
+struct LockInRetired {
+    point: &'static str,
+    rel: &'static str,
+    share: PathBuf,
+    locked: std::sync::Mutex<Option<FinderLock>>,
+}
+
+#[cfg(target_os = "macos")]
+impl crate::context::FaultInjector for LockInRetired {
+    fn at(&self, point: &str) -> Option<Fault> {
+        if point == self.point {
+            let retired = fs::read_dir(&self.share)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.file_name().unwrap().to_str().unwrap().contains(RETIRED_INFIX))
+                .expect("a retired original");
+            let target = if self.rel.is_empty() {
+                retired
+            } else {
+                retired.join(self.rel)
+            };
+            *self.locked.lock().unwrap() = Some(FinderLock::new(&target));
+        }
+        None
+    }
+}
+
+/// A file locked in Finder (`chflags uchg`) stops the cleanup of the original. Protect and
+/// recovery both name it, relative to the retired original, and say how to unlock it and to
+/// run recovery again. Once it's unlocked, recovery carries on where the cleanup stopped,
+/// also when part of the original was deleted already.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_locked_in_finder_stops_the_cleanup_until_its_unlocked() {
+    let check = |error: &LwError, named: &str, label: &str| {
+        assert_eq!(error.code, ErrorCode::PlaintextCleanupIncomplete, "{label}: {error}");
+        for text in [named, "locked in Finder", "chflags nouchg", "lockwell recover", "--with-password"] {
+            assert!(error.message.contains(text), "{label}: no '{text}' in {error}");
+        }
+    };
+    // Locked after the protect checked the folder, before its cleanup.
+    for (workflow, rel) in [(Workflow::ProtectDelete, "nested/content.txt"), (Workflow::ProtectFileDelete, "")] {
+        let label = format!("{workflow:?} in protect");
+        let mut fx = Fixture::new(workflow);
+        let lock = Arc::new(LockInRetired {
+            point: "protect:after-published",
+            rel,
+            share: fx.share.clone(),
+            locked: std::sync::Mutex::new(None),
+        });
+        fx.ctx.faults = lock.clone();
+        let error = fx.run(workflow).unwrap_err();
+        let retired = fx.retired_dirs().pop().unwrap();
+        let named = if rel.is_empty() {
+            format!("'{}'", retired.file_name().unwrap().to_str().unwrap())
+        } else {
+            format!("'{rel}'")
+        };
+        check(&error, &named, &label);
+        assert_eq!(fx.cleartext(&retired), fx.original(workflow), "{label}: nothing was deleted");
+        let op = pending_op(&fx);
+        assert!(error.message.contains(&op.to_string()), "{label}: {error}");
+        // Recovery says the same until it's unlocked.
+        check(&recover_with(&fx, RecoveryDecision::Automatic).unwrap_err(), &named, &label);
+        drop(lock.locked.lock().unwrap().take());
+        assert_eq!(recover_with(&fx, RecoveryDecision::Automatic).unwrap().state, lockwell_core::ItemState::Locked);
+        assert_eq!(fx.assert_consistent(workflow, &label), EndState::Done, "{label}");
+    }
+
+    // Stopped part-way through the cleanup, which had deleted 1 file already.
+    let fx = interrupted(Workflow::ProtectDelete, "protect:after-cleaning", Fault::Crash);
+    let retired = fx.retired_dirs().pop().unwrap();
+    fs::remove_file(retired.join("zero.txt")).unwrap();
+    let lock = FinderLock::new(&retired.join("nested").join("content.txt"));
+    let error = recover_with(&fx, RecoveryDecision::Automatic).unwrap_err();
+    check(&error, "'nested/content.txt'", "part-way");
+    assert!(retired.join("nested").join("content.txt").is_file());
+    drop(lock);
+    assert_eq!(recover_with(&fx, RecoveryDecision::Automatic).unwrap().state, lockwell_core::ItemState::Locked);
+    assert_eq!(fx.assert_consistent(Workflow::ProtectDelete, "part-way"), EndState::Done);
+
+    // Rolling back renames the original back and deletes none of it: a locked file there
+    // doesn't stop it.
+    let fx = interrupted(Workflow::ProtectDelete, "protect:after-retired", Fault::Crash);
+    let retired = fx.retired_dirs().pop().unwrap();
+    let lock = FinderLock::new(&retired.join("nested").join("content.txt"));
+    let rolled_back = recover_with(&fx, RecoveryDecision::Automatic);
+    // The locked file moved with the original: unlock it there when the test ends.
+    let _moved = rolled_back.is_ok().then(|| {
+        std::mem::forget(lock);
+        FinderLock(fx.source().join("nested").join("content.txt"))
+    });
+    assert_eq!(rolled_back.unwrap().state, lockwell_core::ItemState::Unprotected);
+    assert_eq!(fx.assert_consistent(Workflow::ProtectDelete, "rollback"), EndState::Undone);
+}
+
+/// The user renamed what was left of the retired original back to its own name after the
+/// cleanup had started deleting it (phase `cleaning`), and maybe changed it. Recovery checks
+/// the vault with the password, finishes as Locked, never touches what's at the original
+/// name, and says it's an unencrypted copy that may be incomplete. The same goes for
+/// something put at the original name after the cleanup finished (phase `complete`).
+#[test]
+fn recovery_finishes_around_a_partly_deleted_original_renamed_back() {
+    for workflow in [Workflow::ProtectDelete, Workflow::ProtectFileDelete] {
+        for point in ["protect:after-cleaning", "protect:after-complete"] {
+            let label = format!("{workflow:?} at {point}");
+            let fx = interrupted(workflow, point, Fault::Crash);
+            let source = fx.source();
+            if let Some(retired) = fx.retired_dirs().pop() {
+                // What the cleanup had deleted before it stopped.
+                if fx.kind == ItemKind::Directory {
+                    fs::remove_file(retired.join("zero.txt")).unwrap();
+                }
+                fs::rename(&retired, &source).unwrap();
+            } else if fx.kind == ItemKind::Directory {
+                fs::create_dir(&source).unwrap();
+            }
+            // The user changed it since.
+            let changed = if fx.kind == ItemKind::Directory {
+                source.join("nested").join("content.txt")
+            } else {
+                source.clone()
+            };
+            if fx.kind == ItemKind::Directory {
+                fs::create_dir_all(changed.parent().unwrap()).unwrap();
+            }
+            fs::write(&changed, b"changed by the user").unwrap();
+            let op = pending_op(&fx);
+
+            if point == "protect:after-cleaning" {
+                let unchecked = crate::recover(
+                    &fx.ctx,
+                    op,
+                    None,
+                    RecoveryDecision::Automatic,
+                    &mut NoProgress,
+                    &CancelToken::new(),
+                );
+                assert_eq!(unchecked.unwrap_err().code, ErrorCode::RecoveryRequired, "{label}: the vault is checked");
+            }
+            let outcome = recover_with(&fx, RecoveryDecision::Automatic).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(outcome.state, lockwell_core::ItemState::Locked, "{label}");
+            let source_text = source.display().to_string();
+            let what = match point {
+                "protect:after-cleaning" => "may be incomplete because cleanup had started",
+                _ => "separate unencrypted data",
+            };
+            for text in [source_text.as_str(), what, "Lockwell left"] {
+                assert!(outcome.message.contains(text), "{label}: no '{text}' in {}", outcome.message);
+            }
+            assert!(!outcome.message.contains("you can delete"), "{label}: {}", outcome.message);
+            assert_eq!(fs::read(&changed).unwrap(), b"changed by the user", "{label}: the user's copy is untouched");
+            assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}");
+            let vault = fx.package_vault().unwrap_or_else(|| panic!("{label}: the launcher resolves"));
+            assert_eq!(fx.vault_content(&vault, &old_password()), fx.original(workflow), "{label}: the encrypted copy");
+
+            // Once the user deleted the copy, everything is as after a finished protect.
+            if fx.kind == ItemKind::Directory {
+                fs::remove_dir_all(&source).unwrap();
+            } else {
+                fs::remove_file(&source).unwrap();
+            }
+            assert_eq!(fx.assert_consistent(workflow, &label), EndState::Done, "{label}");
+        }
+    }
+}
+
+/// A package deletion that got past removing the package (phase `deleted`), or whose
+/// quarantined copy someone removed at phase `deleting`: nothing is left to delete, so the
+/// restored item no longer matters. Recovery finishes even when the user moved or changed
+/// it since, and says so.
+#[test]
+fn recovery_finishes_once_the_package_is_gone_whatever_happened_to_the_restore() {
+    for workflow in [Workflow::RestoreDeletePackage, Workflow::RestoreFileDeletePackage] {
+        for (point, change) in [
+            ("removeProtection:after-deleted", "moved"),
+            ("removeProtection:after-deleted", "changed"),
+            ("removeProtection:after-deleting", "moved"),
+            ("removeProtection:after-deleting", "changed"),
+        ] {
+            let label = format!("{workflow:?} at {point}, {change}");
+            let fx = interrupted(workflow, point, Fault::Crash);
+            for tombstone in fs::read_dir(fx.data_root()).unwrap().map(|e| e.unwrap().path()) {
+                if tombstone.file_name().unwrap().to_str().unwrap().starts_with(".deleting-") {
+                    fs::remove_dir_all(tombstone).unwrap();
+                }
+            }
+            let restored = fx.share.join(fx.restored_names()[0]);
+            if change == "moved" {
+                fs::rename(&restored, fx.share.join("Moved by the user")).unwrap();
+            } else if fx.kind == ItemKind::Directory {
+                fs::write(restored.join("zero.txt"), b"edited after the restore").unwrap();
+            } else {
+                fs::write(&restored, b"edited after the restore").unwrap();
+            }
+            assert_eq!(recover_with(&fx, RecoveryDecision::RollBack).unwrap_err().code, ErrorCode::RecoveryRequired);
+            let outcome = recover_with(&fx, RecoveryDecision::Automatic).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(outcome.state, lockwell_core::ItemState::Unprotected, "{label}");
+            let says = if change == "moved" {
+                "no longer at"
+            } else {
+                "changed after the restore"
+            };
+            assert!(outcome.message.contains(says), "{label}: {}", outcome.message);
+            assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}");
+            assert!(!fx.launcher().exists(), "{label}: the launcher went with the package");
+            assert!(!fx.data_root().exists(), "{label}: the empty data root is removed");
+        }
+    }
+}
+
+/// A password change that recovery finishes puts the reminder it was asked for in place, as
+/// the change itself would have: the new one, or none, since the old one describes the old
+/// password. One that recovery rolls back keeps the old reminder.
+#[test]
+fn a_password_change_finished_by_recovery_applies_its_reminder() {
+    for (point, requested, after) in [
+        ("changePassword:after-committed", Some("the new hint"), Some("the new hint")),
+        ("changePassword:after-committed", None, None),
+        // Committed, but the journal still says `committing`.
+        ("changePassword:before-committed", Some("the new hint"), Some("the new hint")),
+        // Not committed yet: rolled back.
+        ("changePassword:after-committing", Some("the new hint"), Some("synthetic reminder")),
+        ("changePassword:after-staged", Some("the new hint"), Some("synthetic reminder")),
+    ] {
+        let label = format!("{point} asking for {requested:?}");
+        let fx = Fixture::new(Workflow::ChangePassword);
+        fx.setup(Workflow::ChangePassword);
+        let reminder = || crate::reminder::item_reminder(&fx.launcher()).unwrap();
+        assert_eq!(reminder().as_deref(), Some("synthetic reminder"), "{label}");
+        fx.faults.inject(point, Fault::Crash);
+        let crashed = change_password(
+            &fx.ctx,
+            ChangePasswordRequest {
+                launcher: fx.launcher(),
+                old: old_password(),
+                new: new_password(),
+                confirmation: new_password(),
+                reminder: requested.map(str::to_string),
+            },
+            &mut NoProgress,
+            &CancelToken::new(),
+        );
+        assert!(is_injected_crash(&crashed.unwrap_err()), "{label}");
+        fx.recover_all(&label);
+        assert_eq!(reminder().as_deref(), after, "{label}");
+        fx.assert_consistent(Workflow::ChangePassword, &label);
+    }
+}
+
 /// A failed attempt (wrong password) whose own rollback fails reports
 /// `RECOVERY_REQUIRED`, not the rollback's network error, and recovery then finishes it.
 #[test]

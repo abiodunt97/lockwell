@@ -93,7 +93,9 @@ pub(crate) fn expand_short_names(abs: &Path) -> Option<PathBuf> {
     }
 }
 
-fn long_path_name(path: &Path) -> Option<PathBuf> {
+/// `GetLongPathNameW` for an existing path: every short name in it replaced by the long
+/// name. `None` when it fails (a part doesn't exist, or a folder can't be listed).
+pub(crate) fn long_path_name(path: &Path) -> Option<PathBuf> {
     let wide = to_wide(path.as_os_str()).ok()?;
     let mut buf = vec![0u16; 512];
     loop {
@@ -125,17 +127,21 @@ pub(crate) fn is_link_or_reparse(md: &Metadata) -> bool {
 ///
 /// The directory is opened without following a reparse point, and the handle must be a
 /// plain directory (`PATH_UNSAFE` otherwise), so a swapped junction can't redirect the
-/// change. A volume without ACLs (FAT, exFAT) gives `PERMISSION_DENIED`.
+/// change. Through the same handle its owner must be the current user, SYSTEM or the
+/// Administrators group (`PATH_UNSAFE` otherwise): the owner of a folder can always change
+/// its ACL again, so a folder another user made first would never be private. A volume
+/// without ACLs (FAT, exFAT) gives `PERMISSION_DENIED`.
 pub(crate) fn restrict_dir_to_user(path: &Path) -> LwResult<()> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
@@ -210,6 +216,45 @@ pub(crate) fn restrict_dir_to_user(path: &Path) -> LwResult<()> {
         || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
     {
         return Err(LwError::new(ErrorCode::PathUnsafe, "private directory is a link or not a directory"));
+    }
+
+    let mut owner: PSID = ptr::null_mut();
+    let mut owner_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `handle.0` is open with READ_CONTROL. `owner` points into `owner_sd`, a
+    // LocalAlloc buffer owned by the guard below. The other outputs aren't asked for.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut owner_sd,
+        )
+    };
+    if rc != ERROR_SUCCESS || owner_sd.is_null() || owner.is_null() {
+        let e = std::io::Error::from_raw_os_error(rc as i32);
+        return Err(LwError::from_io(ErrorCode::PermissionDenied, "read the private directory's owner", &e));
+    }
+    let owner_sd = LocalBuf(owner_sd);
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: `owner` is a valid SID inside `owner_sd`, which is still alive. `text`
+    // receives a LocalAlloc string freed right after it's copied.
+    if unsafe { ConvertSidToStringSidW(owner, &mut text) } == 0 || text.is_null() {
+        return Err(LwError::internal("couldn't convert the private directory's owner to text"));
+    }
+    // SAFETY: on success `text` is a NUL-terminated string owned by this function.
+    let owner_text = unsafe { from_wide_ptr(text) }.to_string_lossy().into_owned();
+    // SAFETY: `text` was allocated by ConvertSidToStringSidW and is freed exactly once.
+    unsafe { LocalFree(text as *mut c_void) };
+    drop(owner_sd);
+    if !crate::appdirs::owner_may_hold_private_dir(&owner_text, &sid) {
+        return Err(LwError::new(
+            ErrorCode::PathUnsafe,
+            format!("private directory {} belongs to another account ({owner_text})", path.display()),
+        ));
     }
     // SAFETY: `handle.0` is open with WRITE_DAC and `dacl` is valid while `sd` lives. Owner,
     // group and SACL aren't changed.

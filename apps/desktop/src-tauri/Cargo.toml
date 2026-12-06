@@ -6,13 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 tauri = { version = "=2.12.7", features = ["custom-protocol"] }
 # Not used directly. Pins the webview crate under tauri-runtime-wry to a release that was
 # at least 14 days old (0.57.4 wasn't). default-features = false leaves wry's features
 # exactly as tauri sets them.
 wry = { version = "=0.57.3", default-features = false }
-tauri-plugin-single-instance = "=2.5.5"
 rfd = { version = "=0.18.0", default-features = false }
 serde.workspace = true
 lockwell-controller.workspace = true
@@ -20,9 +19,30 @@ lockwell-core.workspace = true
 lockwell-platform.workspace = true
 lockwell-engine-api.workspace = true
 
-[target.'cfg(windows)'.build-dependencies]
+# rfd needs a dialog backend on Linux. The XDG desktop portal is the one GNOME, KDE and
+# Flatpak use, and it adds only pollster. Its GTK 3 backend can't be used: it links a newer
+# gtk-sys than Tauri's, and only 1 crate may link GTK.
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
+
+# 1 app per user. On macOS the plugin's socket is a fixed path in the shared /tmp, so the
+# app uses its own socket in Lockwell's private runtime folder there (src/single_instance.rs).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri-plugin-single-instance = "=2.5.5"
+
+# Touch ID unlock (src/touch_id.rs) talks JSON to its helper and wipes what it sent. The
+# macFUSE setup (src/macfuse.rs) checks the download's SHA-256. The single-instance socket
+# (src/single_instance.rs) runs on Tokio, which Tauri runs on too.
+[target.'cfg(target_os = "macos")'.dependencies]
+serde_json.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
 tauri-build = "=2.7.6"
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 tokio.workspace = true
 tempfile.workspace = true

@@ -7,7 +7,8 @@
 //! Scenarios: `normal`, `version2`, `other-engine`, `exit-at-start`, `hang-at-start`, `noisy-stderr`,
 //! `crash-on-import`, `hang-on-import`, `hang-on-list`, `slow-import`, `bad-line-on-list`,
 //! `summary-mismatch`, `sticky-mount`, `ignore-eof`, `old-worker` (no single file capabilities),
-//! `wrong-file-entry`, `two-file-entries`, `bad-metadata`.
+//! `wrong-file-entry`, `two-file-entries`, `bad-metadata`, `lost-writes` (2 failed writes),
+//! `vanished` (the mount ends with an uncertain answer).
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -147,7 +148,8 @@ impl Worker {
                     json!({"protocolVersion":version,"engine":engine,"engineVersion":"fake 1","javaVersion":"0",
                            "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,
                                            "exportTree":true,"rewrap":true,"importFile":files,"exportFile":files,
-                                           "metadata":files,"mountRoot":files,"mount":true,"mountProviders":["FakeFs"]}}),
+                                           "metadata":files,"mountRoot":files,"mountActivity":files,
+                                           "failedWrites":files,"mount":true,"mountProviders":["FakeFs"]}}),
                 );
             }
             "initialize" => {
@@ -199,13 +201,35 @@ impl Worker {
             }
             "unmount" => {
                 self.mounted = false;
-                ok(id, json!({"status":"clean"}));
+                match self.scenario.as_str() {
+                    "lost-writes" => ok(id, json!({"status":"clean","mounted":false,"failedWrites":2})),
+                    "vanished" => ok(id, json!({"status":"uncertain","mounted":false,"failedWrites":0})),
+                    // An old worker's answer.
+                    _ => ok(id, json!({"status":"clean"})),
+                }
+            }
+            "mountActivity" => {
+                if self.mounted {
+                    let failed = if self.scenario == "lost-writes" { 2 } else { 0 };
+                    ok(id, json!({"openHandles":0,"idleMillis":10,"failedWrites":failed}));
+                } else {
+                    err(id, "INVALID_SELECTION", "handle isn't mounted");
+                }
             }
             "rewrapStage" | "rewrapCommit" | "rewrapAbort" => ok(id, json!({})),
             "rewrapFinish" => ok(id, json!({"oldPasswordRejected": true})),
             "cancel" => ok(id, json!({})),
             "shutdown" => {
-                ok(id, json!({}));
+                if self.scenario == "vanished" {
+                    // Like the worker: everything is closed, nothing is left to retry.
+                    err(
+                        id,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        "a mount ended, but not every change could be confirmed on storage",
+                    );
+                } else {
+                    ok(id, json!({}));
+                }
                 std::process::exit(0);
             }
             _ => err(id, "PROTOCOL", "unknown op"),

@@ -1,5 +1,6 @@
 package dev.lockwell.worker;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -18,32 +19,92 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntSupplier;
 
 /**
  * The handles {@link CountingFileSystem} hands out. Each one passes every call to the handle it
  * wraps and gives its {@link OpenHandles.Ticket} back when it's closed: exactly once, and also
  * when the wrapped close throws.
+ *
+ * <p>A handle that could change a file and whose changes then fail to reach storage adds that
+ * file to the view's failed writes (protocol section 4.11), so each file counts once. cryptofs 2.8.0
+ * holds back the error of a chunk it failed to write until the next flush, force or close, and
+ * the mount providers ignore an error from closing a file, so without the count nobody would
+ * hear about it.
  */
 final class CountingChannels {
+
+    /** Set while {@link #flushing} runs a FUSE {@code flush} on this thread. */
+    private static final ThreadLocal<Boolean> FLUSHING = new ThreadLocal<>();
 
     private CountingChannels() {
     }
 
     /**
+     * Runs {@code flush}, a FUSE {@code flush} of 1 open file, on this thread. A file channel
+     * forced inside it skips the force when nothing changed through it since its last full force,
+     * so closing a file that was only read stays cheap.
+     */
+    static int flushing(IntSupplier flush) {
+        FLUSHING.set(Boolean.TRUE);
+        try {
+            return flush.getAsInt();
+        } finally {
+            FLUSHING.remove();
+        }
+    }
+
+    private static boolean isFlushing() {
+        return FLUSHING.get() == Boolean.TRUE;
+    }
+
+    /** Adds a handle's file to the failed writes, the first time the handle fails only. */
+    static final class FailureCount {
+        private final FailedWrites total;
+        private final String file;
+        private final AtomicBoolean counted = new AtomicBoolean();
+
+        /** {@code file} is the path in the vault the handle was opened with. */
+        FailureCount(FailedWrites total, String file) {
+            this.total = total;
+            this.file = file;
+        }
+
+        void failed() {
+            if (counted.compareAndSet(false, true)) {
+                total.failed(file);
+            }
+        }
+    }
+
+    /**
      * A file channel. {@code close()} runs {@link #implCloseChannel()} once at most. A channel
-     * that changed the file forces it to storage before it closes, so a file a program saved and
-     * closed is on storage, not only in a cache, by the time the mount reports nothing open and a
-     * lock can go ahead.
+     * opened for writing counts as changed from the start, because cryptofs writes a new file's
+     * header and a truncation on open only at close. A changed channel forces the file to
+     * storage before it closes, so a file a program saved and closed is on storage, not only in
+     * a cache, by the time the mount reports nothing open and a lock can go ahead.
+     *
+     * <p>A force or close of a channel opened for writing that fails counts as a failed write.
      */
     static final class File extends FileChannel {
         private final FileChannel inner;
         private final OpenHandles.Ticket ticket;
-        /** Set by every call that can change the file. Read once, at close. */
+        private final boolean writable;
+        private final FailureCount failure;
+        /** Changes through this channel that no full force has reached yet. */
         private volatile boolean changed;
 
         File(FileChannel inner, OpenHandles.Ticket ticket) {
+            this(inner, ticket, false, new FailureCount(new FailedWrites(), "file"));
+        }
+
+        File(FileChannel inner, OpenHandles.Ticket ticket, boolean writable, FailureCount failure) {
             this.inner = inner;
             this.ticket = ticket;
+            this.writable = writable;
+            this.failure = failure;
+            this.changed = writable;
         }
 
         @Override
@@ -91,9 +152,30 @@ final class CountingChannels {
             return this;
         }
 
+        /**
+         * Inside {@link CountingChannels#flushing} a channel with nothing new since its last full
+         * force does nothing. A failure counts as a failed write: cryptofs keeps the error of a
+         * chunk it couldn't write, so those changes are lost.
+         */
         @Override
         public void force(boolean metaData) throws IOException {
-            inner.force(metaData);
+            boolean before = changed;
+            if (isFlushing() && !before) {
+                return;
+            }
+            // Cleared first, so a write while the force runs marks the channel again.
+            if (metaData) {
+                changed = false;
+            }
+            try {
+                inner.force(metaData);
+            } catch (IOException e) {
+                changed |= before;
+                if (writable || before) {
+                    failure.failed();
+                }
+                throw e;
+            }
         }
 
         @Override
@@ -143,17 +225,28 @@ final class CountingChannels {
         @Override
         protected void implCloseChannel() throws IOException {
             try {
-                IOException forceFailed = null;
+                IOException failed = null;
                 if (changed) {
                     try {
                         inner.force(true);
                     } catch (IOException e) {
-                        forceFailed = e;
+                        failed = e;
                     }
                 }
-                inner.close();
-                if (forceFailed != null) {
-                    throw forceFailed;
+                try {
+                    inner.close();
+                } catch (IOException e) {
+                    if (failed == null) {
+                        failed = e;
+                    } else {
+                        failed.addSuppressed(e);
+                    }
+                }
+                if (failed != null) {
+                    if (writable || changed) {
+                        failure.failed();
+                    }
+                    throw failed;
                 }
             } finally {
                 ticket.release();
@@ -161,14 +254,21 @@ final class CountingChannels {
         }
     }
 
-    /** A byte channel that isn't a file channel. */
+    /** A byte channel that isn't a file channel. A failed close of a writable one counts as a failed write. */
     static final class Seekable implements SeekableByteChannel {
         private final SeekableByteChannel inner;
         private final OpenHandles.Ticket ticket;
+        private final FailureCount failure;
 
         Seekable(SeekableByteChannel inner, OpenHandles.Ticket ticket) {
+            this(inner, ticket, null);
+        }
+
+        /** {@code failure} is null for a channel that can't change the file. */
+        Seekable(SeekableByteChannel inner, OpenHandles.Ticket ticket, FailureCount failure) {
             this.inner = inner;
             this.ticket = ticket;
+            this.failure = failure;
         }
 
         @Override
@@ -210,22 +310,43 @@ final class CountingChannels {
 
         @Override
         public void close() throws IOException {
-            try {
-                inner.close();
-            } finally {
-                ticket.release();
-            }
+            closeCounted(inner, ticket, failure);
         }
     }
 
-    /** An asynchronous file channel. */
+    /**
+     * Closes {@code inner} and gives {@code ticket} back. A failed close counts as a failed write
+     * when {@code failure} isn't null.
+     */
+    private static void closeCounted(Closeable inner, OpenHandles.Ticket ticket, FailureCount failure)
+            throws IOException {
+        try {
+            inner.close();
+        } catch (IOException e) {
+            if (failure != null) {
+                failure.failed();
+            }
+            throw e;
+        } finally {
+            ticket.release();
+        }
+    }
+
+    /** An asynchronous file channel. A failed close of a writable one counts as a failed write. */
     static final class Async extends AsynchronousFileChannel {
         private final AsynchronousFileChannel inner;
         private final OpenHandles.Ticket ticket;
+        private final FailureCount failure;
 
         Async(AsynchronousFileChannel inner, OpenHandles.Ticket ticket) {
+            this(inner, ticket, null);
+        }
+
+        /** {@code failure} is null for a channel that can't change the file. */
+        Async(AsynchronousFileChannel inner, OpenHandles.Ticket ticket, FailureCount failure) {
             this.inner = inner;
             this.ticket = ticket;
+            this.failure = failure;
         }
 
         @Override
@@ -287,11 +408,7 @@ final class CountingChannels {
 
         @Override
         public void close() throws IOException {
-            try {
-                inner.close();
-            } finally {
-                ticket.release();
-            }
+            closeCounted(inner, ticket, failure);
         }
     }
 
@@ -350,14 +467,20 @@ final class CountingChannels {
         }
     }
 
-    /** An output stream. */
+    /** An output stream. A failed close counts as a failed write. */
     static final class Output extends OutputStream {
         private final OutputStream inner;
         private final OpenHandles.Ticket ticket;
+        private final FailureCount failure;
 
         Output(OutputStream inner, OpenHandles.Ticket ticket) {
+            this(inner, ticket, new FailureCount(new FailedWrites(), "file"));
+        }
+
+        Output(OutputStream inner, OpenHandles.Ticket ticket, FailureCount failure) {
             this.inner = inner;
             this.ticket = ticket;
+            this.failure = failure;
         }
 
         @Override
@@ -377,11 +500,7 @@ final class CountingChannels {
 
         @Override
         public void close() throws IOException {
-            try {
-                inner.close();
-            } finally {
-                ticket.release();
-            }
+            closeCounted(inner, ticket, failure);
         }
     }
 

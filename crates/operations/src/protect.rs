@@ -23,11 +23,11 @@ use lockwell_core::{
 use lockwell_descriptor::Descriptor;
 use lockwell_engine_api::{FILE_CONTENT_DIR, ITEM_METADATA_PATH, METADATA_DIR, TreeEntry, VaultEngine, VaultHandle};
 use lockwell_storage::{
-    FileDigest, Inventory, InventoryKind, fsx,
+    FileDigest, Inventory, InventoryKind, ScanIssue, fsx,
     hash::hash_inventory_files,
     names::nfc,
     remove::{remove_app_owned_tree, remove_file_verified, remove_tree_verified},
-    scan::{diff_inventories, scan_file, scan_tree},
+    scan::{ScanReport, diff_inventories, scan_file, scan_tree},
 };
 use sha2::{Digest, Sha256};
 
@@ -37,11 +37,12 @@ use crate::journal::{JournalRecord, now_unix};
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
 use crate::reminder::{check_reminder, write_reminder};
 use crate::selection::{
-    ProtectPreflight, check_directory_chain, exists, holds_no_data, preflight, preflight_file_with, require_absent,
-    write_error,
+    check_directory_chain, exists, holds_no_data, preflight, preflight_file_with, require_absent, write_error,
 };
 use crate::tx::Tx;
-use crate::verify::{Expected, compare, expected_from_entries, expected_from_inventory, require_no_hidden_items};
+use crate::verify::{
+    Expected, compare, expected_from_entries, expected_from_inventory, inventory_for_compare, require_no_hidden_items,
+};
 
 /// The files of a new package that nothing flushed while they were written: the records
 /// cryptofs keeps next to the encrypted files (`dir.c9r` folder IDs, `dirid.c9r` backups,
@@ -195,7 +196,12 @@ fn convert(
     let reminder = check_reminder(request.reminder.as_deref(), &request.password)?;
     let _local_lock = ctx.journal.lock_conversion()?;
     report_phase(progress, ProgressPhase::Enumerating, 0, 0);
-    let selection = select(ctx, kind, &request.source, request.display_stem.as_deref(), cancel)?;
+    let selection = match kind {
+        ItemKind::Directory => {
+            preflight(ctx, &request.source, request.display_stem.as_deref(), Some(request.original), cancel)
+        }
+        ItemKind::File => preflight_file_with(ctx, &request.source, request.display_stem.as_deref(), cancel),
+    }?;
     let op = OperationId::new_random();
     let package = PackageId::new_random();
     let stem = request.display_stem.as_deref().unwrap_or(&selection.name);
@@ -228,7 +234,8 @@ fn convert(
             ClaimPurpose::Conversion,
             ClaimIds { operation_id: Some(op), session_id: None },
             ctx.device_label.as_deref(),
-        )?;
+        )
+        .map_err(|error| conversion_busy(&paths.conversion_dir, error))?;
         tx.record_mut().claim_token = Some(claim.token().clone());
         tx.phase("claimed")?;
         require_absent(&paths.launcher)?;
@@ -285,7 +292,11 @@ fn convert(
             .map_err(|error| write_error(ErrorCode::WriteOutcomeUnknown, "flushing the encrypted copy", &error))?;
         ctx.fault("protect:after-flush")?;
 
-        let current = scan_original(ctx, kind, &paths.source, cancel)?;
+        let mut report = scan_report(ctx, kind, &paths.source, cancel)?;
+        if kind == ItemKind::Directory && request.original == OriginalPolicy::Keep {
+            report.blocking.retain(|issue| !crate::selection::only_blocks_cleanup(issue));
+        }
+        let current = report.into_inventory()?;
         if !diff_inventories(&selection.inventory, &current).is_empty() {
             return Err(LwError::new(ErrorCode::SourceChanged, "source changed during conversion"));
         }
@@ -293,6 +304,10 @@ fn convert(
         cancel.check()?;
         coordination::verify_held(&claim)?;
         tx.record_mut().verified_tree_digest = Some(tree_digest(&expected));
+        if let Original::File(digest) = &baseline {
+            tx.record_mut().original_file_digest = Some(hex::encode(digest.sha256));
+        }
+        tx.record_mut().original_file_id = source_file_id(kind, &paths.source)?;
         tx.phase("retiring")?;
         cancel.check()?;
         report_phase(progress, ProgressPhase::Finalising, selection.inventory.files, selection.inventory.bytes);
@@ -302,7 +317,7 @@ fn convert(
         let commit = CancelToken::new();
         let mut finalising = PhaseProgress(progress, ProgressPhase::Finalising);
         let progress = &mut finalising;
-        let retired = scan_original(ctx, kind, &paths.retired, &commit)?;
+        let retired = scan_original_for_compare(ctx, kind, &paths.retired, &commit)?;
         check_original(&baseline, &retired, false, progress, &commit)?;
         tx.phase("promoting")?;
         rename(&staging.staging_dir, &final_layout.package_dir)?;
@@ -321,11 +336,15 @@ fn convert(
         let original = if request.original == OriginalPolicy::Delete {
             progress.1 = ProgressPhase::CleaningUp;
             report_phase(progress, ProgressPhase::CleaningUp, selection.inventory.files, selection.inventory.bytes);
-            let retired = scan_original(ctx, kind, &paths.retired, &commit)?;
+            // The whole tree must match before `cleaning` is journaled: from then on recovery
+            // accepts a tree with entries missing, which cleanup took. Hashing it again right
+            // after would add nothing: the removal rescans it and checks each entry's size,
+            // time and identity as it deletes it.
+            let blocked = |error| cleanup_blocked(ctx, kind, &paths.retired, op, error);
+            let retired = scan_original(ctx, kind, &paths.retired, &commit).map_err(blocked)?;
             check_original(&baseline, &retired, false, progress, &commit)?;
             tx.phase("cleaning")?;
-            check_original(&baseline, &retired, false, progress, &commit)?;
-            remove_original(ctx, kind, &paths.retired, &retired, &commit)?;
+            remove_original(ctx, kind, &paths.retired, &retired, &commit).map_err(blocked)?;
             require_absent(&paths.retired)?;
             OriginalDisposition::Deleted
         } else {
@@ -345,8 +364,8 @@ fn convert(
                 return Err(error);
             }
             let record = tx.into_record();
-            // If retirement never happened, recovery can discard owned staging immediately.
-            if rollback(ctx, &record, &paths, None, progress, cancel).is_ok() {
+            // Finish safe rollback even when cancellation stopped the conversion.
+            if rollback(ctx, &record, &paths, None, progress, &CancelToken::new()).is_ok() {
                 return Err(error);
             }
             let code = if error.code == ErrorCode::PlaintextCleanupIncomplete {
@@ -390,7 +409,7 @@ fn convert(
         dirs: selection.inventory.dirs,
         bytes: selection.inventory.bytes,
         original,
-        warnings: selection.warnings.iter().map(ToString::to_string).collect(),
+        warnings: lockwell_storage::describe_warnings(&selection.warnings),
     })
 }
 
@@ -411,7 +430,14 @@ fn report_phase(sink: &mut dyn ProgressSink, phase: ProgressPhase, files_total: 
 /// app-owned staging). Retired but not promoted: roll back by renaming the original back
 /// (no-replace) and removing staging. Promoted or published: roll forward (publish the
 /// launcher if missing, which isn't destructive), then cleanup of the original requires
-/// `password` and a full re-verification of the retired tree against the vault.
+/// `password` and a full re-verification of the retired tree against the vault. Rolling
+/// forward always reads the whole vault with `password` first. Once that matches the
+/// verified conversion, a retired original that's gone (the user deleted or moved it after
+/// checking the encrypted copy) doesn't stop the conversion from finishing: nothing is
+/// deleted, and the message says so. With the keep-original policy it's never required.
+/// If we can identify the renamed-back original before cleanup, keep both copies
+/// ([`keep_original_back`]). Otherwise finish around anything at the old name once the vault
+/// is verified. Neither direction needs the conversion's claim on the parent.
 /// Ambiguous evidence: `RECOVERY_REQUIRED`, preserve everything.
 pub(crate) fn recover(
     ctx: &OpContext,
@@ -442,27 +468,48 @@ pub(crate) fn recover(
             message: format!("Original {} is at {}", noun(paths.kind), paths.source.display()),
         });
     }
+    let source_occupied = exists(&paths.source)?;
+    let retired_present = exists(&paths.retired)?;
+    let original_back = source_occupied
+        && !retired_present
+        && record.original_file_id.is_some()
+        && source_file_id(paths.kind, &paths.source)? == record.original_file_id;
+    if original_back
+        && matches!(record.phase.as_str(), "promoting" | "promoted" | "published")
+        && !exists(&staging.staging_dir)?
+    {
+        return keep_original_back(ctx, record, &paths, &final_layout, decision);
+    }
     if decision == RecoveryDecision::RollBack || exists(&staging.staging_dir)? {
         return Err(needs_recovery("the package was promoted or both package candidates exist. All data was kept"));
     }
-    require_absent(&paths.source)?;
+    // Finish around the occupied source name only when there's no retired tree left to clean.
+    let was_cleaning = record.phase == "cleaning";
+    let leave_source = source_occupied && !retired_present;
+    if !leave_source {
+        require_absent(&paths.source)?;
+    }
     check_directory_chain(&final_layout.coordination_dir)?;
     let marker = coordination::read_txn_marker(&final_layout.coordination_dir)?;
     let id = record.engine_vault_id.ok_or_else(|| needs_recovery("journal has no verified vault ID"))?;
     let descriptor = Descriptor::new(paths.kind, package, id);
     let delete = record.delete_original.ok_or_else(|| needs_recovery("journal has no cleanup policy"))?;
     let mut tx = Tx::resume(ctx, record, Some(final_layout.coordination_dir.clone()));
+    // The retired original wasn't where the conversion left it, and Lockwell didn't remove it.
+    let mut original_gone = false;
     if tx.record().phase != "complete" {
         require_marker(marker.as_ref(), tx.record())?;
-        check_conversion_claim(&paths.conversion_dir, tx.record(), false)?;
         let password = password.ok_or_else(|| needs_recovery("enter the vault password to resume conversion"))?;
         let mut engine = ctx.engines.spawn()?;
         let tree = read_vault(engine.as_mut(), &final_layout.vault_dir, password, id, progress, cancel)?;
         engine.shutdown()?;
         let expected = original_from_vault(paths.kind, tx.record(), &check_recovery_tree(tx.record(), &tree)?)?;
+        // From here the vault is proven to hold the whole verified original, so nothing
+        // depends on the retired original any more.
         let remaining = if exists(&paths.retired)? {
             if delete {
-                let retired = scan_original(ctx, paths.kind, &paths.retired, cancel)?;
+                let retired = scan_original(ctx, paths.kind, &paths.retired, cancel)
+                    .map_err(|error| cleanup_blocked(ctx, paths.kind, &paths.retired, op, error))?;
                 check_original(&expected, &retired, tx.record().phase == "cleaning", progress, cancel)?;
                 Some(retired)
             } else {
@@ -471,9 +518,10 @@ pub(crate) fn recover(
                 None
             }
         } else {
-            if tx.record().phase != "cleaning" || !delete {
-                return Err(needs_recovery("the retired original is missing before recorded cleanup"));
-            }
+            // Gone before Lockwell's own cleanup removed it: the user checked the encrypted
+            // copy and deleted it, as the recovery runbook allows, or moved it. There's
+            // nothing left to delete, so the conversion can finish.
+            original_gone = !(delete && tx.record().phase == "cleaning");
             None
         };
         if !exists(&paths.launcher)? {
@@ -484,10 +532,13 @@ pub(crate) fn recover(
             cancel.check()?;
             tx.phase("cleaning")?;
             check_original(&expected, &retired, true, progress, &CancelToken::new())?;
-            remove_original(ctx, paths.kind, &paths.retired, &retired, &CancelToken::new())?;
+            remove_original(ctx, paths.kind, &paths.retired, &retired, &CancelToken::new())
+                .map_err(|error| cleanup_blocked(ctx, paths.kind, &paths.retired, op, error))?;
             require_absent(&paths.retired)?;
         }
-        require_absent(&paths.source)?;
+        if !leave_source {
+            require_absent(&paths.source)?;
+        }
         tx.phase("complete")?;
     } else {
         if marker.is_some() {
@@ -496,23 +547,104 @@ pub(crate) fn recover(
         load_expected(&paths.launcher, &descriptor)?;
         if delete {
             require_absent(&paths.retired)?;
+        } else {
+            original_gone = !exists(&paths.retired)?;
         }
     }
     clear_conversion_claim(&paths.conversion_dir, tx.record())?;
     tx.finish()?;
-    let message = if delete {
-        format!("Protected {} is at {}", noun(paths.kind), paths.launcher.display())
+    let protected = format!("Protected {} is at {}", noun(paths.kind), paths.launcher.display());
+    let (state, message) = if leave_source {
+        let source = paths.source.display();
+        let what = if original_back && was_cleaning {
+            format!(
+                "Lockwell left the unencrypted {} at {source} in place. It may be incomplete because cleanup had started",
+                noun(paths.kind)
+            )
+        } else {
+            format!("Lockwell left the contents at {source} in place. They may contain separate unencrypted data")
+        };
+        (ItemState::Locked, format!("{protected}. {what}"))
+    } else if original_gone {
+        let note = format!(
+            "The original was no longer at {}, so Lockwell deleted nothing. If you moved it, that copy isn't encrypted",
+            paths.retired.display()
+        );
+        (ItemState::Locked, format!("{protected}. {note}"))
+    } else if delete {
+        (ItemState::Locked, protected)
     } else {
-        format!("Encrypted copy created. Original still exists at {}", paths.retired.display())
+        (
+            ItemState::Unprotected,
+            format!("Encrypted copy created. Original still exists at {}", paths.retired.display()),
+        )
+    };
+    Ok(RecoveryOutcome { operation_id: op, state, message })
+}
+
+/// The package was promoted, then the original came back under its own name and nothing
+/// is at the retired name: the user renamed the retired original back, as recovery runbook
+/// section 4.2 says for a conversion that didn't publish its launcher or doesn't open.
+/// Cleanup never started (the phase is before `cleaning`), so the original is whole as far
+/// as Lockwell is concerned, and the package holds an encrypted copy of it.
+///
+/// Lockwell keeps both and deletes nothing: not the user's original, and not the package,
+/// which may still be the only complete copy if the user changed the original since. It
+/// clears this conversion's marker in the package, its claim on the parent and its journal
+/// record, and says what's left. `--finish` (RollForward) is refused: the
+/// conversion can't be completed with the original back in place.
+fn keep_original_back(
+    ctx: &OpContext,
+    record: JournalRecord,
+    paths: &ConversionPaths,
+    layout: &PackageLayout,
+    decision: RecoveryDecision,
+) -> LwResult<RecoveryOutcome> {
+    if decision == RecoveryDecision::RollForward {
+        return Err(needs_recovery(
+            "the original is back at its own name, so the conversion can't be finished. Run recover without \
+             --finish to keep the original and stop the conversion",
+        ));
+    }
+    check_original_path(paths.kind, &paths.source)?;
+    check_directory_chain(&layout.package_dir)?;
+    let marker_dir = if exists(&layout.coordination_dir)? {
+        check_directory_chain(&layout.coordination_dir)?;
+        if let Some(marker) = coordination::read_txn_marker(&layout.coordination_dir)? {
+            require_marker(Some(&marker), &record)?;
+        }
+        Some(layout.coordination_dir.clone())
+    } else {
+        None
+    };
+    let launcher = exists(&paths.launcher)?.then(|| paths.launcher.clone());
+    let op = record.operation_id;
+    clear_conversion_claim(&paths.conversion_dir, &record)?;
+    Tx::resume(ctx, record, marker_dir).finish()?;
+    tracing::warn!(
+        package = %lockwell_core::layout::path_tag(&layout.package_dir),
+        "a conversion was stopped because its original was renamed back. Its encrypted copy was kept"
+    );
+    let kept = match &launcher {
+        None => format!(
+            "The conversion stopped before its launcher was published, so the encrypted copy at {} isn't used by \
+             anything",
+            layout.package_dir.display()
+        ),
+        Some(launcher) => format!(
+            "The encrypted copy at {} and its launcher {} were kept",
+            layout.package_dir.display(),
+            launcher.display()
+        ),
     };
     Ok(RecoveryOutcome {
         operation_id: op,
-        state: if delete {
-            ItemState::Locked
-        } else {
-            ItemState::Unprotected
-        },
-        message,
+        state: ItemState::Unprotected,
+        message: format!(
+            "Original {noun} is at {source}. {kept}. Nothing was deleted",
+            noun = noun(paths.kind),
+            source = paths.source.display(),
+        ),
     })
 }
 
@@ -574,6 +706,12 @@ impl ConversionPaths {
     }
 }
 
+/// Undo a conversion that hadn't promoted its package: put the retired original back after
+/// checking it against the staged vault, then remove the staging folder. Only a staging
+/// folder this journal record proves is its own is removed: it carries the operation ID in
+/// its name, and either this conversion's marker or no data at all. The conversion's claim
+/// on the parent isn't needed for that, so a claim that's gone or damaged doesn't stop it
+/// ([`clear_conversion_claim`]).
 fn rollback(
     ctx: &OpContext,
     record: &JournalRecord,
@@ -629,7 +767,6 @@ fn rollback(
             }
             unmarked_stage = true;
         }
-        check_conversion_claim(&paths.conversion_dir, record, false)?;
     }
     if has_retired {
         if !has_stage || unmarked_stage || !matches!(record.phase.as_str(), "retiring" | "retired" | "promoting") {
@@ -642,11 +779,44 @@ fn rollback(
         let tree = read_vault(engine.as_mut(), &staging.vault_dir, password, id, progress, cancel)?;
         engine.shutdown()?;
         let expected = original_from_vault(paths.kind, record, &check_recovery_tree(record, &tree)?)?;
-        let retired = scan_original(ctx, paths.kind, &paths.retired, cancel)?;
+        let retired = scan_original_for_compare(ctx, paths.kind, &paths.retired, cancel)?;
         check_original(&expected, &retired, false, progress, cancel)?;
         rename(&paths.retired, &paths.source)?;
     }
     check_original_path(paths.kind, &paths.source)?;
+    if !has_retired
+        && has_stage
+        && !unmarked_stage
+        && record.verified_tree_digest.is_some()
+        && exists(&staging.vault_dir)?
+    {
+        // A name might have reappeared after retirement, even with the original file ID.
+        // Only discard the verified staging copy if the plaintext content still matches.
+        let source = scan_original_for_compare(ctx, paths.kind, &paths.source, cancel)?;
+        let matches = match snapshot_original(paths.kind, &source, progress, cancel)? {
+            Original::Tree(tree) => record.verified_tree_digest.as_deref() == Some(tree_digest(&tree).as_str()),
+            Original::File(digest) => match &record.original_file_digest {
+                Some(expected) => *expected == hex::encode(digest.sha256),
+                None => {
+                    // Older file journals only recorded the digest of the encrypted tree.
+                    let password = password
+                        .ok_or_else(|| needs_recovery("enter the vault password to verify the original file"))?;
+                    let id =
+                        record.engine_vault_id.ok_or_else(|| needs_recovery("journal has no verified vault ID"))?;
+                    let mut engine = ctx.engines.spawn()?;
+                    let tree = read_vault(engine.as_mut(), &staging.vault_dir, password, id, progress, cancel)?;
+                    engine.shutdown()?;
+                    original_from_vault(paths.kind, record, &check_recovery_tree(record, &tree)?)?
+                        == Original::File(digest)
+                }
+            },
+        };
+        if !matches {
+            return Err(needs_recovery(
+                "the original path no longer holds the verified data. The encrypted staging copy was kept",
+            ));
+        }
+    }
     if has_stage {
         // The vault first and the marker last, so an interrupted removal leaves a staging
         // folder that still has its marker or holds no data, and rollback can run again.
@@ -681,34 +851,63 @@ fn require_marker(marker: Option<&TxnMarker>, record: &JournalRecord) -> LwResul
     }
 }
 
-fn check_conversion_claim(dir: &Path, record: &JournalRecord, allow_released: bool) -> LwResult<ClaimStatus> {
+/// True when `status` is this conversion's claim on the parent. The token proves it. A record
+/// without a token stopped between taking the claim and journaling its token (phase
+/// `claimed` journals it): then the claim's operation ID, which only this conversion uses, is
+/// the proof.
+fn is_own_conversion_claim(status: &ClaimStatus, record: &JournalRecord) -> bool {
+    matches!(status, ClaimStatus::Held(info)
+        if info.purpose == ClaimPurpose::Conversion
+        && info.operation_id == Some(record.operation_id)
+        && record.claim_token.as_ref().is_none_or(|token| token.ct_eq(&info.token)))
+}
+
+/// The conversion claim of this parent couldn't be taken. When another protect holds it
+/// (`ITEM_BUSY`), say so instead of calling the item busy, and when its record is missing or
+/// damaged, so that no conversion can ever match it, how to clear it.
+fn conversion_busy(dir: &Path, error: LwError) -> LwError {
+    if error.code != ErrorCode::ItemBusy {
+        return error;
+    }
+    match coordination::inspect(dir) {
+        Ok(ClaimStatus::Held(info)) => LwError::new(
+            ErrorCode::ItemBusy,
+            format!(
+                "another protect is running in this folder ({}). If it stopped, finish it with lockwell pending and \
+                 lockwell recover on that computer. If no computer lists it, clear the claim with lockwell \
+                 recover-claim and this folder",
+                ClaimStatus::Held(info).describe()
+            ),
+        ),
+        Ok(ClaimStatus::Incomplete | ClaimStatus::Unreadable(_)) => LwError::new(
+            ErrorCode::ItemBusy,
+            "another protect is running in this folder, or one stopped while it was starting and left a claim \
+             without a readable record. If no Lockwell device is protecting anything in this folder, clear it with \
+             lockwell recover-claim and this folder",
+        ),
+        _ => error,
+    }
+}
+
+/// Release this conversion's claim on the parent, if it still holds it. Recovery doesn't
+/// need the claim to be its own: every folder it removes or renames carries this
+/// conversion's operation ID and is checked against the journal and the verified vault
+/// first, and nothing it does replaces anything. So a claim that's free, another
+/// conversion's, or a folder without a readable record (a protect that stopped while
+/// taking it, or a record damaged since) is left alone. The last kind is cleared with
+/// `lockwell recover-claim <folder>` ([`crate::stale_claim::clear_stale_conversion_claim`]).
+fn clear_conversion_claim(dir: &Path, record: &JournalRecord) -> LwResult<()> {
     if exists(dir)? {
         check_directory_chain(dir)?;
     }
     let observed = coordination::inspect(dir)?;
-    // The token proves the claim is this conversion's. A record without a token stopped
-    // between taking the claim and journaling its token (phase `claimed` journals it): then
-    // the claim's operation ID, which only this conversion uses, is the proof.
-    let ours = |info: &coordination::ClaimInfo| {
-        info.purpose == ClaimPurpose::Conversion
-            && info.operation_id == Some(record.operation_id)
-            && record.claim_token.as_ref().is_none_or(|token| token.ct_eq(&info.token))
-    };
-    match &observed {
-        ClaimStatus::Held(info) if ours(info) => Ok(observed),
-        ClaimStatus::Free if allow_released => Ok(observed),
-        // Another conversion can acquire this directory after ours releases it.
-        ClaimStatus::Held(info) if allow_released && info.operation_id != Some(record.operation_id) => {
-            Ok(ClaimStatus::Free)
-        }
-        _ => Err(needs_recovery("the conversion claim cannot be matched to the journal")),
-    }
-}
-
-fn clear_conversion_claim(dir: &Path, record: &JournalRecord) -> LwResult<()> {
-    let observed = check_conversion_claim(dir, record, true)?;
-    if !observed.is_free() {
+    if is_own_conversion_claim(&observed, record) {
         coordination::clear_stale(dir, &observed)?;
+    } else if !observed.is_free() {
+        tracing::info!(
+            dir = %lockwell_core::layout::path_tag(dir),
+            "a conversion claim that isn't this operation's was left in place"
+        );
     }
     Ok(())
 }
@@ -843,17 +1042,15 @@ pub(crate) fn tree_digest(tree: &BTreeMap<String, Expected>) -> String {
     hex::encode(hash.finalize())
 }
 
-/// The selection checks for `kind`.
-fn select(
-    ctx: &OpContext,
-    kind: ItemKind,
-    source: &Path,
-    stem: Option<&str>,
-    cancel: &CancelToken,
-) -> LwResult<ProtectPreflight> {
-    match kind {
-        ItemKind::Directory => preflight(ctx, source, stem, cancel),
-        ItemKind::File => preflight_file_with(ctx, source, stem, cancel),
+fn source_file_id(kind: ItemKind, path: &Path) -> LwResult<Option<(u64, u128)>> {
+    let expected = match kind {
+        ItemKind::Directory => fsx::EntryType::Dir,
+        ItemKind::File => fsx::EntryType::File,
+    };
+    match fsx::lstat(path) {
+        Ok(info) if info.entry_type == expected => Ok(info.file_id),
+        Ok(_) => Ok(None),
+        Err(error) => Err(fsx::map_io_error(ErrorCode::SourceChanged, "checking the original's identity", &error)),
     }
 }
 
@@ -867,13 +1064,92 @@ enum Original {
     File(FileDigest),
 }
 
-/// Scan the original folder or file at `path` (no links followed, blocking issues refused).
+/// Scan the original folder or file at `path` (no links followed, blocking issues refused),
+/// before it's deleted: an entry this account isn't allowed to delete blocks too.
 fn scan_original(ctx: &OpContext, kind: ItemKind, path: &Path, cancel: &CancelToken) -> LwResult<Inventory> {
+    scan_report(ctx, kind, path, cancel)?.into_inventory()
+}
+
+/// [`scan_original`] for a check that deletes nothing: an entry this account can't delete
+/// doesn't block ([`inventory_for_compare`]).
+fn scan_original_for_compare(
+    ctx: &OpContext,
+    kind: ItemKind,
+    path: &Path,
+    cancel: &CancelToken,
+) -> LwResult<Inventory> {
+    inventory_for_compare(scan_report(ctx, kind, path, cancel)?)
+}
+
+fn scan_report(ctx: &OpContext, kind: ItemKind, path: &Path, cancel: &CancelToken) -> LwResult<ScanReport> {
     match kind {
-        ItemKind::Directory => scan_tree(path, &ctx.scan_policy, cancel)?.into_inventory(),
-        ItemKind::File => scan_file(path, &ctx.scan_policy, cancel)?.into_inventory(),
+        ItemKind::Directory => scan_tree(path, &ctx.scan_policy, cancel),
+        ItemKind::File => scan_file(path, &ctx.scan_policy, cancel),
     }
 }
+
+/// Cleanup of the retired original at `retired` can't go on because this account isn't
+/// allowed to delete something in it (EPERM or EACCES): a file locked in Finder, an
+/// immutable or append-only file, a folder this account can't change. `error` is what the
+/// scan before the deletion, or the deletion itself, reported.
+///
+/// The new error names each entry in the way by its path relative to the retired original
+/// (the user's own plaintext, on their own storage), says how to fix it, and to run
+/// recovery again. Recovery then picks up where the cleanup stopped: it checks what's left
+/// against the encrypted copy and deletes it. A fresh scan names the entries. When it finds
+/// none (Windows permissions, for example) and the deletion was refused, the storage's own
+/// detail names the entry and the fix is for the platform. `PLAINTEXT_CLEANUP_INCOMPLETE`:
+/// the encrypted copy is complete, and some or all of the original is still there. Any
+/// other error is returned unchanged.
+fn cleanup_blocked(ctx: &OpContext, kind: ItemKind, retired: &Path, op: OperationId, error: LwError) -> LwError {
+    if !matches!(error.code, ErrorCode::PermissionDenied | ErrorCode::PlaintextCleanupIncomplete) {
+        return error;
+    }
+    let blockers: Vec<String> = match scan_report(ctx, kind, retired, &CancelToken::new()) {
+        Ok(report) => report
+            .blocking
+            .iter()
+            .filter(|issue| matches!(issue, ScanIssue::CantDelete { .. }))
+            .map(ToString::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    // The storage crate describes a refused deletion with the error's kind.
+    let refused = error.message.contains("PermissionDenied");
+    let what = if !blockers.is_empty() {
+        let shown: Vec<&str> = blockers.iter().take(5).map(String::as_str).collect();
+        let more = blockers.len().saturating_sub(shown.len());
+        let more = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        format!("Lockwell isn't allowed to delete everything in it: {}{more}", shown.join(", "))
+    } else if refused {
+        format!("Lockwell wasn't allowed to delete something in it ({}). {}", error.message, PLATFORM_DELETE_FIX)
+    } else {
+        return error;
+    };
+    LwError::new(
+        ErrorCode::PlaintextCleanupIncomplete,
+        format!(
+            "the encrypted copy is complete, but the unencrypted original at {} is still there. {what}. Fix that, \
+             then run lockwell recover {op} --with-password again: it carries on where the cleanup stopped",
+            retired.display()
+        ),
+    )
+}
+
+/// How to let this account delete an entry, for a refused deletion the scan can't explain.
+#[cfg(target_os = "macos")]
+const PLATFORM_DELETE_FIX: &str = "If it's locked, untick Locked in its Get Info window or run chflags nouchg on it. \
+     Also check that your account may change the folder it's in";
+#[cfg(all(unix, not(target_os = "macos")))]
+const PLATFORM_DELETE_FIX: &str = "If it's immutable or append-only, an administrator can clear that with chattr -i \
+     or chattr -a. Also check that your account may change the folder it's in";
+#[cfg(windows)]
+const PLATFORM_DELETE_FIX: &str = "Check in its Properties that it isn't read-only, and on its Security tab that your \
+     account may delete it";
 
 /// Hash what `inventory` holds. A file inventory must hold exactly 1 file.
 fn snapshot_original(
@@ -1042,6 +1318,28 @@ mod tests {
 
     const CRASH_FIXTURE_ROOT: &str = "LOCKWELL_TEST_CRASH_FIXTURE_ROOT";
 
+    #[test]
+    fn cancellation_before_retirement_rolls_back_verified_staging() {
+        struct CancelBeforeRetire(CancelToken);
+        impl crate::context::FaultInjector for CancelBeforeRetire {
+            fn at(&self, point: &str) -> Option<Fault> {
+                if point == "protect:after-retiring" {
+                    self.0.cancel();
+                }
+                None
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ctx, _, request) = fixture(tmp.path(), Arc::new(MockFactory));
+        let source = request.source.clone();
+        let cancel = CancelToken::new();
+        ctx.faults = Arc::new(CancelBeforeRetire(cancel.clone()));
+        assert_eq!(protect_folder(&ctx, request, &mut NoProgress, &cancel).unwrap_err().code, ErrorCode::Cancelled);
+        assert!(ctx.journal.list().unwrap().is_empty());
+        assert_eq!(fs::read(source.join("nested/content.txt")).unwrap(), b"synthetic sample bytes");
+    }
+
     struct WaitAfterPublish(PathBuf);
 
     impl crate::context::FaultInjector for WaitAfterPublish {
@@ -1209,6 +1507,34 @@ mod tests {
                 assert!(!tmp.path().join("Fixture data.lwfolder").exists(), "{point}");
             }
         }
+    }
+
+    /// A deletion refused for a reason the scan can't name (Windows permissions, for
+    /// example): the storage's detail names the entry, the platform's fix and the way back
+    /// follow. A cleanup that stopped for another reason (a lost network) is left as it was.
+    #[test]
+    fn a_refused_deletion_the_scan_cant_explain_still_names_the_entry_and_the_fix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _, request) = fixture(tmp.path(), Arc::new(MockFactory));
+        let retired = request.source;
+        let op = OperationId::new_random();
+        let refused = LwError::new(
+            ErrorCode::PlaintextCleanupIncomplete,
+            "removed 1 files and 0 folders, then stopped at 'nested/content.txt': PermissionDenied (os error 13)",
+        );
+        let error = cleanup_blocked(&ctx, ItemKind::Directory, &retired, op, refused);
+        assert_eq!(error.code, ErrorCode::PlaintextCleanupIncomplete);
+        for text in ["'nested/content.txt'", PLATFORM_DELETE_FIX, &format!("lockwell recover {op} --with-password")] {
+            assert!(error.message.contains(text), "no '{text}' in {error}");
+        }
+        assert!(!error.message.contains(';'), "{error}");
+        let lost = LwError::new(
+            ErrorCode::PlaintextCleanupIncomplete,
+            "removed 1 files and 0 folders, then stopped at 'zero.txt': ConnectionReset",
+        );
+        assert_eq!(cleanup_blocked(&ctx, ItemKind::Directory, &retired, op, lost.clone()).message, lost.message);
+        let other = LwError::new(ErrorCode::SourceChanged, "changed");
+        assert_eq!(cleanup_blocked(&ctx, ItemKind::Directory, &retired, op, other).code, ErrorCode::SourceChanged);
     }
 
     #[test]

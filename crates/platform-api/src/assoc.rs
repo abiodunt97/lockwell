@@ -15,12 +15,25 @@ use lockwell_core::{ErrorCode, ItemKind, LwError, LwResult};
 
 /// Product name shown by the shell. The plan calls it a working name.
 pub const APP_NAME: &str = "Lockwell";
-/// Launcher binary name on Linux, installed on `PATH`.
-pub const LINUX_EXEC_NAME: &str = "lockwell";
+/// The desktop app's binary name on Linux, installed on `PATH` by a package. Like the
+/// Windows registration, the desktop entry runs the desktop app, never the console CLI.
+pub const LINUX_EXEC_NAME: &str = "lockwell-desktop";
+/// Icon name in the freedesktop icon theme.
+pub const LINUX_ICON_NAME: &str = "lockwell";
 /// File name of the Linux desktop entry.
 pub const LINUX_DESKTOP_FILE_NAME: &str = "lockwell.desktop";
+/// File name of the shared MIME info package.
+pub const LINUX_MIME_PACKAGE_FILE_NAME: &str = "lockwell.xml";
+/// The Nautilus script's file name, which is also its menu label (right-click, Scripts).
+pub const NAUTILUS_SCRIPT_NAME: &str = "Lock with Lockwell";
 /// Prefix of the macOS uniform type identifiers. A placeholder until the bundle ID is chosen.
 pub const UTI_PREFIX: &str = "app.lockwell";
+/// The URL scheme of the macOS app. Its Finder extension sends `lockwell://<verb>?path=<path>`
+/// with 1 of [`FINDER_VERBS`] (`native/macos-finder/LockwellMenu.swift`).
+pub const MACOS_URL_SCHEME: &str = "lockwell";
+/// The verbs the macOS Finder extension sends, the only ones a `lockwell://` request may use.
+pub const FINDER_VERBS: [&str; 6] =
+    [CMD_PROTECT_FOLDER, CMD_PROTECT_FILE, CMD_OPEN, CMD_LOCK, CMD_CHANGE_PASSWORD, CMD_RESTORE];
 
 /// Open (unlock, or show the existing unlocked view) a protected item.
 pub const CMD_OPEN: &str = "open";
@@ -263,9 +276,42 @@ pub fn windows_desktop_registration(exe: &Path) -> LwResult<Vec<RegistryValue>> 
 // Linux
 // ---------------------------------------------------------------------------------------
 
-/// The Linux desktop entry (`packaging/linux/lockwell.desktop`). `%f` passes the path as
-/// one argument without a shell.
+/// The Linux desktop entry of a package (`packaging/linux/lockwell.desktop`), which runs
+/// the desktop app from `PATH`. `%f` passes the path as 1 argument without a shell. The
+/// desktop app opens a single path argument, and shows its main window without one, so the
+/// same entry serves a double-click and the app menu.
 pub fn linux_desktop_entry() -> String {
+    linux_desktop_entry_with(LINUX_EXEC_NAME, LINUX_EXEC_NAME)
+}
+
+/// The desktop entry for a desktop app at the absolute path `exe`, for a per-user
+/// registration. `PATH_UNSAFE` for a path [`quote_desktop_exec`] refuses.
+pub fn linux_desktop_entry_for(exe: &Path) -> LwResult<String> {
+    let quoted = quote_desktop_exec(exe)?;
+    // TryExec takes the path as it is: it's a plain string, not a command line.
+    Ok(linux_desktop_entry_with(&quoted, exe.to_str().unwrap_or_default()))
+}
+
+/// An absolute program path as an `Exec` token of a desktop entry, in double quotes.
+///
+/// Refuses (`PATH_UNSAFE`) paths that aren't absolute or valid Unicode, and paths with `"`,
+/// `` ` ``, `$` or `\` (which the desktop entry spec makes escape twice), `%` (field codes)
+/// or control characters. Install locations don't need any of them.
+pub fn quote_desktop_exec(exe: &Path) -> LwResult<String> {
+    let s = exe.to_str().ok_or_else(|| LwError::new(ErrorCode::PathUnsafe, "the program path isn't valid Unicode"))?;
+    if !s.starts_with('/') {
+        return Err(LwError::new(ErrorCode::PathUnsafe, "the program path must be absolute"));
+    }
+    if s.chars().any(|c| matches!(c, '"' | '`' | '$' | '\\' | '%') || c.is_control()) {
+        return Err(LwError::new(
+            ErrorCode::PathUnsafe,
+            "the program path contains a quote, a backtick, a dollar sign, a backslash, a percent sign or a control character",
+        ));
+    }
+    Ok(format!("\"{s}\""))
+}
+
+fn linux_desktop_entry_with(exec: &str, try_exec: &str) -> String {
     let mime: String = DOCUMENT_TYPES.iter().map(|d| format!("{};", d.mime_type)).collect();
     let mut s = String::new();
     s.push_str("[Desktop Entry]\n");
@@ -274,9 +320,9 @@ pub fn linux_desktop_entry() -> String {
     let _ = writeln!(s, "Name={APP_NAME}");
     s.push_str("GenericName=Protected folder and file opener\n");
     s.push_str("Comment=Unlock and open password protected folders and files\n");
-    let _ = writeln!(s, "Exec={LINUX_EXEC_NAME} {CMD_OPEN} %f");
-    let _ = writeln!(s, "TryExec={LINUX_EXEC_NAME}");
-    let _ = writeln!(s, "Icon={LINUX_EXEC_NAME}");
+    let _ = writeln!(s, "Exec={exec} %f");
+    let _ = writeln!(s, "TryExec={try_exec}");
+    let _ = writeln!(s, "Icon={LINUX_ICON_NAME}");
     s.push_str("Terminal=false\n");
     s.push_str("Categories=Utility;FileTools;\n");
     s.push_str("Keywords=encrypt;password;lock;protect;folder;file;\n");
@@ -298,6 +344,51 @@ pub fn linux_mime_xml() -> String {
     }
     s.push_str("</mime-info>\n");
     s
+}
+
+/// The Nautilus script ([`NAUTILUS_SCRIPT_NAME`]) for the desktop app at the absolute path
+/// `exe`: right-click, Scripts, Lock with Lockwell. A folder gets [`CMD_PROTECT_FOLDER`], a
+/// protected item [`CMD_LOCK`] (lock it now) and any other file [`CMD_PROTECT_FILE`]. More than
+/// 1 selected item does nothing: multi-selection isn't supported (plan section 9.1).
+///
+/// Nautilus runs it in the current folder with the selected names as arguments. The script
+/// passes the name on as 1 quoted argument and never builds a command from it. The program
+/// path is in single quotes. `PATH_UNSAFE` for a path [`quote_desktop_exec`] refuses.
+pub fn nautilus_script(exe: &Path) -> LwResult<String> {
+    quote_desktop_exec(exe)?;
+    let s = exe.to_str().unwrap_or_default().replace('\'', r"'\''");
+    let mut patterns = String::new();
+    for d in &DOCUMENT_TYPES {
+        // Any case, like ItemKind::from_extension: *.[lL][wW]... for each letter.
+        let glob: String = d
+            .extension
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() {
+                    format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect();
+        if !patterns.is_empty() {
+            patterns.push_str(" | ");
+        }
+        let _ = write!(patterns, "*.{glob}");
+    }
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    let _ = writeln!(
+        out,
+        "# {NAUTILUS_SCRIPT_NAME}. Written by \"lockwell register-shell\", removed by \"lockwell unregister-shell\"."
+    );
+    out.push_str("[ \"$#\" -eq 1 ] || exit 0\n");
+    out.push_str("case \"$1\" in\n");
+    let _ = writeln!(out, "  {patterns}) verb={CMD_LOCK} ;;");
+    let _ = writeln!(out, "  *) if [ -d \"$1\" ]; then verb={CMD_PROTECT_FOLDER}; else verb={CMD_PROTECT_FILE}; fi ;;");
+    out.push_str("esac\n");
+    let _ = writeln!(out, "exec '{s}' \"$verb\" \"$1\"");
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -340,6 +431,10 @@ pub fn macos_info_plist_fragment() -> String {
         s.push_str("\t\t</dict>\n");
     }
     s.push_str("\t</array>\n");
+    s.push_str("\t<key>CFBundleURLTypes</key>\n\t<array>\n\t\t<dict>\n");
+    plist_string(&mut s, 3, "CFBundleURLName", &format!("{UTI_PREFIX}.request"));
+    plist_array(&mut s, 3, "CFBundleURLSchemes", &[MACOS_URL_SCHEME]);
+    s.push_str("\t\t</dict>\n\t</array>\n");
     s.push_str("</dict>\n</plist>\n");
     s
 }
@@ -496,10 +591,38 @@ mod tests {
         let d = linux_desktop_entry();
         assert!(d.starts_with("[Desktop Entry]\n"));
         assert!(d.contains("\nType=Application\n"));
-        assert!(d.contains("\nExec=lockwell open %f\n"));
+        assert!(d.contains("\nExec=lockwell-desktop %f\n"));
+        assert!(d.contains("\nTryExec=lockwell-desktop\n"));
+        assert!(d.contains("\nIcon=lockwell\n"));
         assert!(d.contains("\nMimeType=application/x-lockwell-folder;application/x-lockwell-file;\n"));
         assert!(d.contains("\nTerminal=false\n"));
         assert!(!d.contains("%F") && !d.contains("%u") && !d.contains("%U"), "single path argument only");
+    }
+
+    #[test]
+    fn a_per_user_desktop_entry_runs_the_quoted_program() {
+        let d = linux_desktop_entry_for(Path::new("/home/sam/Lockwell apps/lockwell-desktop")).unwrap();
+        assert!(d.contains("\nExec=\"/home/sam/Lockwell apps/lockwell-desktop\" %f\n"), "{d}");
+        assert!(d.contains("\nTryExec=/home/sam/Lockwell apps/lockwell-desktop\n"), "{d}");
+        for bad in ["relative/lockwell-desktop", "/a\"b", "/a`b", "/a$b", "/a\\b", "/a%fb", "/a\nb"] {
+            assert_eq!(quote_desktop_exec(Path::new(bad)).unwrap_err().code, ErrorCode::PathUnsafe, "{bad}");
+            assert!(nautilus_script(Path::new(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_nautilus_script_passes_the_selection_as_1_argument() {
+        let script = nautilus_script(Path::new("/opt/Sam's apps/lockwell-desktop")).unwrap();
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("[ \"$#\" -eq 1 ] || exit 0\n"), "one item only");
+        assert!(
+            script.contains("*.[lL][wW][fF][oO][lL][dD][eE][rR] | *.[lL][wW][fF][iI][lL][eE]) verb=lock ;;"),
+            "{script}"
+        );
+        assert!(script.contains("verb=protect-folder") && script.contains("verb=protect-file"));
+        assert!(script.ends_with("exec '/opt/Sam'\\''s apps/lockwell-desktop' \"$verb\" \"$1\"\n"), "{script}");
+        // The selection only ever appears as "$1", never unquoted.
+        assert_eq!(script.matches("$1").count(), script.matches("\"$1\"").count());
     }
 
     #[test]
@@ -581,6 +704,26 @@ mod tests {
                 assert!(data.starts_with(&format!(r#""{exe}" "#)), "{data}");
             }
         }
+    }
+
+    /// The Finder extension is Swift, so this checks its source by text: the scheme, every
+    /// verb and the same menu labels as the Windows Explorer entries.
+    #[test]
+    fn the_finder_menu_matches_the_other_platforms() {
+        let swift =
+            read_lf(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../native/macos-finder/LockwellMenu.swift"));
+        assert!(swift.contains(&format!("static let scheme = \"{MACOS_URL_SCHEME}\"")));
+        for verb in FINDER_VERBS {
+            assert!(swift.contains(&format!("return \"{verb}\"")), "{verb}");
+        }
+        for title in ["Lock folder", "Lock file", "Unlock", "Lock now", "Change password", "Remove protection"] {
+            assert!(swift.contains(&format!("return \"{title}")), "{title}");
+        }
+        let fragment = macos_info_plist_fragment();
+        assert!(
+            fragment.contains("<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\t\t\t\t<string>lockwell</string>"),
+            "{fragment}"
+        );
     }
 
     #[test]

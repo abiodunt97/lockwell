@@ -43,12 +43,13 @@ explicitly: a separate process isn't an automatic exemption from licence obligat
 | CryptoFS 2.8.0 | AGPL-3.0, with a commercial option advertised by its publisher | Core of the engine. Shaded into the worker jar |
 | cryptolib 2.2.0 | AGPL-3.0 | Shaded into the worker jar |
 | integrations-api 1.10.1 | AGPL-3.0 | Shaded into the worker jar |
-| fuse-nio-adapter 7.0.1 | AGPL-3.0 | Shaded into the worker jar. Provides the mount integrations |
+| fuse-nio-adapter 7.1.0 | AGPL-3.0 | Shaded into the worker jar. Provides the mount integrations |
 | jfuse 0.8.1 | LGPL-3.0-or-later | Shaded into the worker jar |
 | Upstream Cryptomator CLI | AGPLv3 (per the plan) | Prototyping only. Not part of the build |
 | Temurin JDK 25 | GPL-2.0 with Classpath Exception | Needed to run the worker. Bundling is open |
 | WinFsp | GPLv3 with a FLOSS exception, commercial licence available | Windows mount driver |
-| macFUSE, FUSE-T | Publisher's own terms | macOS mount driver options. Not reviewed |
+| macFUSE | BSD-style with an extra clause 4, plus BSD and APSL parts | macOS mount driver. Clause 4: "Redistributions in binary form, bundled with commercial software, are not allowed without specific prior written permission. This includes the automated download or installation or both of the binary form in the context of commercial software." Lockwell is free, so its guided download and install is allowed. Charging for Lockwell, or bundling it with something sold, needs the author's written permission first. Read from the macFUSE 5.5.0 package on 2026-12-06 |
+| FUSE-T | Publisher's own terms | macOS mount driver option, off by default. Not reviewed |
 | libfuse 3 | LGPL-2.1 | Linux mount library |
 
 ## 4. Questions for legal review
@@ -68,7 +69,8 @@ distribution.
    (direct download, OS stores, package repositories)?
 5. Can a trimmed Java runtime be bundled, and what notices does that need?
 6. Can mount drivers be bundled or downloaded by the installer, or must users install them
-   separately?
+   separately? macFUSE: downloaded and installed by the app at the user's request, allowed
+   while Lockwell isn't commercial (table above). WinFsp is open.
 7. Does any app store (Mac App Store, Microsoft Store) conflict with the AGPLv3 terms?
 
 ## 5. Ways to open the gate

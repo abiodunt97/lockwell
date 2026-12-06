@@ -149,6 +149,9 @@ pub struct EngineCapabilities {
     pub audit_vault: bool,
     /// `mount_activity` (protocol section 4.17).
     pub mount_activity: bool,
+    /// Unmounts and mount activity count the files whose changes failed to reach storage, and
+    /// an unmount says whether the mount is still there (protocol section 4.11).
+    pub failed_writes: bool,
     /// True only when at least one local, single-user mount provider is available.
     pub mount: bool,
     pub mount_providers: Vec<String>,
@@ -210,6 +213,9 @@ pub struct MountActivity {
     /// Time since a file or folder was last opened or closed through the mount. Zero while
     /// anything is open.
     pub idle: Duration,
+    /// Files whose changes failed to reach storage through the mount so far. 0 from an engine
+    /// that doesn't count them.
+    pub failed_writes: u64,
 }
 
 /// The result of [`VaultEngine::audit_vault`]: how many items the vault's storage holds and
@@ -235,6 +241,29 @@ pub enum CloseReport {
     StorageUnavailable,
     /// The engine can't tell whether writes reached storage.
     Uncertain,
+}
+
+/// The whole answer of a graceful unmount, from [`VaultEngine::unmount_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnmountOutcome {
+    pub report: CloseReport,
+    /// Whether the mount is still there. `None` when the engine doesn't say: then only
+    /// [`CloseReport::Clean`] means it's gone.
+    pub mounted: Option<bool>,
+    /// Files whose changes failed to reach storage through the handle's mounts. The count
+    /// stays with the handle, so a repeated unmount reports it again. 0 from an engine that
+    /// doesn't count them. A clean unmount with failed writes left a consistent vault, but the
+    /// last changes to those files are lost.
+    pub failed_writes: u64,
+}
+
+impl UnmountOutcome {
+    /// The mount is gone, but the engine couldn't confirm that every change reached storage
+    /// (the volume went away by itself, its file system didn't stop in time, or the final
+    /// flush failed). Retrying can't change that: the engine answers the same from now on.
+    pub fn gone_uncertain(&self) -> bool {
+        self.report != CloseReport::Clean && self.mounted == Some(false)
+    }
 }
 
 /// An authenticated vault inside one engine instance.
@@ -372,8 +401,19 @@ pub trait VaultEngine: Send {
         volume_name: &str,
     ) -> LwResult<MountInfo>;
 
-    /// Graceful unmount only. Anything but [`CloseReport::Clean`] leaves the mount in place.
+    /// Graceful unmount only. Anything but [`CloseReport::Clean`] leaves the mount in place,
+    /// unless [`VaultEngine::unmount_outcome`] says it's gone.
     fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport>;
+
+    /// [`VaultEngine::unmount`] with the whole answer: whether the mount is still there, and
+    /// how many files' changes failed to reach storage (protocol section 4.11).
+    ///
+    /// The default implementation calls `unmount` and reports no failed writes, and a mount
+    /// state only for a clean unmount. Wrappers must forward this method.
+    fn unmount_outcome(&mut self, vault: &VaultHandle) -> LwResult<UnmountOutcome> {
+        let report = self.unmount(vault)?;
+        Ok(UnmountOutcome { report, mounted: (report == CloseReport::Clean).then_some(false), failed_writes: 0 })
+    }
 
     /// Like [`VaultEngine::mount`], but with `root` the mount shows only that vault folder
     /// (a `/` separated vault path such as [`FILE_CONTENT_DIR`]) and nothing outside it can be
@@ -491,8 +531,8 @@ pub trait VaultEngine: Send {
     }
 
     /// What is happening on the mount of `vault` (protocol section 4.17): open files and
-    /// folders, and the time since one was last opened or closed. `INVALID_SELECTION` when
-    /// the handle isn't mounted.
+    /// folders, the time since one was last opened or closed, and the files whose changes
+    /// failed to reach storage. `INVALID_SELECTION` when the handle isn't mounted.
     ///
     /// The default implementation refuses with `INTERNAL`. Wrappers must forward this method.
     fn mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {

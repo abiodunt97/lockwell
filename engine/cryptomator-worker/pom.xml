@@ -32,7 +32,16 @@
         <cryptofs.version>2.8.0</cryptofs.version>
         <cryptolib.version>2.2.0</cryptolib.version>
         <integrations-api.version>1.10.1</integrations-api.version>
-        <fuse-nio-adapter.version>7.0.1</fuse-nio-adapter.version>
+        <!-- 7.1.0 (2026-12-02) and the jfuse 0.8.1 it brings (2026-12-01) were taken before they
+             were 14 days old (docs/dev-setup.md, section 2b), because macOS editing through
+             macFUSE's FSKit backend needs their creation time calls (see FskitAdapter). Before
+             pinning on 2026-12-05: their source diffs against 7.0.1 and jfuse 0.8.0 were read
+             (the creation, change and backup time calls, headers from macFUSE's own library,
+             no other runtime dependency changes), and every jar's Maven Central signature was
+             checked: the same Cryptomator release key as 7.0.1 and 0.8.0 (Cryptobot,
+             5811 7AFA 1F85 B3EE C154 677D 615D 449F E6E6 A235). From 2026-12-16 this is an
+             ordinary pin. -->
+        <fuse-nio-adapter.version>7.1.0</fuse-nio-adapter.version>
         <jackson-core.version>2.23.0</jackson-core.version>
         <slf4j.version>2.0.20</slf4j.version>
         <caffeine.version>3.3.1</caffeine.version>
@@ -201,7 +210,8 @@
                     <excludes>
                         <exclude>**/*IT.java</exclude>
                     </excludes>
-                    <argLine>-Dfile.encoding=UTF-8</argLine>
+                    <!-- jfuse and the worker call native code through the foreign function API. -->
+                    <argLine>-Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED</argLine>
                 </configuration>
             </plugin>
             <plugin>
@@ -274,7 +284,8 @@
                 <configuration>
                     <!-- Tests run against target/classes. The shaded jar is started as a subprocess. -->
                     <classesDirectory>${project.build.outputDirectory}</classesDirectory>
-                    <argLine>-Dfile.encoding=UTF-8</argLine>
+                    <!-- jfuse and the worker call native code through the foreign function API. -->
+                    <argLine>-Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED</argLine>
                     <systemPropertyVariables>
                         <lockwell.worker.jar>${project.build.directory}/${project.build.finalName}.jar</lockwell.worker.jar>
                     </systemPropertyVariables>

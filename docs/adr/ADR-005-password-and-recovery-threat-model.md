@@ -40,6 +40,7 @@ Implemented in `crates/core/src/secret.rs`:
   serde support.
 - Passwords travel only over the per-user IPC channel and the worker's stdin. Never in
   arguments, environment variables, files, logs, the catalogue, journals or the clipboard.
+  The one exception is the opt-in Touch ID unlock below, which keeps a sealed copy.
 - Verification is cryptographic: the engine unwraps the key. A local verifier alone
   can't unlock anything.
 - Wrong password and damaged key metadata share 1 error code
@@ -47,8 +48,30 @@ Implemented in `crates/core/src/secret.rs`:
   wrong password.
 - Interactive retries are rate-limited locally (planned). Offline guessing remains
   possible, and the UI says so.
-- No password remembering by default. An optional OS keychain mode is a later feature and
-  must be labelled as weakening protection.
+- No password remembering by default. The optional convenience unlock exists on macOS as
+  Touch ID unlock (decided 2026-12-05, see below), labelled as weakening protection.
+
+### Touch ID unlock (macOS)
+
+Off unless the user turns on "Allow unlocking with Touch ID on this Mac" in Settings, then
+chosen per item with "Unlock this item with Touch ID next time" in the unlock dialog. The
+settings text says what it costs.
+
+- After a successful unlock, the desktop app seals the item's password with a new Secure
+  Enclave key (`native/macos-touchid`): ECIES with P-256, HKDF-SHA256 and AES-GCM, bound to
+  the package ID. The key works only on this Mac, only while it's unlocked, and only after
+  Touch ID with the fingerprints enrolled at that time (`biometryCurrentSet`). No Mac
+  password fallback. The sealed copy is a file in `<data dir>/touch-id`, private to the user.
+- Unlocking with it goes through the same checks as a typed password, the delay after
+  wrong passwords included. A cancel, a changed fingerprint set or a stored password that no
+  longer works leaves the user at the password field, and the last 2 forget the seal.
+- A password change seals the new password. Remove protection that deletes the package, and
+  turning the setting off, forget the seals.
+- The Secure Enclave route needs no Apple developer signature. The keychain with a biometric
+  lock would, so it isn't used.
+- What it weakens: anyone with a fingerprint enrolled on the Mac can open those items without
+  the password. Malware running as the user can't read the seal without Touch ID, but could
+  ask for it.
 
 ### Password change
 
@@ -86,5 +109,6 @@ steps are `rewrapStage`, `rewrapCommit`, `rewrapFinish` and `rewrapAbort`.
 - [ ] Choose the recovery key format and how it's shown or saved (printable words, file,
       both), after checking upstream recovery-key support.
 - [ ] Decide whether a recovery key is offered during protection or only on request.
-- [ ] Decide whether the optional keychain mode (P1) is wanted at all.
+- [x] Decide whether the optional keychain mode (P1) is wanted at all. Yes, as Touch ID unlock
+      on macOS, opt-in per item behind a setting (2026-12-05).
 - [ ] Approve the user-facing wording about forgotten passwords and old backups.

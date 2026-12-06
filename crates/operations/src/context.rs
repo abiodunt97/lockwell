@@ -38,6 +38,10 @@ pub trait PlatformHooks: Send + Sync {
     fn allocate_mount(&self, session: SessionId) -> LwResult<MountTarget>;
     /// Give a mount location back after a verified unmount. Never deletes non-empty folders.
     fn release_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()>;
+    /// Detach the mount of a session whose engine process has exited (a FUSE mount on macOS
+    /// and Linux outlives it). Nothing to do for a Windows drive or a directory that isn't
+    /// a mount point.
+    fn detach_dead_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()>;
     /// Show a folder in the native file manager.
     fn open_folder(&self, path: &Path) -> LwResult<()>;
     /// Open a regular file with the user's default app for its type (a protected file after
@@ -67,6 +71,14 @@ impl PlatformHooks for RealPlatform {
             MountTarget::Directory(path) => MountTargetSpec::Directory { session_id: session, path: path.clone() },
         };
         lockwell_platform::release_mount_target(&spec)
+    }
+
+    fn detach_dead_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()> {
+        let spec = match target {
+            MountTarget::DriveLetter(letter) => MountTargetSpec::DriveLetter { session_id: session, letter: *letter },
+            MountTarget::Directory(path) => MountTargetSpec::Directory { session_id: session, path: path.clone() },
+        };
+        lockwell_platform::detach_dead_mount(&spec)
     }
 
     fn open_folder(&self, path: &Path) -> LwResult<()> {
@@ -236,6 +248,11 @@ impl PlatformHooks for FakePlatform {
         if let MountTarget::Directory(dir) = target {
             let _ = std::fs::remove_dir(dir);
         }
+        Ok(())
+    }
+
+    /// The fake mount is a plain directory, so there's nothing to detach.
+    fn detach_dead_mount(&self, _session: SessionId, _target: &MountTarget) -> LwResult<()> {
         Ok(())
     }
 

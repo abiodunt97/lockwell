@@ -39,8 +39,9 @@ computes the payload path from the launcher's parent directory and the package I
       coordination/                          non-secret coordination state
         claim/                               exists only while a claim is held
           claim.json
-          heartbeat.json                     written every 30 seconds while the item is unlocked
+          heartbeat.json                     written every 25 to 30 seconds while the item is unlocked
         txn.json                             exists only while an operation is incomplete
+        clock-probe-<32 hex>                 for a moment during a guided claim clear (7)
     .staging-<operationId>/                  package being built, same inner layout
   Personal.lockwell-retired-<operationId>    original plaintext during conversion
 ```
@@ -272,23 +273,37 @@ next to `vault/` so it moves, and is deleted, with the package.
 }
 ```
 
-- `reminder` is 1 to 200 characters, without control characters, and never holds the
-  password (compared without case after Unicode NFC normalisation). Lockwell refuses one
-  that does.
+- `reminder` is 1 to 200 characters, without whitespace at its ends, and without the
+  characters a device label can't have either: control characters, and invisible or
+  bidirectional formatting characters (zero width characters, direction marks, embeddings,
+  overrides and isolates, the byte order mark). It never holds the password (compared
+  without case after Unicode NFC normalisation). Lockwell refuses one that does. A
+  password change also refuses one that holds the current password, which still opens
+  older backups of the item.
 - It isn't encrypted: it has to be readable before the password is typed. Anyone who can
   read the share can read it. The dialogs say so.
+- Lockwell only writes it for someone who knows the password, but anyone who can write to
+  the share can replace it. So a reader checks it with the same rules, and one that breaks
+  them counts as no reminder. It's a hint, never proof of anything.
 - The unlock, change password and remove protection dialogs show it only when the user
   asks. `lockwell reminder <launcher>` prints it.
 - It's written with an atomic durable replace. A missing, damaged or oversized file (over
   4 KiB) counts as no reminder. Nothing depends on it, and deleting it by hand is safe.
-- A password change replaces it with the reminder for the new password, or removes it.
+- A password change replaces it with the reminder for the new password, or removes it. The
+  change journals that choice on the computer that runs it, so recovery puts it in place
+  too when it finishes an interrupted change.
 
 ## 6. Coordination state
 
 During a conversion (of a folder or a file), `.lockwell-data/.conversion/` holds a claim
 for the parent directory. It serializes cooperating conversions under that parent,
 including conversions of items with different names. The package's own transaction marker moves with the staging
-directory when the package is promoted.
+directory when the package is promoted. A claim there whose `claim.json` is missing or
+damaged matches no conversion, so none removes it: `lockwell recover-claim <folder>`
+clears it once it's at least 3 minutes old by the share's clock
+([recovery-runbook.md](recovery-runbook.md) section 4.3). Recovery of a conversion doesn't
+need the claim to be its own: every folder it removes or renames carries the operation ID
+and is checked against the local journal and the verified vault first.
 
 `coordination/` holds non-secret state that lets cooperating Lockwell clients on
 different devices avoid stepping on each other. It's never part of the decrypted view,
@@ -311,6 +326,17 @@ section 7.2).
   an explicit, guided recovery step (`clearStaleClaim`).
 - A `claim/` directory with a missing or unreadable `claim.json` is still a held claim.
   Its owner is unknown.
+- A holder that can't find its coordination folder any more tells storage that went away
+  from a folder that was removed. If the package folder is still there, or the nearest
+  folder above it that's still there is on the volume the claim was taken on, the claim is
+  lost. Otherwise the storage is unreachable (`NETWORK_UNAVAILABLE`, as when a share is
+  disconnected on macOS or Linux, which makes every path under it "not found"), and the
+  holder keeps its claim and tries again. Without volume IDs, the folder that holds the
+  launcher decides.
+- The guided clear refuses while the claim's heartbeat is less than 3 minutes old. The age
+  is taken by the share's clock: the heartbeat file's modification time is compared with
+  that of a `clock-probe-<32 hex>` file written to `coordination/` just then and removed
+  again. The time inside the heartbeat counts too, compared with the local clock.
 
 `claim.json` fields:
 
@@ -380,6 +406,7 @@ unique and never collides with another operation.
 | `.deleting-<operationId>` | In `.lockwell-data/` | Quarantined ciphertext after the restored plaintext was verified and package deletion was authorised |
 | `.<name>.lockwell-tmp-<operationId>` | Next to the file being published | Temporary file before an atomic publish |
 | `.lockwell-probe-<operationId>` | In the directory being probed | Throwaway directory for the storage capability probe. Removed again by the probe |
+| `clock-probe-<32 hex>` | In a package's `coordination/`, or in `.lockwell-data/.conversion/` | Throwaway file a guided claim clear writes to read the share's clock (section 6.1). Removed again right away. It holds nothing, and a leftover is safe to delete |
 
 Rules for the `<name>` part (`bounded_name` in `layout.rs`):
 
@@ -421,8 +448,9 @@ belongs to the user once a restore created it.
 
 **Unicode normalisation.** The engine worker normalises every password to Unicode NFC
 before it derives a key, the same way the upstream Cryptomator desktop password field
-does. The Rust side doesn't normalise, so it never makes an extra copy that isn't wiped.
-In practice this means that a password typed on macOS (which may produce decomposed
+does. The Rust side only normalises to compare (a new password with the current one, a
+reminder with the password), 1 character at a time and never into a buffer, so it never
+makes an extra copy that isn't wiped. In practice this means that a password typed on macOS (which may produce decomposed
 characters) and the same password typed on Windows unlock the same vault. A tool that
 doesn't normalise to NFC may reject a password that contains accented or other composed
 characters.

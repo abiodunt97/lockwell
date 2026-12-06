@@ -13,6 +13,7 @@ use lockwell_storage::space::{available_bytes, required_bytes_for_protect};
 use lockwell_storage::{Inventory, ScanIssue};
 
 use crate::context::OpContext;
+use crate::protect::OriginalPolicy;
 
 /// Everything the protect dialog shows before asking for a password.
 #[derive(Debug, Clone)]
@@ -46,24 +47,47 @@ pub struct ProtectPreflight {
 /// anywhere inside, refused in v1), the launcher name is free, scan has
 /// no blocking issues, the parent passes the storage probe (`require_safe_semantics`) and
 /// there is enough free space.
+///
+/// On Windows the selection is first expanded to its long name
+/// ([`lockwell_platform::long_selection_path`]), so an 8.3 short name can't dodge the name
+/// checks, and the preflight's `source`, `parent` and `name` are the long ones.
 pub fn preflight_folder(ctx: &OpContext, source: &Path) -> LwResult<ProtectPreflight> {
-    preflight(ctx, source, None, &CancelToken::new())
+    preflight(ctx, source, None, None, &CancelToken::new())
 }
 
 pub(crate) fn preflight(
     ctx: &OpContext,
     source: &Path,
     stem: Option<&str>,
+    original: Option<OriginalPolicy>,
     cancel: &CancelToken,
 ) -> LwResult<ProtectPreflight> {
+    let source = &lockwell_platform::long_selection_path(source)?;
     let (parent, name) = check_selection(ctx, source, stem, ItemKind::Directory, cancel)?;
     // A final-component no-follow check alone would miss junctions in an ancestor.
     check_directory_chain(source)?;
-    let inventory = scan_tree(source, &ctx.scan_policy, cancel)?.into_inventory()?;
+    let mut report = scan_tree(source, &ctx.scan_policy, cancel)?;
+    if original != Some(OriginalPolicy::Delete) {
+        // During interactive preflight the user hasn't necessarily chosen a cleanup policy.
+        // Report cleanup-only problems so they can still choose to keep the original.
+        if original.is_none() {
+            report
+                .inventory
+                .warnings
+                .extend(report.blocking.iter().filter(|issue| only_blocks_cleanup(issue)).cloned());
+        }
+        report.blocking.retain(|issue| !only_blocks_cleanup(issue));
+    }
+    let inventory = report.into_inventory()?;
     if inventory.entries.iter().any(|entry| entry.rel.0.iter().any(|name| is_protected_name(name))) {
         return Err(invalid("the selected folder contains a protected or reserved item"));
     }
     finish_preflight(source, parent, name, ItemKind::Directory, inventory)
+}
+
+pub(crate) fn only_blocks_cleanup(issue: &ScanIssue) -> bool {
+    matches!(issue, ScanIssue::CantDelete { rel, why }
+        if rel != "." || *why == lockwell_storage::scan::DeleteBlocker::FolderNotWritable)
 }
 
 /// Validate a file selection without changing anything except a throwaway probe folder
@@ -73,7 +97,7 @@ pub(crate) fn preflight(
 /// isn't reserved and isn't a launcher, selectable, not on an unlocked Lockwell drive and not
 /// inside a reserved data root (no protected files inside protected items in v1), the
 /// launcher name `<name>.lwfile` is free, the parent passes the storage probe and there is
-/// enough free space.
+/// enough free space. Short names are expanded first, as for [`preflight_folder`].
 pub fn preflight_file(ctx: &OpContext, source: &Path) -> LwResult<ProtectPreflight> {
     preflight_file_with(ctx, source, None, &CancelToken::new())
 }
@@ -84,6 +108,7 @@ pub(crate) fn preflight_file_with(
     stem: Option<&str>,
     cancel: &CancelToken,
 ) -> LwResult<ProtectPreflight> {
+    let source = &lockwell_platform::long_selection_path(source)?;
     let (parent, name) = check_selection(ctx, source, stem, ItemKind::File, cancel)?;
     check_directory_chain(parent)?;
     let inventory = scan_file(source, &ctx.scan_policy, cancel)?.into_inventory()?;
@@ -536,6 +561,88 @@ mod tests {
         check_directory_chain(&unc).unwrap();
         assert!(exists(&unc).unwrap());
         assert!(!exists(&unc.join("missing")).unwrap());
+    }
+
+    /// A context for preflights, which never start an engine.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn preflight_context(app: &Path) -> OpContext {
+        use std::sync::Arc;
+
+        struct NoEngine;
+        impl crate::context::EngineFactory for NoEngine {
+            fn spawn(&self) -> LwResult<Box<dyn lockwell_engine_api::VaultEngine>> {
+                Err(LwError::internal("a preflight never starts an engine"))
+            }
+        }
+
+        OpContext {
+            engines: Arc::new(NoEngine),
+            journal: crate::journal::Journal::open(&app.join("journal")).unwrap(),
+            platform: Arc::new(crate::context::FakePlatform::new(&app.join("mounts"))),
+            faults: Arc::new(crate::context::NoFaults),
+            scan_policy: Default::default(),
+            device_label: None,
+        }
+    }
+
+    /// macOS puts "everyone deny delete" on the home folder's Documents (and Desktop and
+    /// the others), so selecting that folder itself fails at once with a message that says
+    /// to protect a folder inside it, before anything in it is read or anything is written.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_home_folders_macos_protects_are_refused_at_once() {
+        let Some(documents) = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents")) else {
+            println!("SKIPPED: no HOME");
+            return;
+        };
+        let listing = std::process::Command::new("/bin/ls").arg("-lde").arg(&documents).output();
+        if !listing.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("everyone deny delete")) {
+            println!("SKIPPED: {} has no deny entry here", documents.display());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = preflight_context(&tmp.path().join("app"));
+        let err = preflight_folder(&ctx, &documents).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{}", err.message);
+        assert!(err.message.contains("protect a folder inside it instead"), "{}", err.message);
+    }
+
+    /// An 8.3 short name (`PERSON~1.LWF`, `LOCKWE~1`) can't dodge the launcher and reserved
+    /// name checks, and an ordinary file selected by its short name keeps its long name.
+    #[cfg(windows)]
+    #[test]
+    fn short_names_are_expanded_before_the_name_checks() {
+        use std::os::windows::process::CommandExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir_all(share.join(lockwell_core::layout::RESERVED_DATA_DIR)).unwrap();
+        let ctx = preflight_context(&tmp.path().join("app"));
+        let launcher = share.join("Personal.lwfile");
+        let inside = share.join(lockwell_core::layout::RESERVED_DATA_DIR).join("inside.txt");
+        let report = share.join("Quarterly report.pdf");
+        for file in [&launcher, &inside, &report] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        // cmd's `%~sI` gives the short form of every part of a path.
+        let short = |path: &Path| {
+            let out = std::process::Command::new("cmd")
+                .raw_arg(format!("/c for %I in (\"{}\") do @echo %~sI", path.display()))
+                .output()
+                .unwrap();
+            PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+        };
+        let short_launcher = short(&launcher);
+        if short_launcher.file_name() == launcher.file_name() || !short_launcher.is_absolute() {
+            println!("SKIPPED: this volume makes no short names ({})", short_launcher.display());
+            return;
+        }
+        let code = |path: &Path| preflight_file(&ctx, path).unwrap_err().code;
+        assert_eq!(code(&short_launcher), ErrorCode::InvalidSelection, "{}", short_launcher.display());
+        assert_eq!(code(&short(&inside)), ErrorCode::InvalidSelection, "inside the data root");
+        let found = preflight_file(&ctx, &short(&report)).unwrap();
+        assert_eq!(found.name, "Quarterly report.pdf");
+        assert_eq!(found.source.file_name(), report.file_name());
     }
 
     #[test]

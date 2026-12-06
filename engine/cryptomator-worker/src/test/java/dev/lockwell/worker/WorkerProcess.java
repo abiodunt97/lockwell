@@ -71,8 +71,16 @@ final class WorkerProcess implements AutoCloseable {
     }
 
     WorkerProcess(Path errorDir) throws IOException {
-        ProcessBuilder pb = new ProcessBuilder(command(errorDir));
+        this(errorDir, List.of());
+    }
+
+    /** A worker started through {@code prefix}, such as a shell that sets a limit first, then {@code exec "$0" "$@"}. */
+    WorkerProcess(Path errorDir, List<String> prefix) throws IOException {
+        List<String> full = new java.util.ArrayList<>(prefix);
+        full.addAll(command(errorDir));
+        ProcessBuilder pb = new ProcessBuilder(full);
         pb.redirectInput(ProcessBuilder.Redirect.PIPE);
+        useUtf8Locale(pb.environment());
         process = pb.start();
         stdin = process.getOutputStream();
         Thread out = new Thread(() -> pump(process.getInputStream(), true), "worker-stdout");
@@ -81,6 +89,29 @@ final class WorkerProcess implements AutoCloseable {
         Thread err = new Thread(() -> pump(process.getErrorStream(), false), "worker-stderr");
         err.setDaemon(true);
         err.start();
+    }
+
+    /**
+     * Starts the worker the way the Rust launcher does (crates/engine-api/src/worker.rs): on
+     * Linux without a UTF-8 locale (a container, a service, a minimal session), Java would read
+     * and write file names as ASCII, so the worker gets {@code LC_ALL=C.UTF-8}. macOS always
+     * uses UTF-8 file names, and Windows uses its own.
+     */
+    static void useUtf8Locale(java.util.Map<String, String> env) {
+        if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("linux")) {
+            return;
+        }
+        for (String name : List.of("LC_ALL", "LC_CTYPE", "LANG")) {
+            String value = env.get(name);
+            if (value != null && !value.isEmpty()) {
+                String lower = value.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("utf-8") || lower.contains("utf8")) {
+                    return;
+                }
+                break;
+            }
+        }
+        env.put("LC_ALL", "C.UTF-8");
     }
 
     private void pump(InputStream stream, boolean protocol) {

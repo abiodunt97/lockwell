@@ -25,13 +25,16 @@ pub fn validate_device_label(label: &str) -> Result<(), String> {
     if label.starts_with(char::is_whitespace) || label.ends_with(char::is_whitespace) {
         return Err("device label starts or ends with whitespace".into());
     }
-    if label.chars().any(is_disallowed_label_char) {
+    if label.chars().any(is_disallowed_display_char) {
         return Err("device label contains a control or invisible formatting character".into());
     }
     Ok(())
 }
 
-fn is_disallowed_label_char(c: char) -> bool {
+/// True for a character that text shown to people on other devices must not hold: control
+/// characters, and the invisible and bidirectional formatting characters that can make text
+/// look like something else. Device labels and password reminders use it.
+pub fn is_disallowed_display_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
