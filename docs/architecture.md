@@ -226,8 +226,13 @@ variables, the catalogue, journals, descriptors, claims, markers, logs, crash re
 browser storage or the clipboard. Engineering tools and tests follow the same rules:
 a password is read from a terminal prompt or a pipe, never from an argument.
 
-The Rust side doesn't normalise passwords. The worker normalises to Unicode NFC, so the
-Rust side never makes an extra copy that isn't wiped. Managed runtimes and the OS may
+The worker normalises passwords to Unicode NFC before it derives a key. The Rust side
+never stores a normalised password. It normalises one only to compare it, and then 1
+character at a time, never into a buffer: `Secret::same_after_nfc` checks that a new
+password differs from the current one, and the password reminder check
+(`crates/operations/src/reminder.rs`) checks that a reminder doesn't hold the password.
+The normaliser keeps a few combining marks in a small internal buffer while it runs. So
+the Rust side never makes an extra copy that isn't wiped. Managed runtimes and the OS may
 still keep transient copies. Lockwell doesn't claim perfect memory erasure.
 
 ## 7. Storage and coordination

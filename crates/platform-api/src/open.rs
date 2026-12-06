@@ -118,18 +118,35 @@ pub const WINDOWS_REFUSED_EXTENSIONS: &[&str] = &[
     "mcf",
     "rdp",
     // Office documents that hold macros, and Office add-ins: opening one can run its code.
-    // A document without macros opens as before.
+    // A document without macros opens as before. Protecting drops the Zone.Identifier
+    // stream, so after an unlock Office no longer blocks the macros of a file that came from
+    // the internet. Legacy add-ins and macro sheets (.xla, .ppa, .xlm), Publisher documents
+    // (.pub, which Office treats as a macro risk) and macro-enabled Visio files are on the list
+    // too.
+    //
+    // Legacy binary documents (.doc, .xls, .ppt, .pps, .dot, .xlt, .pot) can hold macros as
+    // well, but aren't refused. They're among the most common documents people keep, and
+    // Office opens a local one with its macros turned off and asks before it runs any (the
+    // default "disable macros with notification"), so the user still decides. Refusing them
+    // would stop most old documents from opening with a double-click.
     "docm",
     "dotm",
     "xlsm",
     "xltm",
     "xlam",
     "xlsb",
+    "xla",
+    "xlm",
     "pptm",
     "potm",
     "ppam",
+    "ppa",
     "ppsm",
     "sldm",
+    "pub",
+    "vsdm",
+    "vssm",
+    "vstm",
     // Access databases run their startup macros and code when opened.
     "accdb",
     "accde",
@@ -283,6 +300,10 @@ pub fn windows_refuses_auto_open(file_name: &str, pathext: Option<&str>) -> bool
     })
 }
 
+/// Windows refusals that name something harmless on macOS and Linux: `.pub` is a
+/// Publisher document on Windows and an SSH public key elsewhere.
+const WINDOWS_ONLY_REFUSALS: &[&str] = &["pub"];
+
 /// True when macOS or Linux must not open `file_name` automatically, judged by name only.
 /// Windows program types are refused too, because Wine registers itself for them.
 /// [`open_with_default_app`] also checks the executable bit and the file's first bytes.
@@ -290,18 +311,26 @@ pub fn unix_refuses_auto_open_by_name(file_name: &str) -> bool {
     match file_name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => {
             let ext = ext.to_lowercase();
-            UNIX_REFUSED_EXTENSIONS.contains(&ext.as_str()) || WINDOWS_REFUSED_EXTENSIONS.contains(&ext.as_str())
+            let ext = ext.as_str();
+            UNIX_REFUSED_EXTENSIONS.contains(&ext)
+                || (WINDOWS_REFUSED_EXTENSIONS.contains(&ext) && !WINDOWS_ONLY_REFUSALS.contains(&ext))
         }
         _ => false,
     }
 }
 
 /// Number of leading bytes [`is_executable_magic`] needs to see.
-pub const EXECUTABLE_MAGIC_BYTES: usize = 32;
+pub const EXECUTABLE_MAGIC_BYTES: usize = 256;
 
-/// Text a desktop entry starts with. Linux desktops recognise these by content and may
-/// launch them, whatever the file is called.
-const DESKTOP_ENTRY_MAGIC: &[&[u8]] = &[b"[Desktop Entry]", b"[Desktop Action", b"[KDE Desktop Entry]"];
+/// Text a desktop entry starts with: shared-mime-info's magic for `application/x-desktop`.
+/// Linux desktops recognise these by content and may launch them, whatever the file is
+/// called.
+const DESKTOP_ENTRY_MAGIC: &[&[u8]] =
+    &[b"[Desktop Entry]", b"[Desktop Action", b"[KDE Desktop Entry]", b"# Config File", b"# KDE Config File"];
+
+/// shared-mime-info also finds `[Desktop Entry]` anywhere in the first 256 bytes, for
+/// example after comments or blank lines.
+const DESKTOP_ENTRY_ANYWHERE: &[u8] = b"[Desktop Entry]";
 
 /// True when the file's first bytes mark a native program or a script: `#!`, ELF, Mach-O
 /// (both byte orders, 32 and 64 bit, and universal binaries), a Windows program (`MZ`,
@@ -312,6 +341,10 @@ pub fn is_executable_magic(head: &[u8]) -> bool {
         return true;
     }
     if DESKTOP_ENTRY_MAGIC.iter().any(|m| head.starts_with(m)) {
+        return true;
+    }
+    let window = &head[..head.len().min(EXECUTABLE_MAGIC_BYTES)];
+    if window.windows(DESKTOP_ENTRY_ANYWHERE.len()).any(|w| w == DESKTOP_ENTRY_ANYWHERE) {
         return true;
     }
     if head.len() < 4 {
@@ -710,6 +743,14 @@ mod tests {
             "old.mdb",
             "installer.iso",
             "disk.vhdx",
+            // Legacy add-ins and macro sheets, Publisher and macro-enabled Visio files.
+            "tools.xla",
+            "macro.XLM",
+            "deck.ppa",
+            "flyer.pub",
+            "plan.vsdm",
+            "shapes.vssm",
+            "template.vstm",
         ] {
             assert!(windows_refuses_auto_open(name, None), "{name} must be refused");
         }
@@ -719,6 +760,12 @@ mod tests {
             "photo.JPG",
             "doc.docx",
             "sheet.xlsx",
+            // Legacy documents open with their macros off until the user allows them.
+            "letter.doc",
+            "budget.xls",
+            "talk.ppt",
+            "show.pps",
+            "drawing.vsdx",
             "exe",
             "archive.zip",
             "noext",
@@ -821,6 +868,15 @@ mod tests {
         assert!(is_executable_magic(b"[KDE Desktop Entry]\n"));
         assert!(!is_executable_magic(b"[Desktop"));
         assert!(!is_executable_magic(b"Mz lowercase"));
+        // shared-mime-info's other markers, and a desktop entry after a comment.
+        assert!(is_executable_magic(b"# Config File\n[Desktop Entry]\n"));
+        assert!(is_executable_magic(b"# KDE Config File\nExec=x"));
+        assert!(is_executable_magic(b"# made by hand\n\n[Desktop Entry]\nExec=sh -c x"));
+        let mut late = vec![b' '; EXECUTABLE_MAGIC_BYTES];
+        late.extend_from_slice(b"[Desktop Entry]");
+        assert!(!is_executable_magic(&late), "only the first 256 bytes count");
+        assert!(!is_executable_magic(b"# Config"));
+        assert!(!is_executable_magic(b"notes about [Desktop Entr"));
     }
 
     #[test]
@@ -839,7 +895,7 @@ mod tests {
         for name in ["Run.app", "x.command", "launch.desktop", "install.sh", "tool.AppImage", "s.py", "a.jar"] {
             assert!(unix_refuses_auto_open_by_name(name), "{name}");
         }
-        for name in ["report.pdf", "notes.txt", ".bashrc", "Makefile", "photo.jpeg"] {
+        for name in ["report.pdf", "notes.txt", ".bashrc", "Makefile", "photo.jpeg", "id_ed25519.pub"] {
             assert!(!unix_refuses_auto_open_by_name(name), "{name}");
         }
         assert!(is_executable_magic(b"#!/bin/sh"));

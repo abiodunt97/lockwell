@@ -179,6 +179,8 @@ final class Worker {
             exitAfter = request.op.equals("shutdown");
         } catch (WorkerException e) {
             out.error(request.id, e.code(), e.getMessage());
+            // shutdown closed every handle and has nothing left to retry.
+            exitAfter = request.op.equals("shutdown") && e.code() == ErrorCode.WRITE_OUTCOME_UNKNOWN;
         } catch (Exception e) {
             LOG.warn("Request {} failed with {}", request.op, e.getClass().getSimpleName());
             WorkerException mapped = Errors.unexpected(e, null, request.op);
@@ -248,6 +250,7 @@ final class Worker {
         caps.put("mountRoot", true);
         caps.put("auditVault", true);
         caps.put("mountActivity", true);
+        caps.put("failedWrites", true);
         caps.put("mount", !names.isEmpty());
         caps.put("mountProviders", names);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -427,20 +430,38 @@ final class Worker {
     private Map<String, Object> unmount(Request r) throws WorkerException {
         Session s = session(r);
         MountOps.UnmountStatus status = MountOps.unmount(s);
-        return Map.of("status", status.wire);
+        return MountOps.unmountResult(s, status);
     }
 
+    /**
+     * Unmounts and closes every handle. A mount that stays answers {@code OPEN_HANDLES}, and the
+     * worker keeps running. A handle whose mount is gone but whose last unmount couldn't confirm
+     * that every change reached storage answers {@code WRITE_OUTCOME_UNKNOWN}, after every
+     * handle was closed, and the worker exits as after a clean shutdown: nothing is left to
+     * retry. A handle with failed writes is closed like any other: its count was in the
+     * {@code unmount} answers.
+     */
     private Map<String, Object> shutdown() throws WorkerException {
         boolean allUnmounted = true;
+        boolean writeStateUnknown = false;
         for (Session s : new ArrayList<>(sessions.values())) {
-            if (s.isMounted() && MountOps.unmount(s) != MountOps.UnmountStatus.CLEAN && s.isMounted()) {
-                allUnmounted = false;
-                continue;
+            if (s.isMounted()) {
+                MountOps.unmount(s);
+                if (s.isMounted()) {
+                    allUnmounted = false;
+                    continue;
+                }
             }
+            writeStateUnknown |= s.writeStateUnknown;
             closeSessionQuietly(s);
         }
         if (!allUnmounted) {
             throw new WorkerException(ErrorCode.OPEN_HANDLES, "a mount is still in use");
+        }
+        if (writeStateUnknown) {
+            // runRequest exits after this answer.
+            throw new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN,
+                    "a mount ended, but not every change could be confirmed on storage");
         }
         return Map.of();
     }

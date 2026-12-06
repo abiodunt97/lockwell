@@ -13,6 +13,10 @@ type TestState = {
   savedSettings?: Record<string, unknown>;
   protectArgs?: Record<string, unknown>;
   restoreArgs?: Record<string, unknown>;
+  touchIdUnlocks: unknown[];
+  touchIdHeader?: string;
+  fuseInstalls: number;
+  settingsOpened: number;
 };
 
 async function start(page: Page, scenario: string) {
@@ -36,22 +40,31 @@ async function start(page: Page, scenario: string) {
     let savedSettings: Record<string, unknown> | undefined;
     let protectArgs: Record<string, unknown> | undefined;
     let restoreArgs: Record<string, unknown> | undefined;
+    // Touch ID: 'touch-*' scenarios have it, 'touch-off' with the setting off.
+    const touchIdUnlocks: unknown[] = [];
+    let touchIdHeader: string | undefined;
+    // macFUSE on a Mac: 'fuse-*' scenarios start without it.
+    const fuse = { installed: false, version: null as string | null, current: false, fskit: true, enabled: null as boolean | null, offered: '5.5.0' };
+    let fuseInstalls = 0;
+    let settingsOpened = 0;
     // The keep-original setting: on, off, or a getSettings that fails.
     let keepOriginal: boolean | undefined = scenario.includes('keep') ? true : scenario === 'protect' || scenario === 'protect-many' ? undefined : false;
     const win = window as unknown as Record<string, unknown>;
+    win.enableFuse = () => { fuse.enabled = true; };
     win.testState = () => ({
-      closed, passwordSent, settingsSaved, opened, verbs, decisions, lockedMessages, savedSettings, protectArgs, restoreArgs,
+      closed, passwordSent, settingsSaved, opened, verbs, decisions, lockedMessages, savedSettings, protectArgs, restoreArgs, touchIdUnlocks, touchIdHeader, fuseInstalls, settingsOpened,
       bytesRequests: bodies.length,
       wiped: bodies.every(body => body.every(byte => byte === 0)),
     });
     const action = scenario === 'protect-file' || scenario === 'protect-file-keep' ? 'protectFile' : scenario.startsWith('protect') ? 'protect'
-      : scenario.startsWith('auto-lock') ? 'autoLock' : scenario === 'reminder' ? 'reminder' : scenario.startsWith('lock') ? 'lock' : scenario.startsWith('restore') ? 'restore' : ['recovery', 'manage'].includes(scenario) ? scenario : 'open';
-    const settings = () => ({ idleTimeoutSecs: 300, lockOnSessionLock: true, sessionEventsSupported: false, idleDefinition: 'Idle time counts from the last Lockwell open.', keepOriginal: keepOriginal ?? false });
+      : scenario.startsWith('auto-lock') ? 'autoLock' : scenario === 'reminder' ? 'reminder' : scenario.startsWith('lock-warning') ? 'lockWarning' : scenario.startsWith('lock') ? 'lock' : scenario.startsWith('restore') ? 'restore' : ['recovery', 'manage'].includes(scenario) ? scenario : scenario === 'manage-touch' ? 'manage' : 'open';
+    const settings = () => ({ idleTimeoutSecs: 300, lockOnSessionLock: true, sessionEventsSupported: false, idleDefinition: 'Idle time counts from the last Lockwell open.', keepOriginal: keepOriginal ?? false, touchIdUnlock: false });
     win.__TAURI_INTERNALS__ = {
       transformCallback(callback: (payload: unknown) => void) { callbacks.set(++next, callback); return next; },
       unregisterCallback(id: number) { callbacks.delete(id); },
       invoke(command: string, args: unknown, options?: { headers?: Record<string, string> }) {
-        if (command === 'boot') return Promise.resolve({ action, path });
+        // 'touch-url': a lockwell:// URL asked for the window.
+        if (command === 'boot') return Promise.resolve(scenario === 'touch-url' ? { action, path, fromUrl: true } : { action, path });
         if (command === 'close_dialog') { closed = true; return Promise.resolve(); }
         if (command === 'open_dialog') { opened = args; return Promise.resolve(); }
         if (command === 'choose_file') return Promise.resolve('C:\\Fixtures\\Passport.pdf');
@@ -60,6 +73,25 @@ async function start(page: Page, scenario: string) {
         if (command === 'show_locked') {
           lockedMessages.push((args as { displayName: string }).displayName);
           return new Promise(resolve => { win.pressOk = resolve; });
+        }
+        if (command === 'touch_id_state') {
+          const available = scenario.startsWith('touch') || scenario === 'manage-touch';
+          return Promise.resolve({ available, allowed: available && scenario !== 'touch-off', enrolled: ['touch-enrolled', 'touch-cancel', 'touch-url'].includes(scenario) });
+        }
+        if (command === 'unlock_with_touch_id') {
+          touchIdUnlocks.push(args);
+          if (scenario === 'touch-cancel' && touchIdUnlocks.length === 1) return Promise.reject({ code: 'CANCELLED', message: 'Touch ID was cancelled', userAction: 'Enter the password instead.' });
+          return Promise.resolve({ unlocked: { session: { sessionId: 'session-t', displayName: name, launcher, packageId: 'one', kind, mountPoint: '/Volumes/x' } } });
+        }
+        if (scenario.startsWith('fuse')) {
+          if (command === 'macfuse_status') return Promise.resolve({ ...fuse });
+          if (command === 'install_macfuse') {
+            fuseInstalls += 1;
+            if (scenario === 'fuse-cancel') return Promise.reject({ code: 'CANCELLED', message: 'the password prompt was cancelled', userAction: 'The operation was cancelled.' });
+            Object.assign(fuse, { installed: true, version: '5.5.0', current: true, enabled: false });
+            return Promise.resolve();
+          }
+          if (command === 'open_macfuse_settings') { settingsOpened += 1; return Promise.resolve(); }
         }
         if (command === 'diagnostics') return Promise.resolve({ engine: 'cryptomator-v8', java: '25', mountProviders: [], logFolder: 'C:\\Lockwell\\logs' });
         if (command !== 'controller' || !(args instanceof Uint8Array)) throw Error('Controller requests must be bytes');
@@ -72,15 +104,18 @@ async function start(page: Page, scenario: string) {
         const reply = (value: unknown) => { callback?.({ index: 0, end: true }); return Promise.resolve(value); };
         if (verb === 'openProtectedItem') {
           if (scenario === 'driver') return Promise.reject({ code: 'DEPENDENCY_MISSING', message: 'No supported mount provider detected' });
+          if (scenario.startsWith('fuse') && !(fuse.installed && fuse.enabled)) return Promise.reject({ code: 'DEPENDENCY_MISSING', message: 'no supported local mount provider is available' });
           if (body.password) {
             passwordSent = body.password === ' test passphrase ';
+            touchIdHeader = options?.headers?.['Lockwell-Touch-Id'];
+            if (scenario === 'touch-offer') return reply({ unlocked: { session: { sessionId: 'session-4', displayName: name, launcher, packageId: 'one', kind, mountPoint: '/Volumes/x' } } });
             if (scenario === 'unlock-sync') { opened = { syncEdit: body.syncEdit }; return reply({ unlocked: { session: { sessionId: 'session-3', displayName: name, launcher, packageId: 'one', kind, mountPoint: 'L:\\' } } }); }
             if (scenario === 'unlock-file') return reply({ unlocked: { session: { sessionId: 'session-2', displayName: name, launcher, packageId: 'two', kind, mountPoint: 'L:\\', primaryFile: 'L:\\Passport.pdf' } } });
             if (scenario === 'unlock-file-notice') return reply({ unlocked: { session: { sessionId: 'session-2', displayName: name, launcher, packageId: 'two', kind, mountPoint: 'L:\\', notice: 'The file couldn’t be opened with its default app, so the unlocked folder is shown instead.' } } });
             return Promise.reject({ code: 'AUTH_FAILED_OR_KEY_METADATA_INVALID', message: 'The password or key metadata is invalid.' });
           }
           if (scenario === 'unlock-sync') return reply({ needsPassword: { item: { displayName: name, launcher, kind, hasReminder: true, sync: { service: 'OneDrive', policy: 'ask', readOnly: true } } } });
-          return reply({ needsPassword: { item: { displayName: name, launcher, kind } } });
+          return reply({ needsPassword: { item: { displayName: name, launcher, kind, packageId: 'one' } } });
         }
         if (verb === 'getSettings') {
           if (keepOriginal === undefined && scenario !== 'manage') return Promise.reject({ code: 'INTERNAL', message: 'catalogue preference read failed' });
@@ -111,12 +146,13 @@ async function start(page: Page, scenario: string) {
           return new Promise(resolve => { win.finishFixture = () => resolve({ protected: { launcher, original } }); });
         }
         if (verb === 'inspectItem') {
-          if (['lock', 'lock-fails', 'lock-file', 'auto-lock'].includes(scenario)) return reply({ item: { displayName: name, launcher, kind, unlockedSession: 'session-1', claim: { state: 'held' } } });
+          if (['lock', 'lock-fails', 'lock-lost', 'lock-file', 'auto-lock', 'auto-lock-due'].includes(scenario)) return reply({ item: { displayName: name, launcher, kind, unlockedSession: 'session-1', claim: { state: 'held' } } });
           if (scenario === 'lock-busy') return reply({ item: { displayName: name, launcher, kind, claim: { state: 'held', description: 'claimed for maintenance by a device without a label' } } });
           return reply({ item: { displayName: name, launcher, kind, claim: { state: 'free' } } });
         }
         if (verb === 'lock') {
           if (scenario === 'lock-fails') return Promise.reject({ code: 'OPEN_HANDLES', message: 'Close files to lock.' });
+          if (scenario === 'lock-lost') return reply({ locked: { sessionId: body.sessionId, failedWrites: 2 } });
           return reply({ locked: { sessionId: body.sessionId } });
         }
         if (verb === 'listPendingOperations') return reply({ pendingOperations: { operations: [
@@ -130,8 +166,22 @@ async function start(page: Page, scenario: string) {
         ] } });
         if (verb === 'listSessions') {
           if (scenario === 'auto-lock') return reply({ sessions: { sessions: [{ sessionId: 'session-1', packageId: 'one', displayName: name, launcher, autoLockAtUnix: Math.round(Date.now() / 1000) + 50 }] } });
+          if (scenario === 'auto-lock-due') {
+            // Due now. The controller then checks the session (still listed), sends a list it
+            // had to cut, and only after that a whole list without it.
+            const due = { sessionId: 'session-1', packageId: 'one', displayName: name, launcher, autoLockAtUnix: Math.round(Date.now() / 1000) - 1 };
+            const calls = verbs.filter(entry => entry === 'listSessions').length;
+            if (calls <= 2) return reply({ sessions: { sessions: [due] } });
+            if (calls === 3) return reply({ sessions: { sessions: [], truncated: true } });
+            return reply({ sessions: { sessions: [] } });
+          }
           return reply({ sessions: { sessions: [{ packageId: 'one', needsAttention: 'OPEN_HANDLES' }] } });
         }
+        if (verb === 'listLockNotices') {
+          const notices = scenario === 'lock-warning' ? [{ packageId: 'one', launcher: path, displayName: name, message: `${name} was locked, but the last changes to 2 files couldn't be saved.`, atUnix: 1 }] : [];
+          return reply({ lockNotices: { notices } });
+        }
+        if (verb === 'dismissLockNotice') { decisions.push(`dismissed ${body.packageId}`); return reply({ lockNoticeDismissed: {} }); }
         if (verb === 'showReminder') return reply({ reminder: { reminder: 'the street I grew up on' } });
         if (verb === 'setReminder') { restoreArgs = { reminder: body.reminder, password: body.password }; return reply({ reminderSet: { reminder: body.reminder } }); }
         if (verb === 'keepUnlocked') return reply({ keptUnlocked: { session: { sessionId: body.sessionId, packageId: 'one', displayName: name, launcher } } });
@@ -149,6 +199,94 @@ async function start(page: Page, scenario: string) {
 }
 
 const state = (page: Page): Promise<TestState> => page.evaluate(() => (Reflect.get(window, 'testState') as () => TestState)());
+
+test('an item with Touch ID asks for the fingerprint at once and sends no password', async ({ page }) => {
+  await start(page, 'touch-enrolled');
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  const after = await state(page);
+  expect(after.touchIdUnlocks).toEqual([{ path: 'C:\\Fixtures\\Finance.lwfolder', syncEdit: null }]);
+  expect(after.passwordSent).toBe(false);
+  expect(after.verbs).toEqual(['openProtectedItem']);
+});
+
+test('a window a lockwell:// URL opened waits for a click before it asks for Touch ID', async ({ page }) => {
+  await start(page, 'touch-url');
+  const trigger = page.getByRole('button', { name: 'Unlock with Touch ID' });
+  await expect(trigger).toBeVisible();
+  await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
+  // Any web page or program can send such a URL, so 1 touch must never be enough.
+  await page.waitForTimeout(500);
+  expect((await state(page)).touchIdUnlocks).toEqual([]);
+  await trigger.click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).touchIdUnlocks).toEqual([{ path: 'C:\\Fixtures\\Finance.lwfolder', syncEdit: null }]);
+  expect((await state(page)).passwordSent).toBe(false);
+});
+
+test('a cancelled Touch ID leaves the password and a second try', async ({ page }) => {
+  await start(page, 'touch-cancel');
+  await expect(page.getByText('Touch ID was cancelled. Try again, or enter the password.')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Unlock with Touch ID' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).touchIdUnlocks).toHaveLength(2);
+});
+
+test('with the setting on, the unlock offers Touch ID for next time and asks for it only when ticked', async ({ page }) => {
+  await start(page, 'touch-offer');
+  await expect(page.getByRole('button', { name: 'Unlock with Touch ID' })).toHaveCount(0);
+  const offer = page.getByRole('checkbox', { name: 'Unlock this item with Touch ID next time' });
+  await expect(offer).not.toBeChecked();
+  await expect(offer).toHaveAttribute('aria-describedby', 'touch-id-note');
+  await page.getByLabel('Password', { exact: true }).fill(' test passphrase ');
+  await offer.check();
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).touchIdHeader).toBe('remember');
+});
+
+test('with the setting off, the unlock shows nothing about Touch ID', async ({ page }) => {
+  await start(page, 'touch-off');
+  await expect(page.getByLabel('Password', { exact: true })).toBeFocused();
+  await expect(page.getByText('Touch ID', { exact: false })).toHaveCount(0);
+});
+
+test('settings offer Touch ID where it works and say what it costs', async ({ page }) => {
+  await start(page, 'manage-touch');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const allow = page.getByRole('checkbox', { name: 'Allow unlocking with Touch ID on this Mac' });
+  await expect(allow).not.toBeChecked();
+  await expect(page.getByText('Anyone with a fingerprint on this Mac can then open those items without the password.', { exact: false })).toBeVisible();
+  await allow.check();
+  await page.getByRole('button', { name: 'Save settings' }).click();
+  await expect(page.getByText('Settings saved.')).toBeVisible();
+  expect((await state(page)).savedSettings?.touchIdUnlock).toBe(true);
+});
+
+test('on a Mac without macFUSE, the unlock offers to install it, then to turn it on, then asks for the password', async ({ page }) => {
+  await start(page, 'fuse-missing');
+  await expect(page.getByRole('heading', { name: 'Install macFUSE' })).toBeVisible();
+  await expect(page.getByText('macOS asks for your password.', { exact: false })).toBeVisible();
+  const install = page.getByRole('button', { name: 'Install macFUSE' });
+  await expect(install).toBeFocused();
+  await install.click();
+  await expect(page.getByRole('heading', { name: 'Turn on macFUSE' })).toBeVisible();
+  await expect(page.getByText('click the ⓘ button next to File System Extensions', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Open System Settings' }).click();
+  await page.evaluate(() => (Reflect.get(window, 'enableFuse') as () => void)());
+  await expect(page.getByLabel('Password', { exact: true })).toBeVisible({ timeout: 15000 });
+  const after = await state(page);
+  expect([after.fuseInstalls, after.settingsOpened]).toEqual([1, 1]);
+});
+
+test('a cancelled macFUSE install installs nothing and can be tried again', async ({ page }) => {
+  await start(page, 'fuse-cancel');
+  await page.getByRole('button', { name: 'Install macFUSE' }).click();
+  await expect(page.getByText('macFUSE wasn’t installed. Install it when you’re ready.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Install macFUSE' })).toBeEnabled();
+  await expect(page.getByRole('heading', { name: 'Install macFUSE' })).toBeVisible();
+});
 
 test('driver failure appears without a password prompt', async ({ page }) => {
   await page.setViewportSize({ width: 380, height: 420 });
@@ -285,6 +423,8 @@ test('restoring a file says where the other files from its unlocked folder went'
   await expect(page.getByRole('heading', { name: 'Remove protection' })).toBeVisible();
   await page.getByLabel('Vault password', { exact: true }).fill('test password 123');
   await expect(page.getByLabel('Restored file name (optional)')).toBeVisible();
+  // A name has at most 255 characters, so the request always fits 1 controller message.
+  await expect(page.getByLabel('Restored file name (optional)')).toHaveAttribute('maxlength', '255');
   await page.getByRole('checkbox', { name: 'I understand this creates a plaintext file.' }).check();
   await page.getByRole('radio', { name: 'Keep the encrypted package' }).check();
   await page.getByRole('button', { name: 'Restore file' }).click();
@@ -341,6 +481,18 @@ test('the warning before an automatic lock counts down and keeps the item unlock
   expect((await state(page)).verbs).toContain('keepUnlocked');
 });
 
+test('the warning before an automatic lock says locked only once the session is gone from the whole list', async ({ page }) => {
+  await start(page, 'auto-lock-due');
+  await expect(page.getByText('Locking Finance…')).toBeVisible();
+  const listed = async () => (await state(page)).verbs.filter(verb => verb === 'listSessions').length;
+  // Still listed, then a list that was cut: neither says the item is locked.
+  await expect.poll(listed, { timeout: 10_000 }).toBeGreaterThanOrEqual(3);
+  await expect(page.getByText('Finance is locked.')).toHaveCount(0);
+  await expect(page.getByText('Finance is locked.', { exact: true })).toBeVisible({ timeout: 10_000 });
+  expect(await listed()).toBeGreaterThanOrEqual(4);
+  expect((await state(page)).verbs).not.toContain('lock');
+});
+
 test('lock runs for an item unlocked here, shows the locked message, then closes after OK', async ({ page }) => {
   await start(page, 'lock');
   await expect.poll(async () => (await state(page)).lockedMessages).toEqual(['Finance']);
@@ -358,6 +510,33 @@ test('a lock that fails shows no locked message', async ({ page }) => {
   const after = await state(page);
   expect(after.lockedMessages).toEqual([]);
   expect(after.closed).toBe(false);
+});
+
+test('a lock that lost changes warns instead of the plain locked message', async ({ page }) => {
+  await start(page, 'lock-lost');
+  await expect(page.getByRole('heading', { name: 'Folder locked' })).toBeVisible();
+  await expect(page.getByText('Finance is locked, but the last changes to 2 files didn’t reach storage', { exact: false })).toBeVisible();
+  await expect(page.getByText('Finance is locked.', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'OK' })).toBeFocused();
+  expect((await state(page)).lockedMessages).toEqual([]);
+  await page.getByRole('button', { name: 'OK' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+test('the notice of a lock nobody asked for shows until OK, then is dismissed', async ({ page }) => {
+  await start(page, 'lock-warning');
+  await expect(page.getByRole('heading', { name: 'Folder locked' })).toBeVisible();
+  await expect(page.getByText("Finance was locked, but the last changes to 2 files couldn't be saved.")).toBeVisible();
+  await page.getByRole('button', { name: 'OK' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).decisions).toEqual(['dismissed one']);
+  expect((await state(page)).verbs).toEqual(['listLockNotices', 'dismissLockNotice']);
+});
+
+test('a lock notice window with nothing to show closes', async ({ page }) => {
+  await start(page, 'lock-warning-none');
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).verbs).toEqual(['listLockNotices']);
 });
 
 test('lock on an item that isn’t unlocked says so', async ({ page }) => {
@@ -438,7 +617,7 @@ test('management shows local session status, names row actions, filters items an
   expect((await state(page)).opened).toEqual({ action: 'open', path: 'C:\\Fixtures\\Finance.lwfolder' });
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByText('No supported provider detected')).toBeVisible();
-  await expect(page.getByRole('checkbox', { name: 'Lock when I lock my Windows session' })).toBeDisabled();
+  await expect(page.getByRole('checkbox', { name: 'Lock when I lock my computer' })).toBeDisabled();
   const keep = page.getByRole('checkbox', { name: 'Keep the original after locking' });
   await expect(keep).not.toBeChecked();
   // The disclaimer is there before the setting is turned on, not only after.

@@ -13,12 +13,24 @@ files.
 | Rust via [rustup](https://rustup.rs/) | 1.100.1, pinned by `rust-toolchain.toml` | All Rust crates and the launcher |
 | JDK | Eclipse Temurin 25 (development uses `25.0.5.1+2`) | Building and running the engine worker |
 | Apache Maven | 3.9.9 | Building the engine worker |
-| Node.js with npm | Node 22 | Building and testing the desktop frontend in `apps/desktop` (Windows) |
+| Node.js with npm | Node 22 | Building and testing the desktop frontend in `apps/desktop` |
 | Python | 3.11 or later | Fixture generator and `scripts/check_dep_ages.py` |
 | Git | any recent version | Source control |
 
-The current development machine is Windows 11 x64. macOS and Linux builds haven't been
-tried yet.
+Development has run on Windows 11 x64 and on macOS 26 (Apple Silicon). Linux is tested in
+an Ubuntu 24.04 container (arm64) with FUSE, and on the CI's Ubuntu 24.04 x64 runner.
+
+Extra system packages:
+
+- **macOS:** the Xcode command line tools (`xcode-select --install`). For mounting, see
+  section 7.
+- **Linux (Ubuntu, Debian):** the C toolchain and the libraries Tauri's webview builds
+  against, plus FUSE 3 for mounting:
+
+  ```bash
+  sudo apt-get install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+    librsvg2-dev libsoup-3.0-dev fuse3
+  ```
 
 ## 2. Rust
 
@@ -58,13 +70,13 @@ cargo fmt --all --check
 
 Test a single crate with `-p`, for example `cargo test -p lockwell-core`.
 
-## 2a. Desktop frontend (Windows, before any cargo build)
+## 2a. Desktop frontend (before any cargo build)
 
-The Windows desktop app `apps/desktop/src-tauri` embeds the built frontend from
+The desktop app `apps/desktop/src-tauri` embeds the built frontend from
 `apps/desktop/dist` at compile time. That folder is gitignored, so a fresh checkout doesn't
 have it, and tauri-codegen panics while compiling `lockwell-desktop` when it's missing.
 That breaks `cargo build`, `cargo test` and `cargo clippy` for the whole workspace. So on
-Windows, run these 2 commands from the repository root before any of them:
+every OS, run these 2 commands from the repository root before any of them:
 
 ```powershell
 npm --prefix apps/desktop ci
@@ -74,8 +86,6 @@ npm --prefix apps/desktop run build
 `npm ci` installs exactly the versions in `apps/desktop/package-lock.json`. `npm run build`
 type-checks the TypeScript and writes `apps/desktop/dist`. Run the build again after
 changing anything under `apps/desktop/src`, or the desktop executable keeps the old UI.
-On macOS and Linux the desktop crate compiles to a stub without Tauri, so it doesn't need
-`dist`.
 
 Frontend tests: `npm --prefix apps/desktop test` (Vitest). The browser tests use a mocked
 command layer: set `LOCKWELL_PLAYWRIGHT_CHANNEL=msedge` to use the installed Edge, then run
@@ -105,6 +115,13 @@ entries. CI runs it in the `dependency-age` job. Its offline tests:
 each with a reason, for example a release that fixes a security bug every older release
 has. The check prints them on every run and adds a note once an entry is old enough, so
 it can be removed.
+
+The check doesn't read Maven. The worker's versions are pinned exactly in
+`engine/cryptomator-worker/pom.xml` and follow the same rule by hand. 1 exception is
+current: fuse-nio-adapter 7.1.0 and the jfuse 0.8.1 it brings were pinned on 2026-12-05,
+before they were 14 days old, because editing in an unlocked item on macOS needs them. Their
+source diffs were read and their signatures checked first. The comment beside the pin says
+what was checked. From 2026-12-16 it's an ordinary pin.
 
 When it lists a young entry:
 
@@ -214,8 +231,32 @@ view does:
 Installing a driver needs admin rights on Windows and macOS, and may need a restart or a
 security approval on macOS. Don't install a driver on a shared or managed machine without
 permission. The worker's `hello` reply reports `"mount": false` when no supported driver
-is available, and mount requests then fail with `DEPENDENCY_MISSING`. Mounting hasn't been
-tested in this project yet.
+is available, and mount requests then fail with `DEPENDENCY_MISSING`. Real mounts are
+tested with WinFsp 2.2 on Windows, macFUSE 5.5 on macOS 26 and FUSE 3 on Linux. On macOS,
+turn the macFUSE file system extension on (System Settings, General, Login Items &
+Extensions, File System Extensions) before you run them, or every mount waits.
+
+Set `LOCKWELL_EXPECT_MOUNT=1` when a driver is installed, so the real mount tests run
+instead of skipping (`scripts/worker_hello.py --expect-mount` tells you). On Linux in a
+container, give it the device: `docker run --device /dev/fuse --cap-add SYS_ADMIN
+--security-opt apparmor=unconfined`, and run the tests as a normal user, because Lockwell
+refuses to run as root.
+
+## 7a. Running the desktop app on macOS and Linux
+
+- macOS: `bash scripts/bundle-macos.sh` builds `target/bundle/macos/Lockwell.app` with a
+  jlink runtime, the worker and the Finder extension inside, signed ad hoc. Then
+  `target/bundle/macos/Lockwell.app/Contents/MacOS/lockwell register-shell` registers it and
+  turns the Finder entries on. `unregister-shell` undoes that. See
+  [packaging/macos/README.md](../packaging/macos/README.md) and
+  [native/macos-finder/README.md](../native/macos-finder/README.md).
+- Linux: `target/debug/lockwell register-shell` registers `lockwell-desktop` from the same
+  folder for your user. `unregister-shell` removes it. See
+  [packaging/linux/README.md](../packaging/linux/README.md).
+
+Point `LOCKWELL_HOME` at a short folder (for example under `/tmp`) when you try things by
+hand: the controller's socket path must fit in 103 bytes, and the macOS temp folder is too
+long for it.
 
 ## 8. Test data
 

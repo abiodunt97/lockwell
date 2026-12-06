@@ -31,7 +31,7 @@ use crate::recovery::{RecoveryDecision, RecoveryOutcome};
 use crate::selection::{check_directory_chain, exists, holds_no_data, require_absent, write_error};
 use crate::session::resolve_item;
 use crate::tx::Tx;
-use crate::verify::{compare, expected_from_entries, require_no_hidden_items};
+use crate::verify::{compare, expected_from_entries, inventory_for_compare, require_no_hidden_items};
 
 pub struct RemoveProtectionRequest {
     pub launcher: PathBuf,
@@ -187,7 +187,10 @@ pub fn check_request(request: &RemoveProtectionRequest) -> LwResult<()> {
 /// sibling (app-owned plaintext copy, the package is intact). After publish: the restored
 /// folder stays, package deletion resumes only with confirmation. A restored folder that
 /// was moved away after publish, before the package was touched, lets recovery finish
-/// while keeping the package. After a deletion the empty data root is removed.
+/// while keeping the package. Once the deletion started and neither the package nor its
+/// quarantined copy is left, nothing remains to delete or check: recovery finishes (no
+/// `--finish` needed) and says whether the restored item is still as it was. After a
+/// deletion the empty data root is removed.
 pub(crate) fn recover(
     ctx: &OpContext,
     record: JournalRecord,
@@ -208,7 +211,48 @@ pub(crate) fn recover(
     let restored = exists(&paths.destination)?;
     let mut changed_since = false;
     let mut moved_away = false;
-    let disposition = if exists(&paths.tombstone)? || matches!(record.phase.as_str(), "deleting" | "deleted") {
+    let tombstone = exists(&paths.tombstone)?;
+    // The package deletion had started, and neither the package nor its quarantined copy is
+    // left: it finished, or someone removed them. Nothing is left to delete or to check the
+    // restored item for, so whatever happened to that item since doesn't stop recovery.
+    let deleted_already = !tombstone
+        && matches!(record.phase.as_str(), "quarantining" | "deleting" | "deleted")
+        && !exists(&paths.layout.package_dir)?;
+    let disposition = if deleted_already {
+        if decision == RecoveryDecision::RollBack {
+            return Err(maintenance::recovery(
+                "the encrypted package was already deleted, so nothing can be rolled back",
+            ));
+        }
+        if record.delete_package != Some(true) {
+            return Err(maintenance::recovery(
+                "the encrypted package is gone, but this restore wasn't asked to delete it",
+            ));
+        }
+        // A disconnected mount can leave a local directory at `record.parent`. Until the
+        // journal completes, deletion leaves the data root behind on the original storage.
+        if !exists(&paths.layout.data_root)? {
+            return Err(LwError::new(
+                ErrorCode::NetworkUnavailable,
+                "the restore's data folder is missing. Reconnect the storage before resuming recovery",
+            ));
+        }
+        check_directory_chain(&paths.layout.data_root)?;
+        remove_launcher_of_deleted_package(&paths, &record)?;
+        if restored {
+            // Only for the message: nothing depends on it any more.
+            changed_since = match verify_restored(ctx, &paths, &record, progress, cancel) {
+                Ok(()) => false,
+                Err(error) if error.code == ErrorCode::NetworkUnavailable => return Err(error),
+                Err(_) => true,
+            };
+        } else {
+            moved_away = true;
+        }
+        ctx.journal.complete(op)?;
+        tidy_data_root(&paths.layout);
+        PackageDisposition::Deleted
+    } else if tombstone || matches!(record.phase.as_str(), "deleting" | "deleted") {
         if !restored || decision != RecoveryDecision::RollForward {
             return Err(maintenance::recovery(
                 "the encrypted package is waiting to be deleted. Check the restored folder, then run recover with --finish",
@@ -321,7 +365,20 @@ pub(crate) fn recover(
             });
         }
     };
+    let restored_noun = match paths.kind {
+        ItemKind::Directory => "restored folder",
+        ItemKind::File => "restored file",
+    };
     let mut message = match disposition {
+        PackageDisposition::Deleted if moved_away => format!(
+            "The encrypted package was removed. The {restored_noun} is no longer at {} (it was moved or deleted \
+             after the restore)",
+            paths.destination.display()
+        ),
+        PackageDisposition::Deleted if changed_since => format!(
+            "The encrypted package was removed. The {restored_noun} at {} changed after the restore",
+            paths.destination.display()
+        ),
         PackageDisposition::Deleted => {
             format!("Plaintext restored at {} and encrypted package removed", paths.destination.display())
         }
@@ -481,7 +538,7 @@ fn verify_restored(
     let digest = match paths.kind {
         ItemKind::Directory => {
             check_directory_chain(&paths.destination)?;
-            let inventory = scan_tree(&paths.destination, &ctx.scan_policy, cancel)?.into_inventory()?;
+            let inventory = inventory_for_compare(scan_tree(&paths.destination, &ctx.scan_policy, cancel)?)?;
             tree_digest(&snapshot(&inventory, progress, cancel)?)
         }
         ItemKind::File => {
@@ -537,8 +594,23 @@ fn flush_restored(paths: &RestorePaths) -> LwResult<()> {
         .map_err(|error| write_error(ErrorCode::WriteOutcomeUnknown, "flushing the restored item", &error))
 }
 
+/// The package may only be deleted when this launcher is the only one naming it. A folder
+/// with too many entries to look at them all (more than
+/// [`lockwell_descriptor::MAX_ALIAS_SCAN_ENTRIES`]) could hide another launcher, which would
+/// be left pointing at nothing, so it's refused too.
 fn require_single_launcher(item: &ResolvedPackage) -> LwResult<()> {
-    let aliases = lockwell_descriptor::find_aliases(&item.launcher.parent, item.descriptor.package_id)?;
+    let scan = lockwell_descriptor::scan_aliases(&item.launcher.parent, item.descriptor.package_id)?;
+    if !scan.complete {
+        return Err(LwError::new(
+            ErrorCode::InvalidSelection,
+            format!(
+                "the folder holds more than {} items, too many to check that no other launcher uses the encrypted \
+                 package, so it can't be deleted. Remove protection and keep the package instead",
+                lockwell_descriptor::MAX_ALIAS_SCAN_ENTRIES
+            ),
+        ));
+    }
+    let aliases = scan.aliases;
     if aliases.as_slice() != [item.launcher.path.as_path()] {
         return Err(LwError::new(
             ErrorCode::ItemBusy,
@@ -644,6 +716,28 @@ fn finish_quarantine(
     Ok(())
 }
 
+/// The package of this restore is gone: remove its launcher, as the deletion would have, if
+/// it's still there and still names that package. Anything else at that name isn't this
+/// restore's and is left alone.
+fn remove_launcher_of_deleted_package(paths: &RestorePaths, record: &JournalRecord) -> LwResult<()> {
+    if !exists(&paths.launcher)? {
+        return Ok(());
+    }
+    let (Some(package), Some(id)) = (record.package_id, record.engine_vault_id) else {
+        return Ok(());
+    };
+    match lockwell_descriptor::read_launcher(&paths.launcher) {
+        Ok((_, descriptor)) if descriptor == Descriptor::new(paths.kind, package, id) => {}
+        Err(error) if error.code == ErrorCode::NetworkUnavailable => return Err(error),
+        _ => return Ok(()),
+    }
+    fsx::remove_file_nofollow(&paths.launcher).map_err(|error| {
+        write_error(ErrorCode::WriteOutcomeUnknown, "removing the restored package launcher", &error)
+    })?;
+    fsx::sync_dir(&record.parent)
+        .map_err(|error| write_error(ErrorCode::WriteOutcomeUnknown, "syncing the launcher removal", &error))
+}
+
 /// After a package was deleted, remove the conversion folder and then the data root when
 /// each is empty and no conversion claim is held, so the parent looks as it did before
 /// the folder was protected. Best effort: a failure changes nothing and isn't reported.
@@ -713,7 +807,7 @@ mod tests {
             #[cfg(unix)]
             let root = fs::canonicalize(tmp.path()).unwrap();
             #[cfg(not(unix))]
-            let root = tmp.path().to_path_buf();
+            let root = lockwell_platform::long_selection_path(tmp.path()).unwrap();
             let share = root.join("share");
             fs::create_dir_all(&share).unwrap();
             let faults = Arc::new(ScriptedFaults::new());
@@ -842,6 +936,36 @@ mod tests {
     }
 
     #[test]
+    fn a_disconnected_share_keeps_the_restore_journal_until_it_returns() {
+        for (point, decision) in [
+            ("removeProtection:after-quarantining", RecoveryDecision::Automatic),
+            ("removeProtection:after-deleting", RecoveryDecision::RollForward),
+        ] {
+            let fx = Fixture::new();
+            let launcher = fx.protect("Fixture data");
+            fx.faults.inject(point, Fault::Crash);
+            assert!(crate::context::is_injected_crash(&fx.restore(&launcher, "Restored folder", true).unwrap_err()));
+            let op = fx.pending_id();
+            // Emulate an unmounted share by exposing an ordinary local directory at its path.
+            let disconnected = fx.share.with_extension("disconnected");
+            fs::rename(&fx.share, &disconnected).unwrap();
+            fs::create_dir(&fx.share).unwrap();
+            assert_eq!(fx.recover(decision).unwrap_err().code, ErrorCode::NetworkUnavailable, "{point}");
+            assert_eq!(fx.pending_id(), op);
+
+            fs::remove_dir(&fx.share).unwrap();
+            fs::rename(disconnected, &fx.share).unwrap();
+            fx.recover(decision).unwrap();
+            assert!(fx.ctx.journal.list().unwrap().is_empty());
+            assert_eq!(launcher.exists(), decision == RecoveryDecision::Automatic);
+            assert_eq!(
+                fs::read(fx.share.join("Restored folder/nested/content.txt")).unwrap(),
+                b"synthetic sample bytes"
+            );
+        }
+    }
+
+    #[test]
     fn deleting_the_last_package_removes_the_empty_data_root() {
         let fx = Fixture::new();
         let first = fx.protect("First");
@@ -930,6 +1054,25 @@ mod tests {
         assert!(outcome.message.contains("Encrypted package remains"), "{}", outcome.message);
         assert!(lockwell_descriptor::load(&launcher).is_ok());
         assert!(fx.share.join("Restored folder").join("nested").join("content.txt").is_file());
+    }
+
+    /// Another launcher of the package could hide among more entries than the alias scan
+    /// looks at, and would be left pointing at nothing. The package is never deleted then.
+    #[test]
+    fn a_folder_too_big_to_check_for_other_launchers_keeps_the_package() {
+        let fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        for n in 0..lockwell_descriptor::MAX_ALIAS_SCAN_ENTRIES {
+            fs::write(fx.share.join(format!("filler {n}.txt")), b"").unwrap();
+        }
+        let error = fx.restore(&launcher, "Restored folder", true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSelection, "{error}");
+        assert!(error.message.contains("keep the package"), "{error}");
+        assert!(fx.ctx.journal.list().unwrap().is_empty());
+        assert!(!fx.share.join("Restored folder").exists(), "refused before anything was restored");
+        assert!(lockwell_descriptor::load(&launcher).is_ok());
+        let kept = fx.restore(&launcher, "Restored folder", false).unwrap();
+        assert!(matches!(kept.package, PackageDisposition::Retained { .. }));
     }
 
     #[test]

@@ -19,7 +19,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_EA_INFORMATION, FileEaInformation, NtQueryEaFile, NtQueryInformationFile,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_HANDLE_EOF, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
+    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_EAS,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
@@ -27,16 +33,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW,
-    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
+    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW,
+    FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
     WIN32_FIND_STREAM_DATA,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{ExtraData, FileCheck, RemoveFail};
+use super::{DeleteBlocker, ExtraData, FileCheck, RemoveFail, ScanFacts};
 use crate::fsx::{EntryInfo, EntryType, changed_error, unsafe_path_error};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -303,6 +310,62 @@ fn handle_info(h: &OwnedHandle) -> io::Result<(u32, EntryInfo)> {
 pub(crate) fn lstat(path: &Path) -> io::Result<EntryInfo> {
     let h = open_handle(path, FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS)?;
     handle_info(&h).map(|(_, info)| info)
+}
+
+/// The access cleanup opens an entry with to delete it ([`open_for_delete`]).
+const DELETE_OPEN_ACCESS: u32 = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+
+/// [`lstat`] plus the scan's cleanup facts. Windows has none of the Unix flags or owners,
+/// and a volume mounted in a folder is a reparse point, which the scan refuses anyway.
+///
+/// For the selection root and directories, delete permission comes from an open like cleanup's
+/// (no link followed, `DELETE` plus attribute access, every kind of sharing allowed), so
+/// the answer is the one cleanup would get:
+///
+/// * The access check for `DELETE` passes when the entry's own permissions grant it, or
+///   when its folder grants "Delete subfolders and files" (`FILE_DELETE_CHILD`). NTFS, ReFS
+///   and SMB servers (Windows and Samba) decide it at open time, so a deny entry on the file,
+///   or a deny on its folder with no grant on the file, refuses the open with
+///   `ERROR_ACCESS_DENIED`. Only that error counts, as [`DeleteBlocker::DeleteDenied`].
+/// * The read-only attribute doesn't refuse this open: it only refuses the delete itself
+///   (`STATUS_CANNOT_DELETE`), which cleanup gets past with
+///   `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` or by clearing the attribute.
+/// * A sharing violation (another program holds the entry without sharing deletion) isn't a
+///   permission problem and is left to cleanup. A network error is reported immediately.
+///
+/// Nested files use a plain attribute open so scanning them doesn't ask other programs to
+/// share deletion. Their delete permissions are checked by the actual cleanup open.
+pub(crate) fn lstat_for_scan(path: &Path, selection_root: bool) -> io::Result<(EntryInfo, ScanFacts)> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    let h = open_handle(path, FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS)?;
+    let (_, info) = handle_info(&h)?;
+    let denied = if info.entry_type == EntryType::Dir || selection_root && info.entry_type == EntryType::File {
+        match open_handle(path, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS) {
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => Some(DeleteBlocker::DeleteDenied),
+            Err(e) if lockwell_core::error::is_network_error(&e) => return Err(e),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok((info, ScanFacts { denied, has_eas: ea_size(&h) > 0, ..ScanFacts::PLAIN }))
+}
+
+/// [`lstat`] with facts that never block, for walks that only need to stay on 1 file system.
+pub(crate) fn mount_facts(path: &Path) -> io::Result<(EntryInfo, ScanFacts)> {
+    Ok((lstat(path)?, ScanFacts::PLAIN))
+}
+
+/// Nothing to compare on Windows (see [`lstat_for_scan`]). The path isn't touched: a
+/// verbatim path can't hold a `..`.
+pub(crate) fn parent_facts(_dir: &Path) -> io::Result<ScanFacts> {
+    Ok(ScanFacts::PLAIN)
+}
+
+/// Always true: on Windows the deletion handles read-only attributes itself, and an ACL
+/// that refuses deletion fails before anything is deleted.
+pub(crate) fn can_change_dir(_path: &Path) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// True when the directory listing already says the entry is a cloud placeholder or
@@ -632,9 +695,18 @@ fn stream_name(buf: &[u16]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// Named alternate data streams of a file or directory. A file system without stream
-/// support reports none.
-pub(crate) fn extra_metadata(path: &Path) -> io::Result<Vec<ExtraData>> {
+/// Named alternate data streams of a file or directory, then, when `has_eas` (from
+/// [`lstat_for_scan`]) says it has any, its NTFS extended attributes
+/// ([`extended_attributes`]). A file system without streams or EAs reports none.
+pub(crate) fn extra_metadata(path: &Path, has_eas: bool) -> io::Result<Vec<ExtraData>> {
+    let mut out = streams(path)?;
+    if has_eas {
+        out.extend(extended_attributes(path)?.into_iter().map(ExtraData::Xattr));
+    }
+    Ok(out)
+}
+
+fn streams(path: &Path) -> io::Result<Vec<ExtraData>> {
     let wide = wide_verbatim(path)?;
     // SAFETY: WIN32_FIND_STREAM_DATA is a C struct for which all-zero bytes are valid.
     let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
@@ -665,6 +737,119 @@ pub(crate) fn extra_metadata(path: &Path) -> io::Result<Vec<ExtraData>> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------
+// Extended attributes
+// ---------------------------------------------------------------------------------------
+
+/// EA names Windows keeps for itself, compared without case. `$KERNEL.` EAs can only be
+/// set from kernel mode (Smart App Control's origin claim, code integrity caches), `$CI.`
+/// holds code integrity hints, and the `$LX` names are the Linux owner, group, mode and
+/// device that WSL stores, which Lockwell wouldn't keep anyway (owners and permission bits
+/// aren't preserved).
+const IGNORED_EA_PREFIXES: [&str; 2] = ["$KERNEL.", "$CI."];
+const IGNORED_EAS: [&str; 4] = ["$LXUID", "$LXGID", "$LXMOD", "$LXDEV"];
+
+fn ignored_ea(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    IGNORED_EA_PREFIXES.iter().any(|p| upper.starts_with(p)) || IGNORED_EAS.contains(&upper.as_str())
+}
+
+/// The size of the NTFS extended attributes (EAs) of an open entry
+/// (`FileEaInformation`, which needs no particular access). 0 when there are none, or when
+/// the file system can't say.
+fn ea_size(h: &OwnedHandle) -> u32 {
+    // SAFETY: IO_STATUS_BLOCK is a C struct for which all-zero bytes are valid.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut info = FILE_EA_INFORMATION { EaSize: 0 };
+    // SAFETY: `h` is open, `iosb` and `info` are writable and the length passed is the size
+    // of `info`, as FileEaInformation requires.
+    let status = unsafe {
+        NtQueryInformationFile(
+            raw(h),
+            &mut iosb,
+            (&raw mut info).cast::<c_void>(),
+            size_of::<FILE_EA_INFORMATION>() as u32,
+            FileEaInformation,
+        )
+    };
+    if status < 0 { 0 } else { info.EaSize }
+}
+
+/// The names of the NTFS extended attributes (EAs) of a file or directory that has some
+/// ([`ea_size`]), except the ones in [`ignored_ea`].
+fn extended_attributes(path: &Path) -> io::Result<Vec<String>> {
+    let h = open_handle(path, FILE_READ_EA | SYNCHRONIZE, SHARE_ALL, NOFOLLOW_FLAGS)?;
+    let size = ea_size(&h);
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // u32 elements keep the buffer aligned for FILE_FULL_EA_INFORMATION.
+    let mut buf = vec![0u32; (size as usize).div_ceil(4) + 64];
+    for _ in 0..4 {
+        // SAFETY: as above.
+        let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let len = u32::try_from(buf.len() * 4).unwrap_or(u32::MAX);
+        // SAFETY: `h` is open with FILE_READ_EA, `buf` is writable for `len` bytes, no EA
+        // list or index is passed, and the scan restarts from the first EA.
+        let status = unsafe {
+            NtQueryEaFile(
+                raw(&h),
+                &mut iosb,
+                buf.as_mut_ptr().cast::<c_void>(),
+                len,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                1,
+            )
+        };
+        match status {
+            STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL => {
+                let bigger = buf.len() * 2;
+                buf.resize(bigger, 0);
+            }
+            STATUS_NO_EAS_ON_FILE | STATUS_EAS_NOT_SUPPORTED | STATUS_NO_MORE_EAS => return Ok(Vec::new()),
+            s if s >= 0 => {
+                let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                return Ok(parse_ea_names(&bytes).into_iter().filter(|n| !ignored_ea(n)).collect());
+            }
+            other => return Err(nt_error(other)),
+        }
+    }
+    Err(io::Error::other("the extended attribute list kept growing"))
+}
+
+/// The names in a chain of `FILE_FULL_EA_INFORMATION` records: next-entry offset (u32),
+/// flags (u8), name length (u8), value length (u16), then the name, a NUL and the value.
+/// A record that runs past the buffer ends the list.
+fn parse_ea_names(buf: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut offset = 0usize;
+    while let Some(head) = buf.get(offset..offset + 8) {
+        let next = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let name_len = usize::from(head[5]);
+        let Some(name) = buf.get(offset + 8..offset + 8 + name_len) else { break };
+        names.push(String::from_utf8_lossy(name).into_owned());
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+    names
+}
+
+/// An `io::Error` for a failed NT call. Access denied keeps its Win32 meaning, so the scan
+/// reports it as a permission problem.
+fn nt_error(status: NTSTATUS) -> io::Error {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    if status == STATUS_ACCESS_DENIED {
+        io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)
+    } else {
+        io::Error::other(format!("reading extended attributes failed with status 0x{:08X}", status as u32))
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -760,13 +945,7 @@ fn delete_request_failed(err: io::Error) -> RemoveFail {
 }
 
 fn open_for_delete(path: &Path) -> Result<(OwnedHandle, u32, EntryInfo), RemoveFail> {
-    let h = open_handle(
-        path,
-        DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-        SHARE_ALL,
-        NOFOLLOW_FLAGS,
-    )
-    .map_err(RemoveFail::before)?;
+    let h = open_handle(path, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS).map_err(RemoveFail::before)?;
     let (attrs, info) = handle_info(&h).map_err(RemoveFail::before)?;
     Ok((h, attrs, info))
 }
@@ -929,6 +1108,134 @@ mod tests {
             assert!(fail.delete_issued, "os error {code}");
         }
         assert!(delete_request_failed(io::Error::other("unknown")).delete_issued);
+    }
+
+    #[test]
+    fn extended_attribute_names_parse_and_windows_own_ones_are_ignored() {
+        // 2 records: "USER.TAG" (value "x") at offset 0, then "$KERNEL.PURGE.ESBCACHE".
+        let mut buf = Vec::new();
+        let first_name = b"USER.TAG";
+        let first_len = 8 + first_name.len() + 1 + 1;
+        let first_next = first_len.div_ceil(4) * 4;
+        buf.extend_from_slice(&(first_next as u32).to_ne_bytes());
+        buf.extend_from_slice(&[0, first_name.len() as u8]);
+        buf.extend_from_slice(&1u16.to_ne_bytes());
+        buf.extend_from_slice(first_name);
+        buf.extend_from_slice(b"\0x");
+        buf.resize(first_next, 0);
+        let second = b"$KERNEL.PURGE.ESBCACHE";
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&[0, second.len() as u8]);
+        buf.extend_from_slice(&0u16.to_ne_bytes());
+        buf.extend_from_slice(second);
+        buf.push(0);
+        let names = parse_ea_names(&buf);
+        assert_eq!(names, ["USER.TAG", "$KERNEL.PURGE.ESBCACHE"]);
+        assert!(!ignored_ea("USER.TAG"));
+        for name in ["$KERNEL.PURGE.ESBCACHE", "$kernel.smartlocker.originclaim", "$CI.CATALOGHINT", "$LXUID", "$lxmod"]
+        {
+            assert!(ignored_ea(name), "{name}");
+        }
+        for name in ["$LXUIDX", "KERNEL.X", "$KERNEL", "LXUID"] {
+            assert!(!ignored_ea(name), "{name}");
+        }
+        // A record that runs past the end stops the list instead of reading beyond it.
+        assert_eq!(parse_ea_names(&buf[..first_next + 10]), ["USER.TAG"]);
+        assert!(parse_ea_names(&[]).is_empty());
+    }
+
+    /// A file this account may not delete (a deny entry for Delete on it, and one for
+    /// Delete subfolders and files on its folder, so neither grants it) is found by opening
+    /// it as cleanup would. A read-only file isn't: the attribute only stops the delete
+    /// itself, which cleanup gets past.
+    #[test]
+    fn delete_permission_comes_from_the_cleanup_open() {
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, RevertToSelf, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        // Use the well-known Everyone SID on the disposable fixture. The runner's
+        // environment variables don't identify the access token doing the open.
+        const EVERYONE: &str = "*S-1-1-0";
+        /// Takes back the deny entries, also when the test fails, so the folder can go.
+        struct Undeny([PathBuf; 2]);
+        impl Drop for Undeny {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::process::Command::new("icacls.exe").arg(path).args(["/remove:d", EVERYONE]).output();
+                }
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let folder = t.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let (denied, readonly) = (folder.join("denied.txt"), folder.join("readonly.txt"));
+        std::fs::write(&denied, b"x").unwrap();
+        std::fs::write(&readonly, b"x").unwrap();
+        let mut perms = std::fs::metadata(&readonly).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&readonly, perms).unwrap();
+        assert_eq!(lstat_for_scan(&readonly, true).unwrap().1.denied, None);
+        assert_eq!(lstat_for_scan(&denied, true).unwrap().1.denied, None);
+
+        let _undeny = Undeny([denied.clone(), folder.clone()]);
+        let deny = |path: &Path, right: &str| {
+            std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(["/deny", &format!("{EVERYONE}:({right})")])
+                .output()
+        };
+        let (on_file, on_folder) = (deny(&denied, "DE"), deny(&folder, "DC"));
+        if ![&on_file, &on_folder].iter().all(|out| matches!(out, Ok(o) if o.status.success())) {
+            println!("SKIPPED: can't add deny entries here ({on_file:?} {on_folder:?})");
+            return;
+        }
+
+        // The cleanup open uses backup semantics so it can open directories too. An elevated
+        // test runner can have restore privileges that override the fixture's ACL. Disable
+        // privileges in this thread's token for these checks, leaving the process token alone.
+        struct RevertThreadToken;
+        impl Drop for RevertThreadToken {
+            fn drop(&mut self) {
+                // SAFETY: this guard is dropped on the thread that installed the token.
+                assert_ne!(unsafe { RevertToSelf() }, 0, "reverting the test token: {}", io::Error::last_os_error());
+            }
+        }
+        // SAFETY: impersonate the process itself on the calling thread only.
+        assert_ne!(
+            unsafe { ImpersonateSelf(SecurityImpersonation) },
+            0,
+            "creating the test token: {}",
+            io::Error::last_os_error()
+        );
+        let _revert = RevertThreadToken;
+        let mut token = std::ptr::null_mut();
+        // SAFETY: token is a valid output slot for the owned handle returned on success.
+        assert_ne!(
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token) },
+            0,
+            "opening the test token: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: OpenThreadToken succeeded, so token is a valid, owned handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        // SAFETY: the handle is live. Disabling all privileges takes no new state, and the
+        // optional previous-state buffer and size are omitted.
+        let disabled = unsafe {
+            AdjustTokenPrivileges(raw(&token), 1, std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_ne!(disabled, 0, "disabling privileges in the test token: {}", io::Error::last_os_error());
+        let error = open_handle(&denied, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS)
+            .expect_err("the fixture must refuse delete access");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let (info, facts) = lstat_for_scan(&denied, true).unwrap();
+        assert_eq!(info.entry_type, EntryType::File, "the entry is still read");
+        assert_eq!(facts.denied, Some(DeleteBlocker::DeleteDenied));
+        // The other file still grants Delete itself (inherited Full control), and either grant
+        // is enough, so the deny on the folder doesn't stop it.
+        assert_eq!(lstat_for_scan(&readonly, true).unwrap().1.denied, None);
+        assert_eq!(lstat_for_scan(&denied, false).unwrap().1.denied, None, "nested files skip the deletion open");
     }
 
     #[test]

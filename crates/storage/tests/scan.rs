@@ -82,6 +82,11 @@ fn normalization_collision_blocks() {
     let t = tempfile::tempdir().unwrap();
     write(&t.path().join("\u{e9}.txt"), b"composed");
     write(&t.path().join("e\u{301}.txt"), b"decomposed");
+    if fs::read_dir(t.path()).unwrap().count() != 2 {
+        // APFS treats both forms as 1 name, so the second write replaced the first.
+        println!("SKIPPED: this file system stores both Unicode forms as 1 name");
+        return;
+    }
     let report = scan(t.path());
     assert!(
         report.blocking.iter().any(|i| matches!(i, ScanIssue::CaseOrNormalizationCollision { .. })),
@@ -472,5 +477,183 @@ mod windows {
                 .blocking
                 .contains(&ScanIssue::CaseOrNormalizationCollision { first: "A.txt".into(), second: "a.txt".into() })
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What would stop cleanup (macOS and Linux)
+// ---------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod cleanup_blockers {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::*;
+    use lockwell_storage::scan::DeleteBlocker;
+
+    fn cant(rel: &str, why: DeleteBlocker) -> ScanIssue {
+        ScanIssue::CantDelete { rel: rel.into(), why }
+    }
+
+    /// Clears the flags a test set, also when it fails, so the temp folder can be deleted.
+    struct Unflag {
+        tool: &'static str,
+        args: &'static [&'static str],
+        paths: Vec<PathBuf>,
+    }
+
+    impl Drop for Unflag {
+        fn drop(&mut self) {
+            for path in &self.paths {
+                let _ = Command::new(self.tool).args(self.args).arg(path).output();
+            }
+        }
+    }
+
+    /// Finder's Locked box (`uchg`) keeps mode 0644, so it used to pass the scan, and the
+    /// cleanup after committing the protected copy stopped half-way with EPERM. Every flag
+    /// that stops a deletion now blocks first, on files, folders and the root, and the
+    /// verified removal refuses before deleting anything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn locked_and_append_only_items_block_on_macos() {
+        let t = tempfile::tempdir().unwrap();
+        let root = sample_tree(&t.path().join("Work"));
+        let before = scan(&root).into_inventory().unwrap();
+        let chflags = |flag: &str, path: &Path| {
+            let out = Command::new("/usr/bin/chflags").arg(flag).arg(path).output().unwrap();
+            assert!(out.status.success(), "chflags {flag}: {out:?}");
+        };
+        let _unflag = Unflag {
+            tool: "/usr/bin/chflags",
+            args: &["nouchg,nouappnd"],
+            paths: vec![root.join("a.txt"), root.join("docs"), root.clone()],
+        };
+        chflags("uchg", &root.join("a.txt"));
+        chflags("uappnd", &root.join("docs"));
+        let report = scan(&root);
+        assert_eq!(
+            report.blocking,
+            vec![cant("a.txt", DeleteBlocker::Locked), cant("docs", DeleteBlocker::UserAppendOnly)]
+        );
+        let err = report.into_inventory().unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{}", err.message);
+        assert!(err.message.contains("'a.txt' is locked in Finder"), "{}", err.message);
+
+        let err =
+            lockwell_storage::remove::remove_tree_verified(&root, &before, &ScanPolicy::default(), &CancelToken::new())
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{}", err.message);
+        assert!(root.join("docs").join("readme.md").exists() && root.join("zero.txt").exists(), "nothing was deleted");
+
+        chflags("uchg", &root);
+        assert!(scan(&root).blocking.contains(&cant(".", DeleteBlocker::Locked)));
+    }
+
+    /// macOS access control lists: a deny `delete` on an item, or a deny `delete_child` on
+    /// its folder, stops cleanup just like a flag. A root that can't be deleted itself isn't
+    /// even listed. Apple's own entry on the home folder's Documents makes protecting that
+    /// folder itself fail at once, without reading what's in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn acl_entries_that_deny_deleting_block_on_macos() {
+        let t = tempfile::tempdir().unwrap();
+        let root = sample_tree(&t.path().join("Work"));
+        let chmod = |args: &[&str], path: &Path| {
+            let out = Command::new("/bin/chmod").args(args).arg(path).output().unwrap();
+            assert!(out.status.success(), "chmod {args:?}: {out:?}");
+        };
+        let _unflag = Unflag {
+            tool: "/bin/chmod",
+            args: &["-N"],
+            paths: vec![root.join("a.txt"), root.join("docs"), root.clone()],
+        };
+        chmod(&["+a", "everyone deny delete"], &root.join("a.txt"));
+        chmod(&["+a", "everyone deny delete_child"], &root.join("docs"));
+        let report = scan(&root);
+        assert_eq!(
+            report.blocking,
+            vec![
+                cant("a.txt", DeleteBlocker::AclDeniesDelete),
+                cant("docs/deep", DeleteBlocker::AclDeniesDelete),
+                cant("docs/readme.md", DeleteBlocker::AclDeniesDelete),
+            ]
+        );
+        let err = report.into_inventory().unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{}", err.message);
+        assert!(err.message.contains("chmod -N"), "{}", err.message);
+
+        chmod(&["+a", "everyone deny delete"], &root);
+        let report = scan(&root);
+        assert_eq!(report.blocking, vec![cant(".", DeleteBlocker::AclDeniesDelete)]);
+        assert!(report.inventory.entries.is_empty(), "nothing in it is listed");
+
+        let documents = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"));
+        let apple_entry = documents.as_ref().is_some_and(|d| {
+            Command::new("/bin/ls")
+                .arg("-lde")
+                .arg(d)
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("everyone deny delete"))
+        });
+        if let (true, Some(documents)) = (apple_entry, documents) {
+            let report = scan(&documents);
+            assert_eq!(report.blocking, vec![cant(".", DeleteBlocker::AclDeniesDelete)]);
+            assert!(report.inventory.entries.is_empty());
+            let message = report.into_inventory().unwrap_err().message;
+            assert!(message.contains("protect a folder inside it instead"), "{message}");
+        } else {
+            println!("SKIPPED the Documents part: no deny entry on it here");
+        }
+    }
+
+    /// `chattr +i` and `+a` need root. Skipped otherwise, and on file systems without them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn immutable_and_append_only_items_block_on_linux() {
+        // SAFETY: geteuid takes no arguments and can't fail.
+        if unsafe { libc::geteuid() } != 0 {
+            println!("SKIPPED: chattr +i and +a need root");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = sample_tree(&t.path().join("Work"));
+        let _unflag =
+            Unflag { tool: "chattr", args: &["-i", "-a"], paths: vec![root.join("a.txt"), root.join("docs")] };
+        let chattr = |flag: &str, path: &Path| Command::new("chattr").arg(flag).arg(path).output();
+        if !matches!(chattr("+i", &root.join("a.txt")), Ok(out) if out.status.success()) {
+            println!("SKIPPED: this file system has no immutable attribute");
+            return;
+        }
+        assert!(chattr("+a", &root.join("docs")).unwrap().status.success());
+        assert_eq!(
+            scan(&root).blocking,
+            vec![cant("a.txt", DeleteBlocker::Immutable), cant("docs", DeleteBlocker::AppendOnly)]
+        );
+    }
+
+    /// A folder this account doesn't own and can't write to (here a system folder owned by
+    /// root, as `sudo` or Docker leave behind in a user's tree) blocks: cleanup could never
+    /// delete what's in it.
+    #[test]
+    fn a_folder_another_account_owns_and_this_one_cant_change_blocks() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and can't fail.
+        let me = unsafe { libc::geteuid() };
+        let candidates = ["/private/var/empty", "/var/empty", "/usr/share/empty", "/mnt", "/srv", "/opt", "/usr/share"];
+        let Some(folder) = candidates
+            .iter()
+            .map(Path::new)
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|md| md.is_dir() && md.uid() != me && md.mode() & 0o002 == 0))
+        else {
+            println!("SKIPPED: no folder here that another account owns");
+            return;
+        };
+        let policy = ScanPolicy { max_entries: 20, ..ScanPolicy::default() };
+        let report = scan_tree(folder, &policy, &CancelToken::new()).unwrap();
+        assert!(report.blocking.contains(&cant(".", DeleteBlocker::FolderNotWritable)), "{:?}", report.blocking);
+        let message = cant(".", DeleteBlocker::FolderNotWritable).to_string();
+        assert!(message.contains("take ownership"), "{message}");
     }
 }

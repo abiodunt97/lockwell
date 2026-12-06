@@ -25,8 +25,8 @@ use crate::backend::{Backend, RunningOperation};
 use crate::catalogue::Catalogue;
 use crate::framing::{FRAME_TIMEOUT, FrameError, read_frame, write_frame};
 use crate::protocol::{
-    Command, DecodeError, ErrorReply, Event, LongOperation, MAX_LIST_ENTRIES, MAX_UNREADABLE_ENTRIES, PROTOCOL_VERSION,
-    Reply, ServerFrame, ServerMessage, SettingsView, decode_request, request_id, truncate_list,
+    Command, DecodeError, ErrorReply, Event, LongOperation, MAX_LIST_BYTES, MAX_LIST_ENTRIES, MAX_UNREADABLE_ENTRIES,
+    PROTOCOL_VERSION, Reply, ServerFrame, ServerMessage, SettingsView, decode_request, request_id, truncate_to_fit,
 };
 use crate::transport::{Connection, Endpoint, Listener};
 
@@ -355,7 +355,7 @@ async fn shutdown(state: &State) -> Result<Reply, ErrorReply> {
         return Ok(Reply::ShuttingDown {});
     }
     let backend = Arc::clone(&state.backend);
-    let result = tokio::task::spawn_blocking(move || backend.lock_all())
+    let result = tokio::task::spawn_blocking(move || backend.lock_all_unattended())
         .await
         .map_err(|_| ErrorReply::new(ErrorCode::Internal, "the controller could not finish locking its sessions"))?;
     if !result.still_unlocked.is_empty() {
@@ -437,15 +437,15 @@ impl ProgressSink for ChannelProgress {
 }
 
 fn immediate(backend: &dyn Backend, catalogue: &Catalogue, command: Command) -> LwResult<Reply> {
-    match command {
+    match with_long_paths(command, crate::long_launcher_path) {
         Command::Ping {} => Ok(Reply::Pong { app_version: APP_VERSION.into(), protocol_version: PROTOCOL_VERSION }),
         Command::PreflightProtect(args) => backend.preflight_protect(&args.path).map(Reply::Preflight),
         Command::PreflightProtectFile(args) => backend.preflight_protect_file(&args.path).map(Reply::Preflight),
         Command::InspectItem(args) => backend.inspect_item(&args.path).map(Reply::Item),
         Command::OpenProtectedItem(args) => backend.open_item(args).map(Reply::from),
         Command::Lock(args) => {
-            backend.lock(args.session_id)?;
-            Ok(Reply::Locked { session_id: args.session_id })
+            let report = backend.lock_with_report(args.session_id)?;
+            Ok(Reply::Locked { session_id: args.session_id, failed_writes: report.failed_writes })
         }
         Command::KeepUnlocked(args) => {
             backend.keep_unlocked(args.session_id).map(|session| Reply::KeptUnlocked { session })
@@ -453,17 +453,32 @@ fn immediate(backend: &dyn Backend, catalogue: &Catalogue, command: Command) -> 
         Command::ShowReminder(args) => backend.show_reminder(&args.path).map(|reminder| Reply::Reminder { reminder }),
         Command::SetReminder(args) => backend.set_reminder(args).map(|reminder| Reply::ReminderSet { reminder }),
         Command::LockAll {} => Ok(Reply::LockAll(backend.lock_all())),
-        Command::ListSessions {} => Ok(Reply::Sessions { sessions: backend.list_sessions() }),
+        // Lists are cut by count and by size, so the reply always fits in 1 frame however long
+        // the paths in it are, and `truncated` says when something was left out.
+        Command::ListSessions {} => {
+            let (sessions, truncated, _) = truncate_to_fit(backend.list_sessions(), usize::MAX, MAX_LIST_BYTES);
+            Ok(Reply::Sessions { sessions, truncated })
+        }
+        Command::ListLockNotices {} => {
+            let (notices, truncated, _) = truncate_to_fit(catalogue.lock_notices()?, usize::MAX, MAX_LIST_BYTES);
+            Ok(Reply::LockNotices { notices, truncated })
+        }
+        Command::DismissLockNotice(args) => {
+            catalogue.dismiss_lock_notice(args.package_id)?;
+            Ok(Reply::LockNoticeDismissed {})
+        }
         Command::ListKnownItems {} => {
-            let mut items = catalogue.list_items()?;
-            let truncated = items.len() > MAX_LIST_ENTRIES;
-            items.truncate(MAX_LIST_ENTRIES);
+            // Only here, when the user asks for the list, never in the background: looking at
+            // folders can make macOS ask for access. Bounded in time.
+            catalogue.prune_gone_launchers();
+            let (items, truncated, _) = truncate_to_fit(catalogue.list_items()?, MAX_LIST_ENTRIES, MAX_LIST_BYTES);
             Ok(Reply::KnownItems { items, truncated })
         }
         Command::ListPendingOperations {} => {
             let list = backend.list_pending()?;
-            let (operations, cut_operations) = truncate_list(list.operations, MAX_LIST_ENTRIES);
-            let (unreadable, cut_unreadable) = truncate_list(list.unreadable, MAX_UNREADABLE_ENTRIES);
+            let (operations, cut_operations, used) = truncate_to_fit(list.operations, MAX_LIST_ENTRIES, MAX_LIST_BYTES);
+            let (unreadable, cut_unreadable, _) =
+                truncate_to_fit(list.unreadable, MAX_UNREADABLE_ENTRIES, MAX_LIST_BYTES - used);
             Ok(Reply::PendingOperations { operations, unreadable, truncated: cut_operations || cut_unreadable })
         }
         // A failed read is an error here: the CLI and the dialogs then ask what happens to
@@ -480,6 +495,10 @@ fn immediate(backend: &dyn Backend, catalogue: &Catalogue, command: Command) -> 
         }
         Command::InspectClaim(args) => backend.inspect_claim(&args.path).map(Reply::ClaimInspected),
         Command::ClearStaleClaim(args) => backend.clear_stale_claim(args).map(Reply::ClaimCleared),
+        Command::InspectConversionClaim(args) => {
+            backend.inspect_conversion_claim(&args.path).map(Reply::ConversionClaimInspected)
+        }
+        Command::ClearConversionClaim(args) => backend.clear_conversion_claim(args).map(Reply::ConversionClaimCleared),
         _ => Err(LwError::internal("the request was routed to the wrong handler")),
     }
 }
@@ -490,6 +509,7 @@ fn settings(value: crate::catalogue::Settings) -> Reply {
         lock_on_session_lock: value.lock_on_session_lock,
         keep_original: value.keep_original,
         sync_folders: value.sync_folders,
+        touch_id_unlock: value.touch_id_unlock,
         ..SettingsView::default()
     })
 }
@@ -531,13 +551,55 @@ fn long_command(
     command: Command,
     progress: &mut dyn ProgressSink,
 ) -> LwResult<Reply> {
-    match command {
+    match with_long_paths(command, crate::long_launcher_path) {
         Command::ProtectFolder(args) => backend.protect_folder(op, args, progress).map(Reply::Protected),
         Command::ProtectFile(args) => backend.protect_file(op, args, progress).map(Reply::Protected),
         Command::ChangePassword(args) => backend.change_password(op, args, progress).map(Reply::PasswordChanged),
         Command::RemoveProtection(args) => backend.remove_protection(op, args, progress).map(Reply::ProtectionRemoved),
         Command::Recover(args) => backend.recover(op, args, progress).map(Reply::Recovered),
         _ => Err(LwError::internal("the request was routed to the wrong handler")),
+    }
+}
+
+/// `command` with the launcher path it names spelled by `long`: on Windows without 8.3
+/// short names (`PERSON~1.LWF`), so the catalogue, the sessions and every message name 1
+/// launcher 1 way. Protect's preflight expands its own selection, more strictly. Runs on a
+/// blocking thread: expanding a name lists the folders on the way.
+fn with_long_paths(command: Command, long: impl Fn(&std::path::Path) -> std::path::PathBuf) -> Command {
+    match command {
+        Command::InspectItem(mut args) => {
+            args.path = long(&args.path);
+            Command::InspectItem(args)
+        }
+        Command::OpenProtectedItem(mut args) => {
+            args.path = long(&args.path);
+            Command::OpenProtectedItem(args)
+        }
+        Command::ShowReminder(mut args) => {
+            args.path = long(&args.path);
+            Command::ShowReminder(args)
+        }
+        Command::SetReminder(mut args) => {
+            args.path = long(&args.path);
+            Command::SetReminder(args)
+        }
+        Command::ChangePassword(mut args) => {
+            args.path = long(&args.path);
+            Command::ChangePassword(args)
+        }
+        Command::RemoveProtection(mut args) => {
+            args.path = long(&args.path);
+            Command::RemoveProtection(args)
+        }
+        Command::InspectClaim(mut args) => {
+            args.path = long(&args.path);
+            Command::InspectClaim(args)
+        }
+        Command::ClearStaleClaim(mut args) => {
+            args.path = long(&args.path);
+            Command::ClearStaleClaim(args)
+        }
+        other => other,
     }
 }
 
@@ -672,7 +734,7 @@ mod tests {
         #[cfg(unix)]
         let path = std::fs::canonicalize(tmp.path()).unwrap();
         #[cfg(windows)]
-        let path = tmp.path().to_path_buf();
+        let path = lockwell_platform::long_selection_path(tmp.path()).unwrap();
         let source = path.join("Scan 2025-01.pdf");
         std::fs::write(&source, b"synthetic scan").unwrap();
         let dirs = AppDirs::under_base(&path).unwrap();
@@ -810,6 +872,29 @@ mod tests {
             panic!("expected the claim");
         };
         assert_eq!(after.claim, ObservedClaim::Free {});
+
+        // The protect claim of the folder: a protect that stopped while it took it left it
+        // without a record. Shown, and refused without the confirmation and while it's recent.
+        let claim = path.join(".lockwell-data").join(".conversion").join("claim");
+        std::fs::create_dir(&claim).unwrap();
+        let inspect = Command::InspectConversionClaim(PathArgs { path: path.clone() });
+        let Reply::ConversionClaimInspected(view) = client.call(inspect, &mut |_| {}).await.unwrap() else {
+            panic!("expected the protect claim");
+        };
+        assert_eq!((view.folder.as_path(), &view.claim), (path.as_path(), &ObservedClaim::Incomplete {}));
+        assert!(view.description.contains("record is missing"), "{}", view.description);
+        let clear = |confirmed| {
+            Command::ClearConversionClaim(ClearStaleClaimArgs {
+                path: path.clone(),
+                observed: view.claim.clone(),
+                confirmed,
+            })
+        };
+        assert_eq!(client.call(clear(false), &mut |_| {}).await.unwrap_err().code, ErrorCode::InvalidSelection);
+        let recent = client.call(clear(true), &mut |_| {}).await.unwrap_err();
+        assert_eq!(recent.code, ErrorCode::ItemBusy, "{}", recent.message);
+        assert!(recent.message.contains("seconds ago"), "{}", recent.message);
+        assert!(claim.is_dir());
         assert!(matches!(client.call(Command::Shutdown {}, &mut |_| {}).await.unwrap(), Reply::ShuttingDown {}));
         server.await.unwrap().unwrap();
     }
@@ -854,6 +939,8 @@ mod tests {
         in_lock: AtomicBool,
         lock_calls: AtomicUsize,
         cancelled: AtomicBool,
+        /// More sessions to list, beside the idle one.
+        listed: Mutex<Vec<SessionView>>,
     }
 
     impl FakeBackend {
@@ -874,6 +961,7 @@ mod tests {
                 in_lock: AtomicBool::new(false),
                 lock_calls: AtomicUsize::new(0),
                 cancelled: AtomicBool::new(false),
+                listed: Mutex::new(Vec::new()),
             })
         }
 
@@ -954,6 +1042,7 @@ mod tests {
                     locking: false,
                     needs_attention: None,
                 })
+                .chain(self.listed.lock().unwrap().iter().cloned())
                 .collect()
         }
 
@@ -1128,6 +1217,7 @@ mod tests {
         };
         assert!(!view.keep_original, "the original is deleted after verification by default");
         let update = Command::UpdateSettings(SettingsUpdate { keep_original: Some(true), ..Default::default() });
+        assert!(!view.touch_id_unlock, "Touch ID unlock is off until the user turns it on");
         let Reply::Settings(view) = running.client.call(update, &mut |_| {}).await.unwrap() else {
             panic!("expected the settings");
         };
@@ -1392,6 +1482,192 @@ mod tests {
         let running = start(FakeBackend::new(false), FAST, 3).await;
         assert!(matches!(running.ping().await.unwrap(), Reply::Pong { .. }));
         running.stop().await;
+    }
+
+    /// About 100 long paths used to make the list of known items too large for 1 frame, so
+    /// every list failed. Lists are cut by size now, and say so.
+    #[test]
+    fn long_lists_are_cut_to_fit_in_1_frame_and_say_so() {
+        let long = "Synthetic folder with a long name ".repeat(25);
+        let catalogue = Catalogue::open_in_memory();
+        for n in 0..crate::protocol::MAX_LIST_ENTRIES {
+            let launcher = std::path::PathBuf::from(format!("/{long}/{n}/Personal.lwfolder"));
+            let record = crate::catalogue::ItemRecord {
+                package_id: PackageId::new_random(),
+                engine_vault_id: None,
+                kind: lockwell_core::ItemKind::Directory,
+                launcher: &launcher,
+                display_name: "Personal",
+            };
+            catalogue.note_item(&record).unwrap();
+        }
+        let backend = FakeBackend::new(false);
+        *backend.listed.lock().unwrap() = (0..crate::protocol::MAX_LIST_ENTRIES)
+            .map(|n| SessionView {
+                session_id: SessionId::new_random(),
+                package_id: PackageId::new_random(),
+                kind: lockwell_core::ItemKind::File,
+                launcher: format!("/{long}/{n}/Scan.pdf.lwfile").into(),
+                display_name: "Scan.pdf".into(),
+                mount_point: format!("/{long}/mounts/{n}").into(),
+                primary_file: Some(format!("/{long}/mounts/{n}/Scan.pdf").into()),
+                notice: None,
+                read_only: false,
+                unlocked_at_unix: 0,
+                idle_secs: 0,
+                auto_lock_at_unix: None,
+                locking: false,
+                needs_attention: None,
+            })
+            .collect();
+        for command in [Command::ListKnownItems {}, Command::ListSessions {}] {
+            let reply = immediate(backend.as_ref(), &catalogue, command).unwrap();
+            let (kept, truncated) = match &reply {
+                Reply::KnownItems { items, truncated } => (items.len(), *truncated),
+                Reply::Sessions { sessions, truncated } => (sessions.len(), *truncated),
+                other => panic!("unexpected reply {other:?}"),
+            };
+            assert!(truncated && kept > 0 && kept < crate::protocol::MAX_LIST_ENTRIES, "{kept} {truncated}");
+            encode_frame(&ServerFrame::new(u64::MAX, final_message(Ok(reply)))).expect("the reply fits in 1 frame");
+        }
+        // A short list isn't cut.
+        backend.listed.lock().unwrap().truncate(3);
+        let Reply::Sessions { sessions, truncated } =
+            immediate(backend.as_ref(), &catalogue, Command::ListSessions {}).unwrap()
+        else {
+            panic!("expected the sessions");
+        };
+        assert_eq!((sessions.len(), truncated), (3, false));
+    }
+
+    /// Every command that names a launcher gets its long spelling before the backend sees
+    /// it, and nothing else changes.
+    #[test]
+    fn every_command_that_names_a_launcher_gets_its_long_spelling() {
+        use crate::protocol::{
+            ChangePasswordArgs, ClearStaleClaimArgs, ObservedClaim, PathArgs, RemoveProtectionArgs, SetReminderArgs,
+        };
+        let short = std::path::PathBuf::from(r"C:\SHARED\PERSON~1.LWF");
+        let long = |path: &std::path::Path| path.with_file_name("Personal.lwfolder");
+        let secret = || Secret::from_string("synthetic short name password".into());
+        let path = || short.clone();
+        let named = [
+            Command::InspectItem(PathArgs { path: path() }),
+            Command::OpenProtectedItem(OpenArgs {
+                path: path(),
+                password: None,
+                read_only: false,
+                launch: true,
+                sync_edit: None,
+            }),
+            Command::ShowReminder(PathArgs { path: path() }),
+            Command::SetReminder(SetReminderArgs { path: path(), password: secret(), reminder: None }),
+            Command::ChangePassword(ChangePasswordArgs {
+                path: path(),
+                old: secret(),
+                new: secret(),
+                confirmation: secret(),
+                reminder: None,
+            }),
+            Command::RemoveProtection(RemoveProtectionArgs {
+                path: path(),
+                password: secret(),
+                destination_name: None,
+                delete_package: false,
+                acknowledged_plaintext: true,
+            }),
+            Command::InspectClaim(PathArgs { path: path() }),
+            Command::ClearStaleClaim(ClearStaleClaimArgs {
+                path: path(),
+                observed: ObservedClaim::Free {},
+                confirmed: true,
+            }),
+        ];
+        for command in named {
+            let name = command.name();
+            let path = match with_long_paths(command, long) {
+                Command::InspectItem(args) | Command::ShowReminder(args) | Command::InspectClaim(args) => args.path,
+                Command::OpenProtectedItem(args) => args.path,
+                Command::SetReminder(args) => args.path,
+                Command::ChangePassword(args) => args.path,
+                Command::RemoveProtection(args) => args.path,
+                Command::ClearStaleClaim(args) => args.path,
+                other => panic!("{name} became {}", other.name()),
+            };
+            assert_eq!(path, long(&short), "{name}");
+        }
+        // Protect expands its own selection (more strictly), and the rest name no launcher.
+        let Command::PreflightProtect(args) =
+            with_long_paths(Command::PreflightProtect(PathArgs { path: path() }), long)
+        else {
+            panic!("the command changed")
+        };
+        assert_eq!(args.path, short);
+        assert!(matches!(with_long_paths(Command::Ping {}, long), Command::Ping {}));
+    }
+
+    /// The real expansion of a launcher's 8.3 short name.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_launcher_name_is_expanded_to_its_long_name() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let tmp = tempfile::tempdir().unwrap();
+        let long = std::fs::canonicalize(tmp.path()).unwrap().join("Personal.lwfolder");
+        std::fs::write(&long, b"{}").unwrap();
+        let wide: Vec<u16> = long.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated and `buf` is writable for its full length.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        assert!(n > 0 && n < buf.len());
+        let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+        if short.file_name() == long.file_name() {
+            println!("SKIPPED: this volume makes no short names");
+            return;
+        }
+        assert_eq!(crate::long_launcher_path(&short).file_name(), long.file_name());
+        // A name that can't be expanded stays as it was given.
+        let missing = tmp.path().join("NOPE~1.LWF");
+        assert_eq!(crate::long_launcher_path(&missing), missing);
+    }
+
+    /// Asking for the list forgets items whose launcher is surely gone. Nothing else does:
+    /// the idle check never reads those folders.
+    #[test]
+    fn the_list_of_known_items_forgets_launchers_that_are_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Share");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"synthetic").unwrap();
+        let catalogue = Catalogue::open_in_memory();
+        let note = |launcher: &std::path::Path| {
+            let record = crate::catalogue::ItemRecord {
+                package_id: PackageId::new_random(),
+                engine_vault_id: None,
+                kind: lockwell_core::ItemKind::Directory,
+                launcher,
+                display_name: "Personal",
+            };
+            catalogue.note_item(&record).unwrap();
+        };
+        let kept = folder.join("Kept.lwfolder");
+        std::fs::write(&kept, b"{}").unwrap();
+        note(&kept);
+        note(&folder.join("Renamed away.lwfolder"));
+        note(&tmp.path().join("Offline share").join("Elsewhere.lwfolder"));
+        let backend = FakeBackend::new(false);
+        lock_idle(backend.as_ref(), &catalogue);
+        assert_eq!(catalogue.list_items().unwrap().len(), 3, "the idle check reads no folders");
+        let Reply::KnownItems { items, truncated } =
+            immediate(backend.as_ref(), &catalogue, Command::ListKnownItems {}).unwrap()
+        else {
+            panic!("expected the known items");
+        };
+        let mut launchers: Vec<_> = items.into_iter().map(|item| item.launcher).collect();
+        launchers.sort();
+        let mut expected = vec![kept, tmp.path().join("Offline share").join("Elsewhere.lwfolder")];
+        expected.sort();
+        assert_eq!((launchers, truncated), (expected, false));
     }
 
     #[test]

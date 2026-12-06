@@ -162,6 +162,30 @@ class VaultAuditTest {
         assertEquals(0, hidden(audit()));
     }
 
+    /**
+     * macOS writes an AppleDouble file next to every item it touches on exFAT, FAT and SMB shares
+     * without stream support. cryptofs never lists a name that starts with a dot, so the audit
+     * doesn't count one either.
+     */
+    @Test
+    void appleDoubleFilesInTheStorageAreIgnored() throws Exception {
+        for (Path content : contentFolders()) {
+            try (Stream<Path> nodes = Files.list(content)) {
+                for (Path node : nodes.toList()) {
+                    String name = node.getFileName().toString();
+                    if (name.endsWith(".c9r") || name.endsWith(".c9s")) {
+                        Files.write(content.resolve("._" + name), new byte[] {0, 5, 22, 7});
+                    }
+                }
+            }
+            Files.write(content.resolve("._dirid.c9r"), new byte[] {0, 5, 22, 7});
+        }
+        reopen();
+        Map<String, Object> result = audit();
+        assertEquals(0, hidden(result), result.toString());
+        assertEquals(6L, ((Number) result.get("storedItems")).longValue());
+    }
+
     @Test
     void aMountedHandleIsBusy() {
         session.mount = new org.cryptomator.integrations.mount.Mount() {

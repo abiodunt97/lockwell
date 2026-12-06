@@ -157,7 +157,7 @@ Request: `{}`. Result:
 {"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.8.0","javaVersion":"25.0.5",
  "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,"exportTree":true,
                  "rewrap":true,"importFile":true,"exportFile":true,"metadata":true,"mountRoot":true,
-                 "auditVault":true,"mountActivity":true,"mount":true,"mountProviders":["WinFsp"]}}
+                 "auditVault":true,"mountActivity":true,"failedWrites":true,"mount":true,"mountProviders":["WinFsp"]}}
 ```
 
 `mount` is true only when at least one supported, local-only mount provider reports
@@ -166,8 +166,12 @@ itself available on this machine. `mountProviders` lists the available ones.
 `importFile`, `exportFile`, `metadata` (`writeMetadata` and `readMetadata`) and `mountRoot`
 (the `root` field of `mount`) were added for protected files without a new protocol version:
 they're new operations and a new optional field. `auditVault` (4.18) and `mountActivity`
-(4.17) were added the same way. A worker that doesn't report a flag doesn't
+(4.17) were added the same way. `failedWrites` was added the same way too: it says that the
+`unmount` result carries `failedWrites` and `mounted`, and the `mountActivity` result
+`failedWrites` (section 4.11). A worker that doesn't report a flag doesn't
 have the feature, and the Rust client refuses it locally (section 6). A worker without
+`failedWrites` answers `unmount` with `status` alone, which the Rust client reads as no failed
+writes and a mount state it knows only for `clean`. A worker without
 `mountRoot` would refuse the unknown `root` field with `PROTOCOL`.
 
 ### 4.2 `initialize`
@@ -414,7 +418,7 @@ Nothing outside `root` can be reached through the mount. The counting view below
 to the root folder (`CountingFileSystem` with a root):
 
 - Every path the provider hands over is normalised, and anything that isn't the root folder or
-  inside it doesn't exist (`ENOENT` to the program). fuse-nio-adapter 7.0.1 builds its paths with
+  inside it doesn't exist (`ENOENT` to the program). fuse-nio-adapter 7.1.0 builds its paths with
   `root.resolve(path)` and doesn't normalise them itself.
 - No link is ever followed. Opens, attribute reads and writes, access checks, copies and
   `toRealPath` act on a link itself. cryptofs 2.8.0 resolves a link's target inside the vault
@@ -434,13 +438,50 @@ protection stops with `PATH_UNSAFE`), so a package manager or version control to
 or Linux that makes one gets an error then, instead of a vault that can't be turned back
 into a folder later.
 
-A file channel that changed its file forces it to storage before it closes. So a file a
-program saved and closed is on storage, not only in a cache, by the time the mount reports
-nothing open and a lock can go ahead.
+A file channel opened for writing forces its file to storage before it closes, also when
+nothing was written through it: cryptofs writes a new file's header, and a truncation on
+open, only at close. So a file a program saved and closed is on storage, not only in a cache,
+by the time the mount reports nothing open and a lock can go ahead.
+
+Failed writes. cryptofs 2.8.0 holds back the error of a chunk it couldn't write (a full disk, a
+share that went away) until the next flush, force or close of that file. fuse-nio-adapter 7.1.0
+forces a file only in its FUSE `release`, where it logs the error, and every kernel ignores what
+`release` answers. So the worker counts them itself:
+
+- A channel opened for writing whose force or close fails adds its file to the failed writes.
+  A failed close of an output stream counts the same way. Each file counts once, however many
+  of its handles fail: the worker keeps the path the file had in the vault when it was opened,
+  in its own memory only.
+- The count belongs to the handle and stays until `close`: every `unmount` reports it as
+  `failedWrites`, also a repeated one, and `mountActivity` reports it while the mount is there.
+  No name is ever reported or logged, only the number.
+- On macOS (FSKit and the kernel extension) and Linux the worker serves the mount itself
+  (below) with a FUSE `flush`, which the kernel sends when a program closes the file. It forces
+  the open file, so the error comes before the program's `close` returns. A file nothing changed through since its
+  last force isn't forced again, so closing a file that was only read stays cheap. On Linux the
+  program gets `EIO` from `close`. macFUSE's FSKit backend calls the flush but drops its error
+  (measured with macFUSE 5.5 on macOS 26): the program's `close` succeeds there.
+- Windows can't do the same: WinFsp's `Cleanup` and `Close` callbacks, where a FUSE `flush`
+  could run, have no result, and `CloseHandle` never reports a failed save. A program that calls
+  `FlushFileBuffers` first gets the error from that call. Otherwise only the lock can tell.
+
+The lock still completes when the unmount is clean and `failedWrites` is above 0: the vault is
+consistent, only the last changes to those files are lost. The controller tells the user how
+many files (section 6).
+
+On macOS and Linux the worker doesn't use fuse-nio-adapter's own mount providers but builds the
+mount the way they do (`MacFuseMount` for macFUSE through FSKit or, before macOS 15.4, its kernel
+extension, `LinuxFuseMount` for Linux), with the same library, names, flags and program name, and
+serves their file system wrapped (`LockwellFuseAdapter`): the flush above, the unmount rules
+above, and on Linux a `rename` that answers `EINVAL` to any `renameat2` flag. fuse-nio-adapter 7.1.0 ignores the
+flags and replaces the target, so `RENAME_EXCHANGE` (`mv --exchange a b`) destroyed `b`.
+Programs fall back to a plain rename when they get `EINVAL`. jfuse's macOS binding passes no
+rename flags. On a read-only FSKit mount `chown` is refused with `EROFS`, like every other
+change (on a read-write one it's accepted and ignored, see `FskitAdapter`).
 
 Java programs on a Windows mount: `java.nio.file.Files.move` without `ATOMIC_MOVE` compares the
 volume serial number and file index of source and target first and does nothing if they're
-equal. fuse-nio-adapter 7.0.1 reports no file index (every file has index 0), so such a move on
+equal. fuse-nio-adapter 7.1.0 reports no file index (every file has index 0), so such a move on
 the mount silently does nothing, measured with Temurin 25.0.5.1 and WinFsp 2.2. `ATOMIC_MOVE`
 calls `MoveFileEx` directly and works, as does every native rename (`MoveFileExW`, `ReplaceFileW`,
 Rust's `fs::rename`, editors). This affects whole-vault mounts the same way. jfuse 0.8.1, which
@@ -449,9 +490,35 @@ fix it. The controller tells the user once, on the first unlock on a computer, a
 avoid it in JetBrains IDEs (turn off "safe write").
 
 `unmount {"handle"}`: graceful unmount only. Result:
-`{"status": "clean" | "openHandles" | "storageUnavailable" | "uncertain"}`. `clean` means
-the mount is gone and the filesystem was flushed. Any other status leaves the mount in
-place. A handle that isn't mounted gives `clean`.
+`{"status": "clean" | "openHandles" | "storageUnavailable" | "uncertain", "mounted": false, "failedWrites": 0}`.
+
+- `clean` means the mount is gone and every change reached storage, apart from the
+  `failedWrites` files above. On macOS and Linux the worker first syncs the volume that holds the
+  vault (below). `openHandles` and `storageUnavailable` leave the mount in place.
+- `uncertain` leaves the mount in place when the provider's unmount failed (`mounted: true`).
+  When the mount is gone but the worker can't confirm the write state, it says
+  `mounted: false`: releasing the mount failed, a writable volume was detached with open handles
+  or failed writes, the FUSE loop didn't stop within 10 seconds, or the vault flush failed.
+- An externally ejected read-only volume can report `clean` once its resources have closed.
+  A writable volume also needs zero open handles, zero failed writes and a successful flush.
+- That uncertainty sticks to the handle. Every later `unmount` answers `uncertain` with
+  `mounted: false`, and `shutdown` answers `WRITE_OUTCOME_UNKNOWN` (section 4.13), never clean:
+  a retry would otherwise find nothing to do and look clean.
+- A handle that isn't mounted, and never ended uncertain, gives `clean`.
+- `mounted` is whether the mount is still there after this call. `failedWrites` is the handle's
+  count of failed writes (above).
+
+Durable folder changes. cryptofs forces file contents (above), but not what it changes in
+folders: a new folder's `dir.c9r`, renames and deletes. A power cut after a lock could leave an
+empty `dir.c9r`, which hides the whole folder. So before it answers `clean` on macOS and Linux,
+after the provider's unmount, the worker syncs the volume that holds the vault. Linux calls
+`syncfs` on a descriptor of the vault folder. macOS calls `sync_volume_np` with
+`SYNC_VOLUME_WAIT` and `SYNC_VOLUME_FULLSYNC`. If the filesystem refuses the full sync as
+unsupported, macOS retries with `SYNC_VOLUME_WAIT`. If both requests are unsupported, as on
+the Samba test share, the worker flushes the vault's record files and directories individually.
+That fallback takes longer on large vaults. A NAS controls whether an acknowledged flush reaches
+its physical storage. Read-only mounts skip this step. Windows volume flushes require administrator
+rights, so the worker skips them there too.
 
 Open files block the unmount (plan section 6.4, "Close files to lock"):
 
@@ -464,7 +531,7 @@ Open files block the unmount (plan section 6.4, "Close files to lock"):
   or without changes that reached the worker, and while it's memory-mapped (the provider
   hears about the close only when the mapping is gone). A folder counts only while the
   provider is reading its entries.
-- Open folders don't count. fuse-nio-adapter 7.0.1 keeps nothing for an open folder
+- Open folders don't count. fuse-nio-adapter 7.1.0 keeps nothing for an open folder
   (`opendir` and `releasedir` do nothing), so a terminal whose current folder is on the
   mount, or an Explorer window that shows it, doesn't block the unmount. They lose the folder
   when the mount goes. No data is lost.
@@ -480,7 +547,7 @@ Open files block the unmount (plan section 6.4, "Close files to lock"):
 - Every graceful unmount works this way: `unmount`, `shutdown` (section 4.13) and the
   cleanup after stdin ends, which tries again every 10 seconds until the mount is free.
 
-The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.0.1:
+The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.1.0:
 
 - `MountService.get()` also loads provider jars from a directory named by the
   `cryptomator.pluginDir` system property. The worker doesn't call it. It loads providers
@@ -494,12 +561,13 @@ The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.0.1:
   with unsaved changes (or a busy root lock). Files that are merely open don't block it: the
   mount goes away and a write still in a program's own buffer is lost (its later flush fails
   with "The device is not ready"). That's why the worker counts open files itself (above).
-  No public API of fuse-nio-adapter 7.0.1 reports open files: `isInUse()` reports only unsaved
+  No public API of fuse-nio-adapter 7.1.0 reports open files: `isInUse()` reports only unsaved
   changes, and the table of open files is private.
-- On Linux and macOS the graceful unmount runs `fusermount3 -u` or `umount`. When it fails,
-  the upstream exception's message only says that the command failed, and the reason ("Device or
-  resource busy", "Resource busy") is in the command's stderr, which the exception keeps in a
-  private field. The worker reads that text (for classification only, it's never logged or sent),
+- On Linux and macOS the graceful unmount runs `fusermount3 -u` (from `/usr/bin`, `/bin` or
+  `/usr/local/bin`, else the search path) or `/sbin/umount` (never one found through the search
+  path). When it fails, an upstream exception's message only says that the command failed, and
+  the reason ("Device or resource busy", "Resource busy") is in the command's stderr, which the
+  exception keeps in a private field. The worker's own mounts put it in the message. The worker reads that text (for classification only, it's never logged or sent),
   so files in use give `openHandles` there too instead of `uncertain`.
 - On macOS, `Mount.close()` force-unmounts when a graceful unmount hasn't succeeded yet, and
   the shared `close()` stops the FUSE loop whatever is open. The worker calls `close()` only
@@ -508,8 +576,8 @@ The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.0.1:
   writing, creating, deleting, moving, copying to and setting attributes (also through an
   attribute view) are refused with access denied, whatever the provider does. The
   provider's own read-only switch is used only where it exists and isn't WinFsp's (which
-  uses a mask that lets everyone read, see above). The upstream Linux FUSE provider has none,
-  and read-only mounts work there through the view. On Windows a program's delete is
+  uses a mask that lets everyone read, see above). macFUSE mounts get `-r` and Linux mounts
+  `-oro`, so the kernel refuses changes there first, with "Read-only file system". On Windows a program's delete is
   reported as done before the file system is asked (the deletion happens when the file
   closes), so a refused delete looks successful to the program, but the file stays on the
   drive and in the vault (measured on WinFsp 2.2). Writes, new files, new folders and
@@ -521,11 +589,12 @@ The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.0.1:
 ### 4.17 `mountActivity`
 
 `mountActivity {"handle"}`: what is happening on the handle's mount. Result:
-`{"openHandles": 0, "idleMillis": 41250}`. `openHandles` counts what is open through the
-mount right now (as for `unmount` above). `idleMillis` is the time since a file or folder
-was last opened or closed through the mount, or since the mount started if nothing ever
+`{"openHandles": 0, "idleMillis": 41250, "failedWrites": 0}`. `openHandles` counts what is open
+through the mount right now (as for `unmount` above). `idleMillis` is the time since a file or
+folder was last opened or closed through the mount, or since the mount started if nothing ever
 was, and 0 while anything is open: a program reading or writing through an open handle is
-activity too. A handle that isn't mounted gives `INVALID_SELECTION`.
+activity too. `failedWrites` is the handle's count of files whose changes failed to reach
+storage so far (section 4.11). A handle that isn't mounted gives `INVALID_SELECTION`.
 
 The controller's inactivity lock counts this as use of the item (plan section 6.4, "observed
 filesystem activity"). A program that keeps unsaved changes in memory and doesn't touch the
@@ -551,7 +620,10 @@ delete them for good. So the worker counts the storage itself:
 - A link in the storage counts as hidden too: cryptofs never makes one.
 
 `hiddenItems` is the sum of the differences. Only 0 means every item can be read and copied.
-Names without either suffix (`desktop.ini`, `.DS_Store`) aren't vault items and are ignored.
+Names without either suffix (`desktop.ini`, `.DS_Store`) aren't vault items and are ignored,
+and so are names that start with a dot. cryptofs never lists those (`C9rConflictResolver` skips
+them), and macOS writes an AppleDouble file `._<name>.c9r` next to every item it touches on
+exFAT, FAT and SMB shares without stream support.
 Nothing is changed and no file content is read. A mounted handle gives `ITEM_BUSY`, a missing
 `d/` folder `PAYLOAD_MISSING`. The walk can be cancelled.
 
@@ -570,7 +642,9 @@ The target request then ends with error `CANCELLED` at its next safe point.
 
 Closes every handle (graceful unmounts only, each with the wait for open files of section
 4.11), answers `{}`, and exits with status 0. If a mount can't be removed it answers with
-`OPEN_HANDLES` and stays running.
+`OPEN_HANDLES` and stays running. If every mount is gone but a handle's write state is unknown
+(an `unmount` of it answered `uncertain` with `mounted: false`, section 4.11), it closes every
+handle, answers `WRITE_OUTCOME_UNKNOWN` and exits with status 0: nothing is left to retry.
 
 ### 4.14 `importFile`
 
@@ -721,15 +795,48 @@ requests are `InnerStr` values, whose `Debug` output shows only their length, an
 output of a `readMetadata` result hides the document.
 
 The `VaultEngine` trait gives the newer methods (`mount_with_root`, `import_file`,
-`export_file`, `write_metadata`, `read_metadata`, `audit_vault`, `mount_activity` and
-`has_exited`) default implementations, so engines and wrappers written before them still
+`export_file`, `write_metadata`, `read_metadata`, `audit_vault`, `mount_activity`, `has_exited`
+and `unmount_outcome`) default implementations, so engines and wrappers written before them still
 compile. The defaults fail closed with `INTERNAL` (only `mount_with_root` with no root is
 served, by `mount`), and `has_exited` says false. A wrapper must forward all of them.
 
-`has_exited` is true once the worker's process has exited. A lock that fails on Windows
-because the worker exited ends the session (a WinFsp drive ends with the process that served
-it) and keeps the claim for the guided stale claim recovery, because whether every write
-reached storage isn't known.
+`has_exited` is true once the worker's process has exited. A lock that fails because the
+worker exited ends the session and keeps the claim for the guided stale claim recovery,
+because whether every write reached storage isn't known. A WinFsp drive ends with the process
+that served it, and a dead FUSE mount on macOS and Linux is detached first. An unlock whose
+worker exited after the mount was asked for does the same, so the dead mount doesn't make the
+recovery refuse.
+
+`unmount_outcome` gives the whole `unmount` answer:
+`UnmountOutcome { report, mounted, failed_writes }`. The default calls `unmount` and reports no
+failed writes, and `mounted: Some(false)` only for `Clean`. `WorkerEngine` stops counting a handle
+as mounted when the answer says `mounted: false`. The lock (`lockwell_operations::session::lock`)
+acts on it:
+
+- `Clean` with `failed_writes` above 0 locks and releases the claim (`LockResult::Locked` carries
+  the count), and the controller's `locked` reply and `lockAll` result carry `failedWrites`, left
+  out when 0. The CLI warns and exits with 4, and the desktop app shows a warning instead of the
+  plain confirmation. They say how many files, never which.
+- `Uncertain` with `mounted: false` ends the session like an exited worker
+  (`LockResult::WritesUnconfirmed`): the worker's vault is closed and it's stopped, the mount
+  location is released, and the claim stays with a `RECOVERY_REQUIRED` message that says to check
+  the item's files and then run `lockwell recover-claim`.
+- Whenever a session ends with its claim kept, this device's heartbeat is removed from the claim
+  first. The guided recovery refuses while a heartbeat is recent, and it would point at this
+  computer, where the item isn't open any more.
+- A `lockAll` result lists sessions that ended that way under `ended`, not under
+  `stillUnlocked`, so they don't keep a shutdown waiting.
+- A lock nobody asked for (inactivity, a lost claim, a maintenance step that locks the item
+  first, the lock-all of a shutdown) keeps what the user must hear (lost changes, or the message
+  of a session that ended) as a lock notice in the catalogue, and starts
+  `lockwell-desktop lock-warning <launcher>`, which shows it. A `lockwell://` URL can't ask for
+  that window. Without the desktop app, `lockwell sessions` shows the notices. Showing one
+  dismisses it (`listLockNotices`, `dismissLockNotice`).
+
+On Unix every worker starts in a process group of its own (`process_group(0)`). Ctrl-C or a
+hang-up in the terminal that started the controller then doesn't reach the workers, which would
+otherwise end through the JVM's signal handler with no graceful unmount of the mounts they
+serve. The controller stops workers through the protocol, never by signal.
 
 Release builds ignore `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR` (`WorkerConfig::discover`)
 and only start the runtime and the worker installed next to the program. The worker receives
@@ -750,7 +857,10 @@ own tests of these rules are `FileOpsTest`, `MetadataTest` and `ConfinedViewTest
 on a real vault) and `WorkerEndToEndIT.fileOpsMetadataAndMountRootOverTheProtocol`.
 
 With `LOCKWELL_EXPECT_MOUNT=1`, real mounts are tested too: the worker's `MountIT` (run by
-`mvn verify`, skipped where no provider is installed), `real_worker.rs`
+`mvn verify`, skipped where no provider is installed, with
+`aSaveThatCantReachStorageIsCounted`, which runs the worker under a file size limit so a large
+save fails, and on Linux `renameFlagsAreRefusedOnLinux` and
+`aReadOnlyLinuxMountIsReadOnlyInTheKernel`), `real_worker.rs`
 `mount_reads_writes_and_refuses_unmount_while_a_file_is_open` and
 `mount_with_a_content_root_shows_only_the_content_folder`, and the operations test
 `real_worker_lock_is_busy_while_a_file_is_open`. The 2 mount tests in `real_worker.rs` run one

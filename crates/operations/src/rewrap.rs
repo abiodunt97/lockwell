@@ -8,11 +8,11 @@ use lockwell_core::{
 };
 
 use crate::context::OpContext;
-use crate::journal::JournalRecord;
+use crate::journal::{JournalRecord, ReminderChange};
 use crate::maintenance;
 use crate::protect::authenticate;
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
-use crate::reminder::{check_reminder, write_reminder};
+use crate::reminder::{check_reminder_for_change, journaled_reminder, write_reminder};
 use crate::session::resolve_item;
 use crate::tx::Tx;
 
@@ -22,7 +22,8 @@ pub struct ChangePasswordRequest {
     pub new: Secret,
     pub confirmation: Secret,
     /// The password reminder for the new password ([`crate::reminder`]). It replaces the old
-    /// one, which describes the old password. `None` removes the old one.
+    /// one, which describes the old password. `None` removes the old one. It may hold neither
+    /// password. It's journaled, so a change that recovery finishes puts it in place too.
     pub reminder: Option<String>,
 }
 
@@ -51,11 +52,14 @@ pub fn change_password(
     cancel: &CancelToken,
 ) -> LwResult<ChangePasswordOutcome> {
     check_request(&request)?;
-    let reminder = check_reminder(request.reminder.as_deref(), &request.new)?;
+    let reminder = check_reminder_for_change(request.reminder.as_deref(), &request.new, &request.old)?;
     cancel.check()?;
     let _local_lock = ctx.journal.lock_conversion()?;
     let item = resolve_item(&request.launcher)?;
-    let record = maintenance::begin(ctx, &item, maintenance::record_for(&item, OperationKind::ChangePassword)?)?;
+    let mut record = maintenance::record_for(&item, OperationKind::ChangePassword)?;
+    // So a change that recovery finishes puts the same reminder in place.
+    record.new_reminder = Some(ReminderChange { reminder: reminder.clone() });
+    let record = maintenance::begin(ctx, &item, record)?;
     let op = record.operation_id;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     let vault = &item.layout.vault_dir;
@@ -79,16 +83,9 @@ pub fn change_password(
         require_old_rejected(engine.rewrap_finish(vault, op, &request.new, &request.old)?)?;
         engine.shutdown()?;
         report(progress, 1);
-        // The password changed. A reminder that can't be saved doesn't undo that: the user
-        // is told instead, and can set it again.
-        if let Err(error) = write_reminder(&item.layout.package_dir, reminder.as_deref(), op) {
-            tracing::warn!(code = %error.code, "the password reminder couldn't be saved after a password change");
-            notice = Some(format!(
-                "The password changed, but its reminder couldn't be saved ({}). Set it again from the item's \
-                 Password reminder action",
-                error.code
-            ));
-        }
+        notice = save_reminder(&item.layout.package_dir, Ok(reminder.as_deref()), op).map(|code| {
+            format!("The password changed, but its reminder couldn't be saved ({code}). {SET_REMINDER_AGAIN}")
+        });
         tx.phase("complete")?;
         maintenance::finish(ctx, &item, tx.record())
     })();
@@ -100,6 +97,21 @@ pub fn change_password(
     }
     Ok(ChangePasswordOutcome { operation_id: op, old_password_rejected: true, notice })
 }
+
+/// Put the reminder for the new password in place, after the password changed. A reminder
+/// that can't be saved doesn't undo the change: the caller tells the user, who can set it
+/// again ([`SET_REMINDER_AGAIN`]). Returns the error code when it couldn't be saved.
+fn save_reminder(
+    package_dir: &std::path::Path,
+    reminder: LwResult<Option<&str>>,
+    op: OperationId,
+) -> Option<ErrorCode> {
+    let error = reminder.and_then(|reminder| write_reminder(package_dir, reminder, op)).err()?;
+    tracing::warn!(code = %error.code, "the password reminder couldn't be saved after a password change");
+    Some(error.code)
+}
+
+const SET_REMINDER_AGAIN: &str = "Set it again from the item's Password reminder action";
 
 /// The checks that need no storage and no engine: the current password's shape, the new
 /// password's policy and confirmation, and that the 2 differ. `INVALID_SELECTION`.
@@ -231,19 +243,31 @@ fn resume(
         }
         _ => return Err(maintenance::recovery("the password change has an unknown journal phase")),
     };
+    // The reminder the change asked for, as the change itself would have put it in place.
+    // Without the claim, the change got as far as releasing it, so the reminder is in place.
+    let reminder_failed = match &tx.record().new_reminder {
+        Some(change) if changed && held => {
+            save_reminder(&item.layout.package_dir, journaled_reminder(change.reminder.as_deref()), op)
+        }
+        _ => None,
+    };
     if held && !matches!(tx.record().phase.as_str(), "complete" | "aborted") {
         tx.phase(if changed { "complete" } else { "aborted" })?;
     }
     maintenance::finish(ctx, &item, tx.record())?;
-    let message = if swapped {
+    let mut message = if swapped {
         "The password change had finished. The password you entered as the current one is the new password, and it \
          opens the item now"
     } else if changed {
         "The new password is active"
     } else {
         "The original password is still active"
-    };
-    Ok(RecoveryOutcome { operation_id: op, state: ItemState::Locked, message: message.into() })
+    }
+    .to_string();
+    if let Some(code) = reminder_failed {
+        message.push_str(&format!(", but its reminder couldn't be saved ({code}). {SET_REMINDER_AGAIN}"));
+    }
+    Ok(RecoveryOutcome { operation_id: op, state: ItemState::Locked, message })
 }
 
 fn require_old_rejected(rejected: bool) -> LwResult<()> {

@@ -77,20 +77,62 @@ jobs:
       # v7.1.0, not the newer v7.2.0: that one was 2 days old on 2026-12-04, and every
       # dependency must be at least 14 days old (see docs/dev-setup.md, section 2b).
       - name: Install Node.js 22
-        if: runner.os == 'Windows'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
 
+      # Tauri's webview on Linux is WebKitGTK. The runner image has FUSE 3 already.
+      - name: Install the Linux desktop build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev
+
+      # Storage tests mount tmpfs and bind mounts in their own user and mount namespaces.
+      # Ubuntu's AppArmor policy may require permission for unshare to set up that namespace.
+      - name: Check Linux storage mount namespaces
+        if: runner.os == 'Linux'
+        run: |
+          probe="$(mktemp -d)"
+          trap 'rmdir "$probe"' EXIT
+          if ! unshare --user --map-root-user --mount -- mount -t tmpfs tmpfs "$probe"; then
+            test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile lockwell-ci-unshare /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            unshare --user --map-root-user --mount -- mount -t tmpfs tmpfs "$probe"
+          fi
+
       # The desktop crate embeds apps/desktop/dist at compile time, and tauri-codegen
-      # panics when it's missing (it's gitignored). So on Windows this must run before
-      # every cargo step below. macOS and Linux build a stub that doesn't need it.
-      - name: Build and test the Windows desktop frontend
-        if: runner.os == 'Windows'
+      # panics when it's missing (it's gitignored). So this must run before every cargo
+      # step below, on every OS.
+      - name: Build and test the desktop frontend
         run: |
           npm --prefix apps/desktop ci
           npm --prefix apps/desktop run build
           npm --prefix apps/desktop test
+
+      # The Finder Sync extension is Swift (native/macos-finder). Its menu logic has its own
+      # checks, and the extension itself must still compile.
+      - name: Check the Finder extension
+        if: runner.os == 'macOS'
+        run: |
+          swiftc native/macos-finder/LockwellMenu.swift native/macos-finder/tests/main.swift -o "$RUNNER_TEMP/menu-checks"
+          "$RUNNER_TEMP/menu-checks"
+          swiftc -typecheck -parse-as-library -application-extension -module-name LockwellFinder \
+            native/macos-finder/FinderSync.swift native/macos-finder/LockwellMenu.swift
+
+      # The Touch ID helper (native/macos-touchid): its sealing is checked with software keys,
+      # since CI has no Secure Enclave or fingerprint, and the helper itself must compile.
+      - name: Check the Touch ID helper
+        if: runner.os == 'macOS'
+        run: |
+          swiftc native/macos-touchid/TouchIdSeal.swift native/macos-touchid/tests/main.swift -o "$RUNNER_TEMP/touchid-checks"
+          "$RUNNER_TEMP/touchid-checks"
+          swiftc -typecheck native/macos-touchid/TouchIdSeal.swift native/macos-touchid/main.swift
 
       - name: Cache Cargo registry and build output
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -147,7 +189,7 @@ jobs:
       # The real-worker tests check that the worker's hello reports a mount provider
       # exactly when LOCKWELL_EXPECT_MOUNT=1. Whether a runner image ships one isn't up
       # to us (the Linux provider counts as available as soon as fusermount3 runs), so
-      # ask the worker itself. No test mounts anything either way.
+      # ask the worker itself. When it finds a provider, the worker tests exercise real mounts.
       - name: Ask the worker for its mount providers
         id: mount
         env:
@@ -170,7 +212,8 @@ jobs:
           LOCKWELL_WORKER_JAR: ${{ steps.worker.outputs.jar }}
           LOCKWELL_REQUIRE_WORKER: "1"
           LOCKWELL_EXPECT_MOUNT: ${{ steps.mount.outputs.expect }}
-        run: cargo test --workspace --all-features --locked
+          LOCKWELL_EXPECT_STORAGE_MOUNT: ${{ runner.os == 'Linux' && '1' || steps.mount.outputs.expect }}
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
       - name: Test the fixture generator
         run: |

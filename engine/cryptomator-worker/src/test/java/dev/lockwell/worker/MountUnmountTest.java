@@ -1,19 +1,31 @@
 package dev.lockwell.worker;
 
+import org.cryptomator.frontend.fuse.FuseNioAdapter;
 import org.cryptomator.integrations.mount.Mount;
 import org.cryptomator.integrations.mount.Mountpoint;
 import org.cryptomator.integrations.mount.UnmountFailedException;
+import org.cryptomator.jfuse.api.Fuse;
+import org.cryptomator.jfuse.api.FuseMount;
+import org.cryptomator.jfuse.api.FuseOperations;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -27,7 +39,7 @@ class MountUnmountTest {
     Path tmp;
 
     /**
-     * Shaped like fuse-nio-adapter 7.0.1 {@code ProcessHelper.CommandFailedException}: the message
+     * Shaped like fuse-nio-adapter 7.1.0 {@code ProcessHelper.CommandFailedException}: the message
      * only says that the command failed, and the reason is in a private {@code stderr} field.
      */
     private static final class CommandFailed extends Exception {
@@ -221,7 +233,7 @@ class MountUnmountTest {
         assertEquals(MountOps.UnmountStatus.OPEN_HANDLES, unmountWith(e));
     }
 
-    /** Pins the upstream shape the classification relies on (fuse-nio-adapter 7.0.1). */
+    /** Pins the upstream shape the classification relies on (fuse-nio-adapter 7.1.0). */
     @Test
     void upstreamCommandFailureCarriesReadableStderr() throws Exception {
         Class<?> type = Class.forName("org.cryptomator.frontend.fuse.mount.ProcessHelper$CommandFailedException");
@@ -235,6 +247,351 @@ class MountUnmountTest {
     @Test
     void winFspInUseIsOpenHandles() {
         assertEquals(MountOps.UnmountStatus.OPEN_HANDLES, unmountWith(new UnmountFailedException("Filesystem in use")));
+    }
+
+    /** A mount whose graceful unmount works and whose release of the FUSE loop fails. */
+    private static final class CloseFailsMount implements Mount {
+        int closeCalls;
+
+        @Override
+        public Mountpoint getMountpoint() {
+            return Mountpoint.forPath(Path.of("unused"));
+        }
+
+        @Override
+        public void unmount() {
+        }
+
+        @Override
+        public void close() throws UnmountFailedException {
+            closeCalls++;
+            throw new UnmountFailedException("the FUSE loop didn't stop in time");
+        }
+    }
+
+    /**
+     * Once an unmount answered uncertain with the mount gone, no later unmount of the handle may
+     * answer clean: the mount is gone, so a retry would otherwise find nothing to do.
+     */
+    @Test
+    void uncertaintyAfterTheMountIsGoneSticks() {
+        CloseFailsMount mount = new CloseFailsMount();
+        Session session = session(mount, new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertNull(session.mount, "the mount is gone");
+        assertTrue(session.writeStateUnknown);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 10_000));
+        assertEquals(1, mount.closeCalls);
+        Map<String, Object> result = MountOps.unmountResult(session, MountOps.unmount(session, 0));
+        assertEquals(Map.of("status", "uncertain", "mounted", false, "failedWrites", 0L), result);
+    }
+
+    /**
+     * A mount of the worker's own whose volume went away without Lockwell ({@code vanished}),
+     * whose FUSE loop didn't stop in time ({@code timedOut}), or whose mount point is a plain
+     * folder again already ({@code gone}), as LockwellFuseMount reports them.
+     */
+    private static final class EndedMount extends LockwellFuseMount {
+        private final boolean vanished;
+        private final boolean timedOut;
+        private final boolean gone;
+        int unmountCalls;
+
+        EndedMount(boolean vanished, boolean timedOut, boolean gone) {
+            super(null, null, Path.of("unused"));
+            this.vanished = vanished;
+            this.timedOut = timedOut;
+            this.gone = gone;
+        }
+
+        @Override
+        List<String> unmountCommand(String name, boolean force) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        boolean saysNotMounted(String stderr) {
+            return false;
+        }
+
+        @Override
+        public void unmount() {
+            unmountCalls++;
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        boolean writeStateUnknown() {
+            return timedOut;
+        }
+
+        @Override
+        boolean vanished() {
+            return vanished;
+        }
+
+        @Override
+        boolean stillMounted() {
+            return !gone;
+        }
+    }
+
+    /** A FUSE loop that didn't stop in time: the mount is gone, and that answer sticks. */
+    @Test
+    void aFuseLoopThatDidntStopIsUncertainForGood() {
+        EndedMount mount = new EndedMount(false, true, false);
+        Session session = session(mount, new OpenHandles());
+        session.failedWrites.failed("/a");
+        session.failedWrites.failed("/b");
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertNull(session.mount);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertEquals(1, mount.unmountCalls, "nothing is left to unmount");
+        assertEquals(Map.of("status", "uncertain", "mounted", false, "failedWrites", 2L),
+                MountOps.unmountResult(session, MountOps.UnmountStatus.UNCERTAIN));
+        // Read-only too: requests may still have been running.
+        Session readOnly = session(new EndedMount(false, true, false), new OpenHandles());
+        readOnly.mountReadOnly = true;
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(readOnly, 0));
+    }
+
+    /**
+     * A volume ejected from outside Lockwell (Finder, {@code diskutil unmount},
+     * {@code fusermount3 -u}) with nothing open and no failed save is clean once the volume
+     * sync works, read-write or read-only.
+     */
+    @Test
+    void anEjectedVolumeWithNothingOpenIsClean() {
+        Session session = session(new EndedMount(true, false, false), new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(session, 0));
+        assertNull(session.mount);
+        assertFalse(session.writeStateUnknown);
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(session, 0));
+
+        Session readOnly = session(new EndedMount(true, false, true), new OpenHandles());
+        readOnly.mountReadOnly = true;
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(readOnly, 0));
+    }
+
+    /**
+     * Ejected after a save failed, or while a program had a file open, a read-write volume may
+     * have lost a change: uncertain, and sticky. The open file isn't waited for, because its
+     * close can't reach the worker any more. A read-only volume can't have lost anything.
+     */
+    @Test
+    void anEjectedVolumeThatMayHaveLostAChangeIsUncertain() {
+        Session failed = session(new EndedMount(true, false, false), new OpenHandles());
+        failed.failedWrites.failed("/a");
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(failed, 0));
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(failed, 0));
+
+        OpenHandles held = new OpenHandles();
+        held.open();
+        EndedMount gone = new EndedMount(true, false, true);
+        Session open = session(gone, held);
+        long started = System.nanoTime();
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(open, 10_000));
+        assertTrue(millisSince(started) < 2_000, "an ejected volume's open file isn't waited for");
+        assertEquals(1, gone.unmountCalls);
+        assertNull(open.mount);
+
+        OpenHandles readOnlyHeld = new OpenHandles();
+        readOnlyHeld.open();
+        Session readOnly = session(new EndedMount(true, false, true), readOnlyHeld);
+        readOnly.mountReadOnly = true;
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(readOnly, 10_000));
+
+        // Still mounted with a file open: the usual wait and answer.
+        OpenHandles busy = new OpenHandles();
+        busy.open();
+        Session mounted = session(new EndedMount(false, false, false), busy);
+        assertEquals(MountOps.UnmountStatus.OPEN_HANDLES, MountOps.unmount(mounted, 0));
+    }
+
+    /** Failed writes stay on the handle after a clean unmount, so a repeated unmount still reports them. */
+    @Test
+    void failedWritesOutliveTheMount() {
+        BusyThenFreeMount mount = new BusyThenFreeMount(0);
+        Session session = session(mount, new OpenHandles());
+        session.failedWrites.failed("/a");
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(session, 0));
+        assertEquals(Map.of("status", "clean", "mounted", false, "failedWrites", 1L),
+                MountOps.unmountResult(session, MountOps.unmount(session, 0)));
+        assertFalse(session.writeStateUnknown, "the vault itself is consistent");
+    }
+
+    @Test
+    void aMountThatStaysSaysSo() {
+        FailingMount mount = new FailingMount(new UnmountFailedException("Filesystem in use"));
+        Session session = session(mount, new OpenHandles());
+        MountOps.UnmountStatus status = MountOps.unmount(session, 0);
+        assertEquals(Map.of("status", "openHandles", "mounted", true, "failedWrites", 0L), MountOps.unmountResult(session, status));
+        assertFalse(session.writeStateUnknown);
+    }
+
+    /** A FUSE loop that never ran: close() releases it at once. */
+    private static Fuse idleFuse() {
+        FuseOperations ops = (FuseOperations) Proxy.newProxyInstance(FuseOperations.class.getClassLoader(),
+                new Class<?>[]{FuseOperations.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "supportedOperations" -> EnumSet.noneOf(FuseOperations.Operation.class);
+                    default -> null;
+                });
+        return new Fuse(ops, allocator -> allocator.allocate(8)) {
+            @Override
+            protected void bind(FuseOperations.Operation operation) {
+            }
+
+            @Override
+            protected FuseMount mount(List<String> args) {
+                throw new UnsupportedOperationException();
+            }
+        };
+    }
+
+    private static FuseNioAdapter quietAdapter() {
+        return (FuseNioAdapter) Proxy.newProxyInstance(FuseNioAdapter.class.getClassLoader(),
+                new Class<?>[]{FuseNioAdapter.class}, (proxy, method, args) -> null);
+    }
+
+    /** A mount of the worker's own whose unmount command prints {@code stderr} and exits with {@code exit}. */
+    private final class ScriptedMount extends LockwellFuseMount {
+        private final String stderr;
+        private final int exit;
+
+        ScriptedMount(String stderr, int exit) {
+            super(idleFuse(), quietAdapter(), tmp.resolve("mnt"));
+            this.stderr = stderr;
+            this.exit = exit;
+        }
+
+        @Override
+        List<String> unmountCommand(String name, boolean force) {
+            return List.of("/bin/sh", "-c", "printf '%s' \"$0\" >&2; exit " + exit, stderr);
+        }
+
+        @Override
+        boolean saysNotMounted(String text) {
+            return text.contains("not currently mounted");
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void anUnmountCommandThatFindsNothingMountedSaysTheVolumeVanished() throws Exception {
+        ScriptedMount vanished = new ScriptedMount("umount: mnt: not currently mounted", 1);
+        vanished.unmount();
+        assertTrue(vanished.vanished());
+        assertFalse(vanished.writeStateUnknown(), "the FUSE loop ended normally");
+        vanished.close();
+
+        ScriptedMount clean = new ScriptedMount("", 0);
+        clean.unmount();
+        assertFalse(clean.writeStateUnknown() || clean.vanished());
+        clean.close();
+
+        ScriptedMount busy = new ScriptedMount("umount(/x/mnt): Resource busy -- try 'diskutil unmount'", 16);
+        UnmountFailedException failure = assertThrows(UnmountFailedException.class, busy::unmount);
+        assertTrue(failure.getMessage().contains("Resource busy"), "MountOps reads the reason from the message");
+        assertFalse(busy.writeStateUnknown());
+
+        // Through MountOps: nothing was open and nothing failed, so it's clean. After a failed
+        // save it's uncertain, and stays so.
+        Session session = session(new ScriptedMount("umount: mnt: not currently mounted", 1), new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(session, 0));
+        assertNull(session.mount);
+        Session failed = session(new ScriptedMount("umount: mnt: not currently mounted", 1), new OpenHandles());
+        failed.failedWrites.failed("/a");
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(failed, 0));
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(failed, 0));
+    }
+
+    /**
+     * macOS: smbfs and some FUSE mounts refuse the full sync with ENOTSUP or ENOTTY. The sync is
+     * asked again without the drive cache flush, and a volume that can't be synced as a whole at
+     * all gets a per-vault flush so folder changes still receive a successful sync.
+     */
+    @Test
+    void aMacVolumeSyncRetriesOnlyWhenFullSyncIsUnsupported() {
+        List<Integer> asked = new java.util.ArrayList<>();
+        java.util.function.Function<int[], java.util.function.IntUnaryOperator> answers = errnos -> flags -> {
+            asked.add(flags);
+            return errnos[asked.size() - 1];
+        };
+        java.util.function.BooleanSupplier unexpected = () -> { throw new AssertionError("unexpected fallback"); };
+        assertTrue(VolumeSync.macSync(answers.apply(new int[] {0}), unexpected));
+        assertEquals(List.of(VolumeSync.MAC_FULL_SYNC), asked);
+        for (int unsupported : new int[] {45, 102, 25, 22}) {
+            asked.clear();
+            assertTrue(VolumeSync.macSync(answers.apply(new int[] {unsupported, 0}), unexpected), "errno " + unsupported);
+            assertEquals(List.of(VolumeSync.MAC_FULL_SYNC, VolumeSync.MAC_WAIT), asked);
+            asked.clear();
+            assertTrue(VolumeSync.macSync(answers.apply(new int[] {unsupported, unsupported}), () -> true), "errno " + unsupported);
+        }
+        int eio = 5;
+        asked.clear();
+        assertFalse(VolumeSync.macSync(answers.apply(new int[] {eio}), unexpected));
+        assertEquals(List.of(VolumeSync.MAC_FULL_SYNC), asked, "a real error isn't retried");
+        asked.clear();
+        assertFalse(VolumeSync.macSync(answers.apply(new int[] {45, eio}), unexpected));
+        asked.clear();
+        assertFalse(VolumeSync.macSync(answers.apply(new int[] {45, 45}), () -> false));
+    }
+
+    @Test
+    void syncsTheVolumeOfALocalFolder() {
+        assertTrue(VolumeSync.sync(tmp));
+    }
+
+    @Test
+    void unmountCommandsAreFixedAndRecogniseAMissingMount() {
+        assertEquals(List.of("/sbin/umount", "--", "mnt"), fskitCommand(false));
+        assertEquals(List.of("/sbin/umount", "-f", "--", "mnt"), fskitCommand(true));
+        LinuxFuseMount linux = linuxStandIn();
+        assertTrue(linux.saysNotMounted("fusermount3: failed to unmount /run/user/1000/x: Invalid argument\nnot mounted"));
+        assertTrue(linux.saysNotMounted("fusermount3: entry for /run/user/1000/x not found in /etc/mtab"));
+        assertFalse(linux.saysNotMounted("fusermount3: failed to unmount /run/user/1000/x: Device or resource busy"));
+        assertEquals("-u", linux.unmountCommand("mnt", false).get(1));
+        assertTrue(linux.unmountCommand("mnt", false).getFirst().endsWith("fusermount3"));
+    }
+
+    /**
+     * macFUSE mounts, through FSKit or the kernel extension before macOS 15.4, both go through
+     * MacFuseMount: options that would expose the mount go, owner-only permissions are added,
+     * and only FSKit gets its backend option.
+     */
+    @Test
+    void macFuseFlagsDifferOnlyInTheBackend() {
+        String defaults = "-ovolname=x -oauto_xattr -onoappledouble -oallow_other -oumask=0022";
+        String kext = MountOps.macFuseFlags(defaults, false);
+        String fskit = MountOps.macFuseFlags(defaults, true);
+        assertFalse(kext.contains("allow_other") || fskit.contains("allow_other"), kext + " / " + fskit);
+        assertTrue(kext.contains("-oumask=" + MountPrivacy.UMASK) && !kext.contains("0022"), kext);
+        assertFalse(kext.contains("backend"), kext);
+        assertEquals(kext + " -obackend=fskit", fskit);
+    }
+
+    private static List<String> fskitCommand(boolean force) {
+        try {
+            Constructor<MacFuseMount> constructor = MacFuseMount.class.getDeclaredConstructor(Fuse.class, FuseNioAdapter.class, Path.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(null, null, Path.of("/x/mnt")).unmountCommand("mnt", force);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static LinuxFuseMount linuxStandIn() {
+        try {
+            Constructor<LinuxFuseMount> constructor = LinuxFuseMount.class.getDeclaredConstructor(Fuse.class, FuseNioAdapter.class, Path.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(null, null, Path.of("/x/mnt"));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     @Test

@@ -2,9 +2,11 @@
 //!
 //! One JSON file per operation, `<journal_dir>/<operationId>.json`, in the private
 //! per-user app data folder. It's the controller's authoritative record of what it was
-//! doing. It holds outer paths and names, IDs, phases and the claim token. It never holds
-//! passwords, keys or names from inside a vault. Conversion records can hold one aggregate
-//! digest to verify completeness after partial plaintext cleanup. It stays in local state.
+//! doing. It holds outer paths and names, IDs, phases and the claim token, and for a
+//! password change the new password reminder (which is kept unencrypted on the share
+//! anyway). It never holds passwords, keys or names from inside a vault. Conversion records
+//! can hold one aggregate digest to verify completeness after partial plaintext cleanup. It
+//! stays in local state.
 //!
 //! Records are rewritten with a durable atomic replace before each destructive step.
 //! Records read back are treated as hints: every name is validated as a single path
@@ -42,6 +44,10 @@ pub struct JournalRecord {
     pub engine_vault_id: Option<EngineVaultId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_tree_digest: Option<String>,
+    /// Protect of a single file: its original content's SHA-256. The vault digest also
+    /// covers the encrypted item metadata and cannot be compared directly to that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_file_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_kind: Option<ItemKind>,
     /// Protect: the original folder or file name. Remove protection: the restore target name.
@@ -54,6 +60,9 @@ pub struct JournalRecord {
     /// Protect: the sibling name the original was renamed to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_name: Option<String>,
+    /// Protect: the original's volume and file ID observed just before retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_file_id: Option<(u64, u128)>,
     /// Protect: the staging package folder name inside the data root. Remove protection:
     /// the restoring sibling name in the parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,11 +81,26 @@ pub struct JournalRecord {
     /// Token of the coordination claim this operation holds, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<ClaimToken>,
+    /// Change password: the reminder chosen for the new password, so a change that
+    /// recovery finishes gets it too. `None` in a record written before this field existed:
+    /// recovery then leaves the reminder as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_reminder: Option<ReminderChange>,
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ErrorCode>,
     pub app_version: String,
+}
+
+/// The password reminder a password change puts in place when it finishes. Not secret: the
+/// reminder is kept unencrypted next to the vault anyway, and it was checked against both
+/// passwords before it was journaled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReminderChange {
+    /// The new reminder. `None` removes the old one, which describes the old password.
+    pub reminder: Option<String>,
 }
 
 impl JournalRecord {
@@ -92,15 +116,18 @@ impl JournalRecord {
             package_id: None,
             engine_vault_id: None,
             verified_tree_digest: None,
+            original_file_digest: None,
             item_kind: None,
             source_name: None,
             launcher_name: None,
             retired_name: None,
+            original_file_id: None,
             staging_name: None,
             delete_original: None,
             delete_package: None,
             extra_files_name: None,
             claim_token: None,
+            new_reminder: None,
             created_at_unix: now,
             updated_at_unix: now,
             last_error: None,
@@ -140,11 +167,22 @@ impl JournalRecord {
             return Err(bad("appVersion"));
         }
         if self
-            .verified_tree_digest
+            .new_reminder
             .as_ref()
-            .is_some_and(|digest| digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|change| change.reminder.as_ref())
+            .is_some_and(|text| text.chars().count() > crate::reminder::REMINDER_MAX_CHARS)
         {
-            return Err(bad("verifiedTreeDigest"));
+            return Err(bad("newReminder"));
+        }
+        for (field, digest) in
+            [("verifiedTreeDigest", &self.verified_tree_digest), ("originalFileDigest", &self.original_file_digest)]
+        {
+            if digest
+                .as_ref()
+                .is_some_and(|digest| digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(bad(field));
+            }
         }
         Ok(())
     }
@@ -178,6 +216,16 @@ pub struct Journal {
     dir: PathBuf,
 }
 
+pub(crate) struct ConversionLock(File);
+
+impl Drop for ConversionLock {
+    fn drop(&mut self) {
+        // A Unix child briefly inherits the descriptor between fork and exec. Explicitly
+        // release the lock even if that child still has the same open file description.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Journal {
     /// Use `dir` (created if missing, must be a real directory). The caller is responsible
     /// for making it private (platform `ensure_private_dir`).
@@ -203,7 +251,7 @@ impl Journal {
 
     /// Serialize conversion and recovery processes that share this private local journal.
     /// The OS releases the lock on process exit, including after a crash.
-    pub(crate) fn lock_conversion(&self) -> LwResult<File> {
+    pub(crate) fn lock_conversion(&self) -> LwResult<ConversionLock> {
         let path = self.dir.join("conversion.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -213,7 +261,7 @@ impl Journal {
             .open(path)
             .map_err(|e| fsx::map_io_error(ErrorCode::Internal, "opening the conversion lock", &e))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(ConversionLock(file)),
             Err(TryLockError::WouldBlock) => {
                 Err(LwError::new(ErrorCode::ItemBusy, "another conversion or recovery is active"))
             }
@@ -397,6 +445,19 @@ mod tests {
         j.complete(r.operation_id).unwrap();
         assert!(j.list().unwrap().is_empty());
         j.complete(r.operation_id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_conversion_releases_its_lock_even_with_an_inherited_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&tmp.path().join("journal")).unwrap();
+        let lock = journal.lock_conversion().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(matches!(journal.lock_conversion(), Err(error) if error.code == ErrorCode::ItemBusy));
+        drop(lock);
+        let _next = journal.lock_conversion().unwrap();
+        drop(inherited);
     }
 
     #[test]

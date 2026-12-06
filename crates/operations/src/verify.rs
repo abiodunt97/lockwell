@@ -8,10 +8,23 @@ use std::collections::BTreeMap;
 
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult};
 use lockwell_engine_api::{TreeEntry, TreeEntryKind, VaultEngine, VaultHandle};
-use lockwell_storage::{FileDigest, Inventory, InventoryKind};
+use lockwell_storage::scan::ScanReport;
+use lockwell_storage::{FileDigest, Inventory, InventoryKind, ScanIssue};
 
 /// How many differences to name in an error message.
 const MAX_REPORTED: usize = 3;
+
+/// The inventory of a scan made only to compare a tree with a verified copy, when nothing
+/// in that tree is deleted on the strength of it: before a retired original is renamed back
+/// or before the package is committed, and a restored item before its package is deleted.
+/// The scan's check that this account may delete each entry ([`ScanIssue::CantDelete`], a
+/// file locked in Finder for example) doesn't apply then. Everything else that blocks still
+/// does. A scan before a deletion keeps that check, so the deletion never stops half-way on
+/// such an entry.
+pub(crate) fn inventory_for_compare(mut report: ScanReport) -> LwResult<Inventory> {
+    report.blocking.retain(|issue| !matches!(issue, ScanIssue::CantDelete { .. }));
+    report.into_inventory()
+}
 
 /// Refuse a vault whose storage holds items that no listing shows (`VERIFICATION_FAILED`).
 ///

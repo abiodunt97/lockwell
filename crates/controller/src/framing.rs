@@ -100,18 +100,52 @@ fn eof(e: io::Error) -> FrameError {
 }
 
 /// Encode `value` as 1 complete frame (header and JSON). The buffer is reserved up front
-/// so serialisation never reallocates (and leaves no stray copies) for a frame within the
-/// limit, and it's wiped on drop.
+/// and never grows: a value too large for 1 frame stops the encoding with
+/// [`FrameError::Oversize`] before anything is written past the reserved space. So no
+/// reallocation leaves an unwiped copy of a password behind, whatever the value's size, and
+/// the buffer is wiped on drop.
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, FrameError> {
     let mut buf = Zeroizing::new(Vec::with_capacity(HEADER_BYTES + MAX_FRAME_BYTES));
-    buf.extend_from_slice(&[0u8; HEADER_BYTES]);
-    serde_json::to_writer(&mut *buf, value).map_err(|_| FrameError::Encode)?;
-    let len = buf.len() - HEADER_BYTES;
-    if len > MAX_FRAME_BYTES {
-        return Err(FrameError::Oversize(len as u64));
-    }
-    buf[..HEADER_BYTES].copy_from_slice(&(len as u32).to_le_bytes());
+    encode_into(&mut buf, value)?;
     Ok(buf)
+}
+
+/// [`encode_frame`] into `buf`, which must be empty with room for the largest frame.
+fn encode_into<T: Serialize>(buf: &mut Vec<u8>, value: &T) -> Result<(), FrameError> {
+    debug_assert!(buf.is_empty() && buf.capacity() >= HEADER_BYTES + MAX_FRAME_BYTES);
+    buf.extend_from_slice(&[0u8; HEADER_BYTES]);
+    let mut writer = CappedWriter { buf, cap: HEADER_BYTES + MAX_FRAME_BYTES, overflow: false };
+    let encoded = serde_json::to_writer(&mut writer, value);
+    if writer.overflow {
+        return Err(FrameError::Oversize(MAX_FRAME_BYTES as u64 + 1));
+    }
+    encoded.map_err(|_| FrameError::Encode)?;
+    let len = buf.len() - HEADER_BYTES;
+    buf[..HEADER_BYTES].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(())
+}
+
+/// Appends to a buffer up to `cap` bytes and refuses anything past that, so the buffer
+/// never reallocates.
+struct CappedWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    cap: usize,
+    overflow: bool,
+}
+
+impl io::Write for CappedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.cap - self.buf.len() {
+            self.overflow = true;
+            return Err(io::Error::other("the frame is over the size limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Write a frame made by [`encode_frame`] and flush it, within `limit`.
@@ -227,6 +261,32 @@ mod tests {
         let frame = encode_frame(&"ok").unwrap();
         assert_eq!(&frame[..4], &4u32.to_le_bytes());
         assert_eq!(&frame[4..], br#""ok""#);
+    }
+
+    /// A value too large for 1 frame never makes the buffer grow: growing would free the old
+    /// buffer, with the part of the request already in it (a password), without wiping it.
+    #[test]
+    fn an_oversize_value_never_grows_the_buffer() {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            password: &'a str,
+            reminder: String,
+        }
+        for extra in [1, 1000, MAX_FRAME_BYTES] {
+            let value =
+                Request { password: "synthetic framing password", reminder: "r".repeat(MAX_FRAME_BYTES + extra) };
+            let mut buf = Vec::with_capacity(HEADER_BYTES + MAX_FRAME_BYTES);
+            let (start, capacity) = (buf.as_ptr(), buf.capacity());
+            assert!(matches!(encode_into(&mut buf, &value), Err(FrameError::Oversize(_))), "{extra}");
+            assert_eq!((buf.as_ptr(), buf.capacity()), (start, capacity), "the buffer was reallocated");
+            assert!(buf.len() <= capacity);
+        }
+        // The largest value that fits still does, exactly.
+        let fits = "z".repeat(MAX_FRAME_BYTES - 2);
+        let frame = encode_frame(&fits).unwrap();
+        assert_eq!(frame.len(), HEADER_BYTES + MAX_FRAME_BYTES);
+        assert_eq!(&frame[..HEADER_BYTES], &(MAX_FRAME_BYTES as u32).to_le_bytes());
+        assert!(matches!(encode_frame(&"z".repeat(MAX_FRAME_BYTES - 1)), Err(FrameError::Oversize(_))));
     }
 
     #[tokio::test]

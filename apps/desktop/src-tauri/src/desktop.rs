@@ -14,6 +14,9 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeBody, JavaScriptChannelId};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+#[cfg(target_os = "macos")]
+use crate::{macfuse, single_instance, touch_id};
+
 /// Header of a `controller` request that names the channel for its progress events. The
 /// request itself is the command as raw JSON bytes (see `request` in `src/main.ts`).
 const EVENTS_HEADER: &str = "Lockwell-Events";
@@ -32,6 +35,9 @@ enum Route {
     Lock(PathBuf),
     /// The warning before an automatic lock, started by the controller.
     AutoLock(PathBuf),
+    /// The notice of a lock nobody asked for (lost changes, or a session that ended without a
+    /// clean lock), started by the controller. Never from a `lockwell://` URL.
+    LockWarning(PathBuf),
     /// Set, change or remove an item's password reminder.
     Reminder(PathBuf),
     ChangePassword(PathBuf),
@@ -51,10 +57,14 @@ impl Route {
 
     /// The verbs Explorer sends: `protect-folder` and `protect-file` take the item to protect,
     /// the others a `.lwfolder` or `.lwfile` launcher. The controller checks the item itself.
+    /// On Windows the path gets its long name first (Explorer may send `PERSON~1.LWF`), so 1
+    /// item has 1 window per action and 1 delay after wrong passwords, and its extension is
+    /// the real one. That lists folders on the way, so build routes where blocking is fine.
     fn from_path(verb: &str, path: PathBuf) -> Self {
         if !path.is_absolute() {
             return Self::Invalid;
         }
+        let path = lockwell_controller::long_launcher_path(&path);
         match verb {
             "protect-folder" => return Self::Protect(path),
             "protect-file" => return Self::ProtectFile(path),
@@ -67,6 +77,7 @@ impl Route {
             "open" => Self::Open(path),
             "lock" => Self::Lock(path),
             "auto-lock" => Self::AutoLock(path),
+            "lock-warning" => Self::LockWarning(path),
             "reminder" => Self::Reminder(path),
             "change-password" => Self::ChangePassword(path),
             "restore" => Self::Restore(path),
@@ -87,6 +98,7 @@ impl Route {
             Self::Open(path) => ("open", path),
             Self::Lock(path) => ("lock", path),
             Self::AutoLock(path) => ("auto-lock", path),
+            Self::LockWarning(path) => ("lock-warning", path),
             Self::Reminder(path) => ("reminder", path),
             Self::ChangePassword(path) => ("change-password", path),
             Self::Restore(path) => ("restore", path),
@@ -95,8 +107,22 @@ impl Route {
     }
 }
 
-/// The same text for every spelling of 1 path: without a `\\?\` prefix, absolute, with
-/// backslashes and in lowercase, so 1 item never gets 2 prompts for the same action.
+/// The same text for every spelling of 1 path, so 1 item never gets 2 prompts for the same
+/// action. Windows: without a `\\?\` prefix, absolute, with backslashes and in lowercase.
+/// macOS: in lowercase, as its volumes ignore case by default. Linux: as it is, because 2
+/// names that differ only in case are 2 items there.
+#[cfg(unix)]
+fn item_key(path: &Path) -> String {
+    // Components drop repeated separators and `.` parts, but never resolve `..`.
+    let text = path.components().collect::<PathBuf>().to_string_lossy().into_owned();
+    if cfg!(target_os = "macos") {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+#[cfg(windows)]
 fn item_key(path: &Path) -> String {
     fn without_verbatim(text: &str) -> String {
         if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -119,10 +145,23 @@ enum Placement {
     New(String),
 }
 
+/// Where a request came from. A `lockwell://` URL can come from any program or web page
+/// (after the browser asks), so a window it opens never starts Touch ID by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Finder's open documents event, arguments, or the app's own windows.
+    App,
+    /// A `lockwell://` URL. Only macOS has them.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Url,
+}
+
 /// The windows of this process and what each shows.
 #[derive(Default)]
 struct Windows {
     by_label: HashMap<String, Route>,
+    /// Windows a `lockwell://` URL opened ([`Origin::Url`]).
+    from_url: HashSet<String>,
     opening: HashSet<String>,
     sequence: u64,
     busy: HashSet<String>,
@@ -130,10 +169,12 @@ struct Windows {
 
 impl Windows {
     /// Forget windows that are gone (`alive` says which still exist), then find the window
-    /// for `route` or reserve a label for a new one.
-    fn place(&mut self, route: &Route, alive: impl Fn(&str) -> bool) -> Placement {
-        let Self { by_label, opening, .. } = self;
+    /// for `route` or reserve a label for a new one. A request for a window that's already
+    /// there only focuses it, whatever its origin.
+    fn place(&mut self, route: &Route, origin: Origin, alive: impl Fn(&str) -> bool) -> Placement {
+        let Self { by_label, opening, from_url, .. } = self;
         by_label.retain(|label, _| opening.contains(label) || alive(label));
+        from_url.retain(|label| by_label.contains_key(label));
         if let Some(label) = self.window_for(route) {
             return Placement::Existing(label);
         }
@@ -144,8 +185,19 @@ impl Windows {
             format!("prompt-{}", self.sequence)
         };
         self.by_label.insert(label.clone(), route.clone());
+        if origin == Origin::Url {
+            self.from_url.insert(label.clone());
+        }
         self.opening.insert(label.clone());
         Placement::New(label)
+    }
+
+    /// What the window with `label` shows, and whether a `lockwell://` URL opened it.
+    fn boot(&self, label: &str) -> Boot {
+        Boot {
+            route: self.by_label.get(label).cloned().unwrap_or(Route::Invalid),
+            from_url: self.from_url.contains(label),
+        }
     }
 
     /// The window that shows the same action for the same item.
@@ -159,6 +211,7 @@ impl Windows {
         self.opening.remove(label);
         if !ok {
             self.by_label.remove(label);
+            self.from_url.remove(label);
         }
     }
 
@@ -261,6 +314,8 @@ fn check_allowed(command: &Command) -> Result<(), ErrorReply> {
         | Command::SetReminder(_)
         | Command::LockAll {}
         | Command::ListSessions {}
+        | Command::ListLockNotices {}
+        | Command::DismissLockNotice(_)
         | Command::ChangePassword(_)
         | Command::RemoveProtection(_)
         | Command::ListKnownItems {}
@@ -287,13 +342,33 @@ fn decode_body(body: &InvokeBody) -> Result<Command, ErrorReply> {
     }
 }
 
+/// The app's own page, the only place a window may go. Windows serves it as
+/// `http://tauri.localhost/`, macOS and Linux as `tauri://localhost`. A custom scheme has no
+/// `/` path unless one is asked for, so that form has no trailing slash.
+fn is_app_page(url: &str) -> bool {
+    matches!(
+        url,
+        "http://tauri.localhost/"
+            | "http://tauri.localhost/index.html"
+            | "https://tauri.localhost/"
+            | "https://tauri.localhost/index.html"
+            | "tauri://localhost"
+            | "tauri://localhost/"
+            | "tauri://localhost/index.html"
+    )
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn show(app: &AppHandle, route: Route) -> tauri::Result<()> {
+    show_from(app, route, Origin::App)
+}
+
+fn show_from(app: &AppHandle, route: Route, origin: Origin) -> tauri::Result<()> {
     let windows = app.state::<Mutex<Windows>>();
-    let placement = locked(&windows).place(&route, |label| app.get_webview_window(label).is_some());
+    let placement = locked(&windows).place(&route, origin, |label| app.get_webview_window(label).is_some());
     let label = match placement {
         Placement::Existing(label) => {
             if let Some(existing) = app.get_webview_window(&label) {
@@ -319,25 +394,25 @@ fn show(app: &AppHandle, route: Route) -> tauri::Result<()> {
         .devtools(false)
         .incognito(true)
         .general_autofill_enabled(false)
-        .on_navigation(|url| {
-            matches!(
-                url.as_str(),
-                "http://tauri.localhost/"
-                    | "http://tauri.localhost/index.html"
-                    | "https://tauri.localhost/"
-                    | "https://tauri.localhost/index.html"
-                    | "tauri://localhost/"
-                    | "tauri://localhost/index.html"
-            )
-        })
+        .on_navigation(|url| is_app_page(url.as_str()))
         .build();
     locked(&windows).opened(&label, result.is_ok());
     result.map(|_| ())
 }
 
+/// What a window shows: its route, and whether a `lockwell://` URL asked for it. The unlock
+/// dialog then waits for a click before it asks for Touch ID (threat model T23).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Boot {
+    #[serde(flatten)]
+    route: Route,
+    from_url: bool,
+}
+
 #[tauri::command]
-fn boot(window: WebviewWindow, windows: tauri::State<'_, Mutex<Windows>>) -> Route {
-    locked(&windows).by_label.get(window.label()).cloned().unwrap_or(Route::Invalid)
+fn boot(window: WebviewWindow, windows: tauri::State<'_, Mutex<Windows>>) -> Boot {
+    locked(&windows).boot(window.label())
 }
 
 fn client() -> LwResult<Client> {
@@ -345,9 +420,13 @@ fn client() -> LwResult<Client> {
     Ok(Client::starting_with(endpoint, start_controller))
 }
 
-/// Start `lockwell.exe controller` from the folder of the desktop app.
+/// Start `lockwell controller` (`lockwell.exe` on Windows) from the folder of the desktop app.
 fn start_controller() -> LwResult<()> {
-    start_controller_beside(Some("lockwell.exe"))
+    start_controller_beside(Some(if cfg!(windows) {
+        "lockwell.exe"
+    } else {
+        "lockwell"
+    }))
 }
 
 async fn forward(client: &Client, request: Command, events: &mut impl FnMut(Event)) -> Result<Reply, ErrorReply> {
@@ -377,6 +456,10 @@ async fn pause(duration: Duration) {
     let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration)).await;
 }
 
+/// Header of an `openProtectedItem` request with a password. `remember` asks to keep the
+/// password sealed for Touch ID once the unlock works (macOS, with the setting on).
+const TOUCH_ID_HEADER: &str = "Lockwell-Touch-Id";
+
 /// Forward 1 command from a window to the controller. The body is the command as raw JSON
 /// bytes, and the `Lockwell-Events` header names the channel for its progress events.
 #[tauri::command]
@@ -388,7 +471,25 @@ async fn controller(window: WebviewWindow, request: tauri::ipc::Request<'_>) -> 
         .and_then(|value| value.to_str().ok())
         .and_then(|value| JavaScriptChannelId::from_str(value).ok())
         .map(|id| id.channel_on(window.as_ref().clone()));
+    let remember = request.headers().get(TOUCH_ID_HEADER).and_then(|value| value.to_str().ok()) == Some("remember");
     check_allowed(&command)?;
+    send(&window, command, remember, &mut |event| {
+        if let Some(events) = &events {
+            let _ = events.send(event);
+        }
+    })
+    .await
+}
+
+/// Send 1 checked command for `window`: wait out the delay after wrong passwords, keep the
+/// window busy, then ask the controller. On macOS, Touch ID seals follow what the command
+/// did ([`TouchIdFollowUp`]).
+async fn send(
+    window: &WebviewWindow,
+    command: Command,
+    remember: bool,
+    events: &mut impl FnMut(Event),
+) -> Result<Reply, ErrorReply> {
     let app = window.app_handle();
     let label = window.label();
     let target = password_target(&command);
@@ -407,22 +508,361 @@ async fn controller(window: WebviewWindow, request: tauri::ipc::Request<'_>) -> 
     } else {
         None
     };
-    let result = forward(&client()?, command, &mut |event| {
-        if let Some(events) = &events {
-            let _ = events.send(event);
-        }
-    })
-    .await;
+    let client = client()?;
+    #[cfg(target_os = "macos")]
+    let follow_up = TouchIdFollowUp::before(&client, &command, remember).await;
+    #[cfg(not(target_os = "macos"))]
+    let _ = remember;
+    let result = forward(&client, command, events).await;
     if let Some(launcher) = &target {
         locked(&app.state::<Mutex<PasswordDelays>>()).record(launcher, &result, Instant::now());
     }
+    #[cfg(target_os = "macos")]
+    follow_up.after(&result).await;
     result
+}
+
+/// Where macFUSE stands on this Mac. Nothing elsewhere: the commands below refuse.
+#[cfg(target_os = "macos")]
+type MacFuseStatus = macfuse::Status;
+#[cfg(not(target_os = "macos"))]
+#[derive(Serialize)]
+struct MacFuseStatus {}
+
+/// macFUSE on this Mac, for the guided setup.
+#[tauri::command]
+async fn macfuse_status() -> Result<MacFuseStatus, ErrorReply> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(macfuse::status)
+            .await
+            .map_err(|_| ErrorReply::from(LwError::internal("checking macFUSE stopped")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(LwError::new(ErrorCode::DependencyMissing, "macFUSE is only for Macs").into())
+    }
+}
+
+/// Download, check and install the pinned macFUSE release, after the user asked for it in
+/// the dialog. macOS asks for an administrator's password (ADR-008: never silent).
+#[tauri::command]
+async fn install_macfuse(window: WebviewWindow) -> Result<(), ErrorReply> {
+    #[cfg(target_os = "macos")]
+    {
+        let _busy = BusyWindow::start(window.app_handle(), window.label())?;
+        let dirs = AppDirs::resolve()?;
+        tauri::async_runtime::spawn_blocking(move || macfuse::install(&dirs))
+            .await
+            .map_err(|_| ErrorReply::from(LwError::internal("installing macFUSE stopped")))?
+            .map_err(ErrorReply::from)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Err(LwError::new(ErrorCode::DependencyMissing, "macFUSE is only for Macs").into())
+    }
+}
+
+/// System Settings at Login Items & Extensions, where the user turns macFUSE on.
+#[tauri::command]
+async fn open_macfuse_settings() -> Result<(), ErrorReply> {
+    #[cfg(target_os = "macos")]
+    {
+        macfuse::open_settings().map_err(ErrorReply::from)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(LwError::new(ErrorCode::DependencyMissing, "macFUSE is only for Macs").into())
+    }
+}
+
+/// What Touch ID can do here: the app has it (macOS, a fingerprint, a Secure Enclave), the
+/// setting allows it, and the item has a seal.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TouchIdState {
+    available: bool,
+    allowed: bool,
+    enrolled: bool,
+}
+
+/// Touch ID for the item with `package_id`, or for no item (the settings page).
+#[tauri::command]
+async fn touch_id_state(package_id: Option<String>) -> TouchIdState {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(helper) = touch_id::Helper::beside_this_program() else { return TouchIdState::default() };
+        let available = tauri::async_runtime::spawn_blocking(move || helper.available()).await.unwrap_or(false);
+        let setting = match client() {
+            Ok(client) => touch_id_setting(&client).await,
+            Err(_) => TouchIdSetting::Unknown,
+        };
+        let store = AppDirs::resolve().ok().map(|dirs| touch_id::Store::for_dirs(&dirs));
+        let allowed = match &store {
+            Some(store) => follow_touch_id_setting(store, setting),
+            None => setting == TouchIdSetting::On,
+        };
+        let package = package_id.and_then(|id| lockwell_core::PackageId::parse(&id).ok());
+        let enrolled = matches!((&store, &package), (Some(store), Some(package)) if store.enrolled(package));
+        TouchIdState { available, allowed, enrolled }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = package_id;
+        TouchIdState::default()
+    }
+}
+
+/// Unlock `path` with the password Touch ID keeps for it, through the same checks as a typed
+/// password ([`send`]). A cancel, a reset seal or a stored password that no longer works each
+/// come back as an error that says to type the password.
+#[tauri::command]
+async fn unlock_with_touch_id(
+    window: WebviewWindow,
+    path: PathBuf,
+    sync_edit: Option<bool>,
+) -> Result<Reply, ErrorReply> {
+    #[cfg(target_os = "macos")]
+    {
+        use lockwell_controller::protocol::PathArgs;
+        use touch_id::Recall;
+
+        let client = client()?;
+        if !touch_id_allowed(&client).await {
+            return Err(touch_id_error(
+                ErrorCode::InvalidSelection,
+                "Touch ID unlock is turned off in Lockwell's settings",
+            ));
+        }
+        let Reply::Item(item) =
+            forward(&client, Command::InspectItem(PathArgs { path: path.clone() }), &mut |_| {}).await?
+        else {
+            return Err(LwError::internal("the controller didn't describe the item").into());
+        };
+        let Some(helper) = touch_id::Helper::beside_this_program() else {
+            return Err(touch_id_error(ErrorCode::DependencyMissing, "Lockwell's Touch ID helper isn't installed"));
+        };
+        let store = touch_id::Store::for_dirs(&AppDirs::resolve()?);
+        let package = item.package_id;
+        let reason = touch_id_reason(&item.display_name);
+        let recall = tauri::async_runtime::spawn_blocking(move || helper.recall(&store, &package, &reason))
+            .await
+            .map_err(|_| ErrorReply::from(LwError::internal("Touch ID stopped")))??;
+        let password = match recall {
+            Recall::Password(password) => password,
+            Recall::Cancelled => return Err(touch_id_error(ErrorCode::Cancelled, "Touch ID was cancelled")),
+            Recall::Unavailable => {
+                return Err(touch_id_error(ErrorCode::DependencyMissing, "Touch ID isn't available right now"));
+            }
+            Recall::Reset => {
+                return Err(touch_id_error(
+                    ErrorCode::AuthFailedOrKeyMetadataInvalid,
+                    "Touch ID was reset for this item, because the fingerprints on this Mac changed",
+                ));
+            }
+        };
+        let command = Command::OpenProtectedItem(OpenArgs {
+            path,
+            password: Some(password),
+            read_only: false,
+            sync_edit,
+            launch: true,
+        });
+        let result = send(&window, command, false, &mut |_| {}).await;
+        if let Err(error) = &result
+            && error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid
+        {
+            // Changed on another device, for example. The seal is no use any more.
+            let _ = touch_id::Store::for_dirs(&AppDirs::resolve()?).forget(&package);
+            return Err(touch_id_error(error.code, "The password Touch ID kept for this item doesn't work any more"));
+        }
+        result
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, path, sync_edit);
+        Err(LwError::new(ErrorCode::DependencyMissing, "Touch ID unlock needs a Mac").into())
+    }
+}
+
+/// An error about Touch ID. Every one ends the same way: the password still works.
+#[cfg(target_os = "macos")]
+fn touch_id_error(code: ErrorCode, message: &str) -> ErrorReply {
+    let mut reply = ErrorReply::new(code, message);
+    reply.user_action = "Enter the password instead.".to_owned();
+    reply
+}
+
+/// The end of the system's sentence "Lockwell is trying to ...". Control characters become
+/// spaces, so a name can't add lines to the prompt.
+#[cfg(any(target_os = "macos", test))]
+fn touch_id_reason(display_name: &str) -> String {
+    let name: String = display_name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        "unlock an item".to_owned()
+    } else {
+        format!("unlock \u{201c}{name}\u{201d}")
+    }
+}
+
+/// What the controller said about the Touch ID setting.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchIdSetting {
+    On,
+    /// The controller answered that it's off.
+    Off,
+    /// No answer, or not a usable one: a controller that's starting, busy or gone.
+    Unknown,
+}
+
+/// The setting in the controller's answer to `getSettings`.
+#[cfg(any(target_os = "macos", test))]
+fn touch_id_setting_in(answer: &Result<Reply, ErrorReply>) -> TouchIdSetting {
+    match answer {
+        Ok(Reply::Settings(view)) if view.touch_id_unlock => TouchIdSetting::On,
+        Ok(Reply::Settings(_)) => TouchIdSetting::Off,
+        _ => TouchIdSetting::Unknown,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn touch_id_setting(client: &Client) -> TouchIdSetting {
+    touch_id_setting_in(&forward(client, Command::GetSettings {}, &mut |_| {}).await)
+}
+
+/// Whether the setting allows Touch ID. Anything but a clear yes is a no.
+#[cfg(target_os = "macos")]
+async fn touch_id_allowed(client: &Client) -> bool {
+    touch_id_setting(client).await == TouchIdSetting::On
+}
+
+/// Whether Touch ID may be used for this request. A setting turned off somewhere this app
+/// didn't see forgets every seal, so no seal outlives the setting. An unknown answer (a
+/// controller glitch) only says no for now: it never forgets anything.
+#[cfg(target_os = "macos")]
+fn follow_touch_id_setting(store: &touch_id::Store, setting: TouchIdSetting) -> bool {
+    if setting == TouchIdSetting::Off {
+        let _ = store.forget_all();
+    }
+    setting == TouchIdSetting::On
+}
+
+/// What a command does to the Touch ID seals, worked out before it's sent and done once it
+/// worked.
+#[cfg(target_os = "macos")]
+enum TouchIdFollowUp {
+    None,
+    /// Seal this password once the unlock works.
+    Remember(lockwell_core::Secret),
+    /// Seal the new password of a sealed item once the change works.
+    Reseal(lockwell_core::PackageId, lockwell_core::Secret),
+    /// Forget a sealed item's seal once its package is gone.
+    Forget(lockwell_core::PackageId),
+    /// Forget every seal once the setting is off.
+    ForgetAll,
+}
+
+#[cfg(target_os = "macos")]
+impl TouchIdFollowUp {
+    async fn before(client: &Client, command: &Command, remember: bool) -> Self {
+        let store = AppDirs::resolve().ok().map(|dirs| touch_id::Store::for_dirs(&dirs));
+        let sealed_package = |path: PathBuf| async move {
+            use lockwell_controller::protocol::PathArgs;
+            let store = store.as_ref().filter(|store| store.any())?;
+            match forward(client, Command::InspectItem(PathArgs { path }), &mut |_| {}).await {
+                Ok(Reply::Item(item)) if store.enrolled(&item.package_id) => Some(item.package_id),
+                _ => None,
+            }
+        };
+        match command {
+            Command::OpenProtectedItem(OpenArgs { password: Some(password), .. }) if remember => {
+                if touch_id_allowed(client).await {
+                    Self::Remember(password.duplicate())
+                } else {
+                    Self::None
+                }
+            }
+            Command::ChangePassword(args) => match sealed_package(args.path.clone()).await {
+                Some(package) => Self::Reseal(package, args.new.duplicate()),
+                None => Self::None,
+            },
+            Command::RemoveProtection(args) if args.delete_package => {
+                sealed_package(args.path.clone()).await.map_or(Self::None, Self::Forget)
+            }
+            Command::UpdateSettings(update) if update.touch_id_unlock == Some(false) => Self::ForgetAll,
+            _ => Self::None,
+        }
+    }
+
+    async fn after(self, result: &Result<Reply, ErrorReply>) {
+        let Some(store) = AppDirs::resolve().ok().map(|dirs| touch_id::Store::for_dirs(&dirs)) else { return };
+        match (self, result) {
+            (Self::Remember(password), Ok(Reply::Unlocked { session })) => {
+                let package = session.package_id;
+                let name = session.display_name.clone();
+                let sealed =
+                    tauri::async_runtime::spawn_blocking(move || match touch_id::Helper::beside_this_program() {
+                        Some(helper) => helper.remember(&store, &package, &password),
+                        None => Err(LwError::new(
+                            ErrorCode::DependencyMissing,
+                            "Lockwell's Touch ID helper isn't installed",
+                        )),
+                    })
+                    .await;
+                let failure = match sealed {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.message),
+                    Err(_) => Some("the helper stopped".to_owned()),
+                };
+                if let Some(detail) = failure {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        rfd::MessageDialog::new()
+                            .set_title(LOCKED_TITLE)
+                            .set_description(format!(
+                                "{name} is unlocked, but Touch ID couldn't be set up for it ({detail}). Lockwell asks for its password next time."
+                            ))
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .set_level(rfd::MessageLevel::Warning)
+                            .show();
+                    })
+                    .await;
+                }
+            }
+            (Self::Reseal(package, password), Ok(Reply::PasswordChanged(_))) => {
+                let resealed = tauri::async_runtime::spawn_blocking(move || {
+                    let outcome = match touch_id::Helper::beside_this_program() {
+                        Some(helper) => helper.remember(&store, &package, &password),
+                        None => Err(LwError::internal("no Touch ID helper")),
+                    };
+                    // A seal of the old password is no use: forget it if the new one can't be sealed.
+                    if outcome.is_err() {
+                        let _ = store.forget(&package);
+                    }
+                })
+                .await;
+                let _ = resealed;
+            }
+            (Self::Forget(package), Ok(_)) => {
+                let _ = store.forget(&package);
+            }
+            (Self::ForgetAll, Ok(_)) => {
+                let _ = store.forget_all();
+            }
+            _ => {}
+        }
+    }
 }
 
 #[tauri::command]
 async fn open_dialog(app: AppHandle, action: String, path: PathBuf) -> Result<(), ErrorReply> {
-    show(&app, Route::from_path(&action, path))
-        .map_err(|_| ErrorReply::from(LwError::internal("couldn't open the Lockwell dialog")))
+    // Building the route can read folders on a share (long names), so not on the async runtime.
+    let route = tauri::async_runtime::spawn_blocking(move || Route::from_path(&action, path))
+        .await
+        .map_err(|_| ErrorReply::from(LwError::internal("couldn't open the Lockwell dialog")))?;
+    show(&app, route).map_err(|_| ErrorReply::from(LwError::internal("couldn't open the Lockwell dialog")))
 }
 
 #[tauri::command]
@@ -524,6 +964,136 @@ async fn diagnostics() -> Result<Diagnostics, ErrorReply> {
     .map_err(|_| ErrorReply::from(LwError::internal("dependency check stopped")))?
 }
 
+/// Documents macOS asks this app to open, for example on a double-click in Finder. They
+/// arrive as an event, not as arguments, and on a cold launch they can arrive before the app
+/// is ready to show windows (plan section 9.2).
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct OpenedDocuments {
+    /// `setup` has run, so windows can be shown.
+    ready: bool,
+    /// Requests that came before that.
+    pending: Vec<(Route, Origin)>,
+    /// At least 1 request came, so a launch to open a document doesn't show the main window too.
+    any: bool,
+}
+
+/// How long a launch without arguments waits for Finder's open request before it shows the
+/// main window. Finder sends it right after the launch.
+#[cfg(target_os = "macos")]
+const OPEN_REQUEST_WAIT: Duration = Duration::from_millis(500);
+
+/// The window for each URL macOS asks this app to open: a document's prompt (Finder, or
+/// `open`), or a request from the Finder extension ([`finder_request_route`]), which any
+/// program can send too. Anything else is an invalid request.
+#[cfg(any(target_os = "macos", test))]
+fn opened_routes(urls: &[tauri::Url]) -> Vec<(Route, Origin)> {
+    urls.iter()
+        .map(|url| match url.to_file_path() {
+            Ok(path) if url.scheme() == "file" => (Route::from_path("open", path), Origin::App),
+            _ => (finder_request_route(url), Origin::Url),
+        })
+        .collect()
+}
+
+/// A request from Lockwell's Finder extension, `lockwell://<verb>?path=<absolute path>`
+/// (`native/macos-finder/LockwellMenu.swift`), as the same route the verb and path would give
+/// as arguments. Only the extension's verbs, exactly 1 `path` and nothing else in the URL:
+/// any other program, a web page included, can open such a URL too. Every route opens a
+/// dialog, and only Lock now acts without a password, as it does from Explorer.
+#[cfg(any(target_os = "macos", test))]
+fn finder_request_route(url: &tauri::Url) -> Route {
+    use lockwell_platform::assoc::{FINDER_VERBS, MACOS_URL_SCHEME};
+    let plain = url.scheme() == MACOS_URL_SCHEME
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/");
+    let Some(verb) = url.host_str().filter(|verb| plain && FINDER_VERBS.contains(verb)) else {
+        return Route::Invalid;
+    };
+    let pairs: Vec<_> = url.query_pairs().collect();
+    match pairs.as_slice() {
+        [(key, path)] if key == "path" => Route::from_path(verb, PathBuf::from(path.as_ref())),
+        _ => Route::Invalid,
+    }
+}
+
+/// `setup` on macOS: show the requests that came early. A launch without arguments shows the
+/// main window, unless Finder asks to open a document within [`OPEN_REQUEST_WAIT`].
+#[cfg(target_os = "macos")]
+fn setup_opened_documents(app: &AppHandle, route: Route) -> tauri::Result<()> {
+    let (pending, any) = {
+        let documents = app.state::<Mutex<OpenedDocuments>>();
+        let mut documents = locked(&documents);
+        documents.ready = true;
+        (std::mem::take(&mut documents.pending), documents.any)
+    };
+    for (early, origin) in pending {
+        show_from(app, early, origin)?;
+    }
+    if route != Route::Manage {
+        return show(app, route);
+    }
+    if !any {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(OPEN_REQUEST_WAIT);
+            if !locked(&app.state::<Mutex<OpenedDocuments>>()).any {
+                let _ = show(&app, Route::Manage);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// `RunEvent::Opened` on macOS: show each document's prompt now, or keep it for `setup`.
+#[cfg(target_os = "macos")]
+fn documents_opened(app: &AppHandle, urls: &[tauri::Url]) {
+    let routes = opened_routes(urls);
+    {
+        let documents = app.state::<Mutex<OpenedDocuments>>();
+        let mut documents = locked(&documents);
+        documents.any = true;
+        if !documents.ready {
+            documents.pending.extend(routes);
+            return;
+        }
+    }
+    for (route, origin) in routes {
+        let _ = show_from(app, route, origin);
+    }
+}
+
+/// The window a later launch asks for, handed over by [`single_instance`].
+#[cfg(target_os = "macos")]
+fn launch_route(launch: &single_instance::Launch) -> Route {
+    match &launch.args {
+        Some(args) => Route::from_args(args, &launch.cwd),
+        None => Route::Invalid,
+    }
+}
+
+/// macOS: become the app's first launch, or hand this launch to the running app. `None`
+/// when it was handed over, so this process ends.
+#[cfg(target_os = "macos")]
+fn single_instance_start() -> Option<Option<lockwell_controller::transport::Listener>> {
+    let endpoint = match AppDirs::resolve().and_then(|dirs| single_instance::endpoint(&dirs)) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            eprintln!("Lockwell runs without the single-instance check: {error}");
+            return Some(None);
+        }
+    };
+    let launch = single_instance::Launch::this();
+    match tauri::async_runtime::block_on(single_instance::start(&endpoint, &launch)) {
+        single_instance::Start::First(listener) => Some(Some(listener)),
+        single_instance::Start::HandedOver => None,
+        single_instance::Start::Alone => Some(None),
+    }
+}
+
 pub fn run() {
     // Plan section 4.4: no elevated controller. The desktop app starts the controller, which
     // would inherit the administrator rights, so it stops here with a message instead.
@@ -536,20 +1106,43 @@ pub fn run() {
             .show();
         return;
     }
-    let result = tauri::Builder::default()
-        .manage(Mutex::new(Windows::default()))
-        .manage(Mutex::new(PasswordDelays::default()))
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+    // macOS: a later launch hands its request to the first one and ends here.
+    #[cfg(target_os = "macos")]
+    let Some(first_launch) = single_instance_start() else {
+        return;
+    };
+    let builder =
+        tauri::Builder::default().manage(Mutex::new(Windows::default())).manage(Mutex::new(PasswordDelays::default()));
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(Mutex::new(OpenedDocuments::default()));
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+        let app = app.clone();
+        // The route reads the folders on the way (long names), so not on the caller's thread.
+        tauri::async_runtime::spawn_blocking(move || {
             let route = Route::from_args(args.get(1..).unwrap_or_default(), Path::new(&cwd));
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = show(&app, route);
-            });
-        }))
-        .setup(|app| {
+            let _ = show(&app, route);
+        });
+    }));
+    let result = builder
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            if let Some(listener) = first_launch {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(single_instance::serve(listener, move |launch| {
+                    let route = launch_route(&launch);
+                    let app = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = show(&app, route);
+                    });
+                }));
+            }
             let args: Result<Vec<_>, _> = std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect();
             let cwd = std::env::current_dir()?;
             let route = args.map_or(Route::Invalid, |args| Route::from_args(&args, &cwd));
+            #[cfg(target_os = "macos")]
+            setup_opened_documents(app.handle(), route)?;
+            #[cfg(not(target_os = "macos"))]
             show(app.handle(), route)?;
             Ok(())
         })
@@ -569,12 +1162,29 @@ pub fn run() {
             choose_folder,
             choose_file,
             diagnostics,
-            show_locked
+            show_locked,
+            touch_id_state,
+            unlock_with_touch_id,
+            macfuse_status,
+            install_macfuse,
+            open_macfuse_settings
         ])
-        .run(tauri::generate_context!());
-    if let Err(error) = result {
-        eprintln!("Lockwell desktop failed to start: {error}");
-    }
+        .build(tauri::generate_context!());
+    let app = match result {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("Lockwell desktop failed to start: {error}");
+            return;
+        }
+    };
+    app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = event {
+            documents_opened(app, &urls);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app, event);
+    });
 }
 
 #[cfg(test)]
@@ -599,6 +1209,29 @@ mod tests {
         Secret::from_string("synthetic desktop test password".into())
     }
 
+    /// An absolute folder for fixture paths on this platform. Nothing is created there.
+    fn fixtures() -> PathBuf {
+        PathBuf::from(if cfg!(windows) {
+            r"C:\Fixtures"
+        } else {
+            "/Fixtures"
+        })
+    }
+
+    /// `name` in [`fixtures`], as an argument.
+    fn fixture(name: &str) -> String {
+        fixtures().join(name).to_string_lossy().into_owned()
+    }
+
+    fn finder_url(verb: &str, path: &str) -> tauri::Url {
+        let mut url = tauri::Url::parse(&format!("lockwell://{verb}")).unwrap();
+        url.query_pairs_mut().append_pair("path", path);
+        url
+    }
+
+    /// Windows and macOS (by default) ignore case in names. Linux doesn't.
+    const NAMES_IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
     fn open_with_password(path: &str) -> Command {
         Command::OpenProtectedItem(OpenArgs {
             path: path.into(),
@@ -611,11 +1244,13 @@ mod tests {
 
     #[test]
     fn same_item_focuses_existing_prompt_and_paths_stay_data() {
-        let cwd = Path::new(r"C:\Fixtures");
+        let cwd = &fixtures();
         let raw = Route::from_args(&["A & B.LWFOLDER".into()], cwd);
-        let verb = Route::from_args(&["open".into(), r"c:\fixtures\a & b.lwfolder".into()], cwd);
+        let verb = Route::from_args(&["open".into(), fixture("A & B.LWFOLDER")], cwd);
         assert!(matches!(raw, Route::Open(_)));
         assert_eq!(raw.key(), verb.key());
+        let lower = Route::from_args(&["open".into(), fixture("a & b.lwfolder")], cwd);
+        assert_eq!(raw.key() == lower.key(), NAMES_IGNORE_CASE);
         assert_eq!(Route::from_args(&["unknown".into(), "A.lwfolder".into()], cwd), Route::Invalid);
         assert_eq!(Route::from_args(&["A.txt".into()], cwd), Route::Invalid);
         assert_eq!(Route::from_args(&["lock".into(), "A".into()], cwd), Route::Invalid);
@@ -623,10 +1258,13 @@ mod tests {
 
     #[test]
     fn protected_files_have_every_route_a_folder_has() {
-        let cwd = Path::new(r"C:\Fixtures");
-        let launcher = PathBuf::from(r"C:\Fixtures\Tax return.pdf.lwfile");
+        let cwd = &fixtures();
+        let launcher = cwd.join("Tax return.pdf.lwfile");
         assert_eq!(Route::from_args(&["Tax return.pdf.lwfile".into()], cwd), Route::Open(launcher.clone()));
-        assert_eq!(Route::from_args(&["TAX RETURN.PDF.LWFILE".into()], cwd).key(), Route::Open(launcher.clone()).key());
+        assert_eq!(
+            Route::from_args(&["TAX RETURN.PDF.LWFILE".into()], cwd).key() == Route::Open(launcher.clone()).key(),
+            NAMES_IGNORE_CASE
+        );
         for (verb, route) in [
             ("open", Route::Open(launcher.clone())),
             ("lock", Route::Lock(launcher.clone())),
@@ -636,7 +1274,7 @@ mod tests {
             assert_eq!(Route::from_args(&[verb.into(), launcher.to_string_lossy().into_owned()], cwd), route, "{verb}");
         }
         // Explorer's "Lock file..." sends the file itself. The controller checks what it is.
-        let file = PathBuf::from(r"C:\Fixtures\Tax return.pdf");
+        let file = cwd.join("Tax return.pdf");
         assert_eq!(
             Route::from_args(&["protect-file".into(), "Tax return.pdf".into()], cwd),
             Route::ProtectFile(file.clone())
@@ -651,6 +1289,7 @@ mod tests {
 
     #[test]
     fn every_spelling_of_1_item_gets_the_same_key_per_action() {
+        #[cfg(windows)]
         let spellings = [
             r"C:\Fixtures\Finance.lwfolder",
             r"c:\fixtures\FINANCE.LWFOLDER",
@@ -658,14 +1297,37 @@ mod tests {
             r"C:\Fixtures\Sub\..\Finance.lwfolder",
             r"\\?\C:\Fixtures\Finance.lwfolder",
         ];
+        #[cfg(target_os = "macos")]
+        let spellings = [
+            "/Fixtures/Finance.lwfolder",
+            "/fixtures/FINANCE.LWFOLDER",
+            "/Fixtures//Finance.lwfolder",
+            "/Fixtures/./Finance.lwfolder",
+        ];
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let spellings = ["/Fixtures/Finance.lwfolder", "/Fixtures//Finance.lwfolder", "/Fixtures/./Finance.lwfolder"];
         for action in ["open", "lock", "change-password", "restore", "protect-folder", "protect-file"] {
             let keys: HashSet<String> =
                 spellings.iter().map(|path| Route::from_path(action, PathBuf::from(path)).key()).collect();
             assert_eq!(keys.len(), 1, "{action}: {keys:?}");
         }
-        assert_eq!(item_key(Path::new(r"\\?\UNC\Server\Share\A.lwfolder")), r"\\server\share\a.lwfolder");
-        assert_eq!(item_key(Path::new(r"\\Server\Share\A.lwfolder")), r"\\server\share\a.lwfolder");
-        let path = PathBuf::from(r"C:\Fixtures\Finance.lwfolder");
+        #[cfg(windows)]
+        {
+            assert_eq!(item_key(Path::new(r"\\?\UNC\Server\Share\A.lwfolder")), r"\\server\share\a.lwfolder");
+            assert_eq!(item_key(Path::new(r"\\Server\Share\A.lwfolder")), r"\\server\share\a.lwfolder");
+        }
+        // `..` is never resolved on Unix: through a link it can lead somewhere else.
+        #[cfg(unix)]
+        assert_ne!(
+            item_key(Path::new("/Fixtures/Sub/../Finance.lwfolder")),
+            item_key(Path::new("/Fixtures/Finance.lwfolder"))
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_ne!(
+            item_key(Path::new("/Fixtures/finance.lwfolder")),
+            item_key(Path::new("/Fixtures/Finance.lwfolder"))
+        );
+        let path = fixtures().join("Finance.lwfolder");
         let keys: HashSet<String> = [
             Route::Open(path.clone()),
             Route::Lock(path.clone()),
@@ -680,44 +1342,186 @@ mod tests {
         assert_eq!(keys.len(), 6, "each action has its own window");
     }
 
+    /// The page URL as each platform's webview reports it, parsed the way Tauri hands it to
+    /// the navigation check. On macOS and Linux a missing form left every window blank.
+    #[test]
+    fn windows_open_the_app_page_on_every_platform_and_nothing_else() {
+        for page in ["http://tauri.localhost/", "tauri://localhost", "tauri://localhost/index.html"] {
+            let url = tauri::Url::parse(page).unwrap();
+            assert!(is_app_page(url.as_str()), "{page} is reported as {url}");
+        }
+        for other in [
+            "https://example.com/",
+            "tauri://localhost.example.com",
+            "tauri://localhost/other.html",
+            "tauri://localhost?x=1",
+            "file:///index.html",
+            "http://tauri.localhost/index.html#x",
+        ] {
+            let url = tauri::Url::parse(other).unwrap();
+            assert!(!is_app_page(url.as_str()), "{other}");
+        }
+    }
+
+    /// The URLs the Finder extension sends (the same as in `native/macos-finder/tests/main.swift`)
+    /// give the routes the verb and path give as arguments. Anything else is invalid.
+    #[test]
+    fn finder_requests_become_the_same_routes_as_arguments() {
+        let folder = fixture("Tax + receipts & more =#e\u{301}.lwfolder");
+        let protected_file = fixture("b.lwfile");
+        let plain_folder = fixture("Finance");
+        let plain_file = fixture("b.pdf");
+        for (verb, path, expected) in [
+            ("lock", &folder, Route::Lock(PathBuf::from(&folder))),
+            ("protect-folder", &plain_folder, Route::Protect(PathBuf::from(&plain_folder))),
+            ("protect-file", &plain_file, Route::ProtectFile(PathBuf::from(&plain_file))),
+            ("open", &protected_file, Route::Open(PathBuf::from(&protected_file))),
+            ("change-password", &protected_file, Route::ChangePassword(PathBuf::from(&protected_file))),
+            ("restore", &folder, Route::Restore(PathBuf::from(&folder))),
+        ] {
+            assert_eq!(finder_request_route(&finder_url(verb, path)), expected, "{verb}");
+        }
+        assert_eq!(finder_request_route(&finder_url("open", &plain_file)), Route::Invalid);
+
+        let lock = finder_url("lock", &folder);
+        let query = lock.query().unwrap();
+        let encoded_path = query.strip_prefix("path=").unwrap();
+        for invalid in [
+            format!("lockwell://auto-lock?{query}"),
+            format!("lockwell://lock-warning?{query}"),
+            format!("lockwell://reminder?{query}"),
+            "lockwell://lock?path=relative.lwfolder".into(),
+            format!("{lock}&{query}"),
+            format!("{lock}&x=1"),
+            format!("lockwell://lock?file={encoded_path}"),
+            "lockwell://lock".into(),
+            format!("lockwell://lock/extra?{query}"),
+            format!("{lock}#x"),
+            format!("lockwell://user@lock?{query}"),
+            format!("lockwell://lock:8080?{query}"),
+            format!("other://lock?{query}"),
+            format!("https://lock/?{query}"),
+        ] {
+            assert_eq!(finder_request_route(&tauri::Url::parse(&invalid).unwrap()), Route::Invalid, "{invalid}");
+        }
+    }
+
     #[test]
     fn lock_gets_its_own_window_next_to_another_dialog_for_the_item() {
         let mut windows = Windows::default();
-        let item = PathBuf::from(r"C:\Fixtures\Finance.lwfolder");
+        let item = fixtures().join("Finance.lwfolder");
         let alive = |_: &str| true;
-        let Placement::New(change) = windows.place(&Route::ChangePassword(item.clone()), alive) else {
+        let Placement::New(change) = windows.place(&Route::ChangePassword(item.clone()), Origin::App, alive) else {
             panic!("first dialog");
         };
         windows.opened(&change, true);
-        let Placement::New(lock) = windows.place(&Route::Lock(item.clone()), alive) else {
+        let Placement::New(lock) = windows.place(&Route::Lock(item.clone()), Origin::App, alive) else {
             panic!("Lock must not be swallowed by the Change password dialog");
         };
         windows.opened(&lock, true);
         assert_ne!(change, lock);
-        // A repeated request for the same action focuses its window.
+        // A repeated request for the same action focuses its window, in any spelling the
+        // platform treats as the same name.
+        let respelled = if NAMES_IGNORE_CASE {
+            fixture("FINANCE.lwfolder")
+        } else {
+            fixture("Finance.lwfolder")
+        };
         assert_eq!(
-            windows.place(&Route::Lock(PathBuf::from(r"c:\FIXTURES\finance.lwfolder")), alive),
+            windows.place(&Route::Lock(PathBuf::from(respelled)), Origin::App, alive),
             Placement::Existing(lock.clone())
         );
         assert_eq!(windows.window_for(&Route::ChangePassword(item.clone())), Some(change.clone()));
         // A closed window is forgotten, so the next request opens a new one.
-        let Placement::New(again) = windows.place(&Route::Lock(item), |label| label != lock) else {
+        let Placement::New(again) = windows.place(&Route::Lock(item), Origin::App, |label| label != lock) else {
             panic!("the closed Lock window must be replaced");
         };
         assert_ne!(again, lock);
         assert_eq!(windows.window_for(&Route::Manage), None);
-        assert_eq!(windows.place(&Route::Manage, alive), Placement::New("main".into()));
-        assert_eq!(windows.place(&Route::Manage, alive), Placement::Existing("main".into()), "still opening");
+        assert_eq!(windows.place(&Route::Manage, Origin::App, alive), Placement::New("main".into()));
+        assert_eq!(
+            windows.place(&Route::Manage, Origin::App, alive),
+            Placement::Existing("main".into()),
+            "still opening"
+        );
+    }
+
+    /// Any program, or a web page once the browser asked, can open a `lockwell://` URL. The
+    /// window it opens never asks for Touch ID by itself (threat model T23). Finder's own
+    /// requests and the app's windows still do.
+    #[test]
+    fn only_a_window_a_lockwell_url_opened_is_marked_as_such() {
+        let path = fixture("Finance.lwfolder");
+        let item = PathBuf::from(&path);
+        let urls = [tauri::Url::from_file_path(&item).unwrap(), finder_url("open", &path)];
+        assert_eq!(
+            opened_routes(&urls),
+            vec![(Route::Open(item.clone()), Origin::App), (Route::Open(item.clone()), Origin::Url)]
+        );
+        let mut windows = Windows::default();
+        let alive = |_: &str| true;
+        let Placement::New(by_url) = windows.place(&Route::Open(item.clone()), Origin::Url, alive) else {
+            panic!("a new window")
+        };
+        windows.opened(&by_url, true);
+        assert_eq!(windows.boot(&by_url), Boot { route: Route::Open(item.clone()), from_url: true });
+        // The same request from Finder only focuses that window, which still waits for a click.
+        assert_eq!(windows.place(&Route::Open(item.clone()), Origin::App, alive), Placement::Existing(by_url.clone()));
+        assert!(windows.boot(&by_url).from_url);
+        let Placement::New(by_app) = windows.place(&Route::Lock(item.clone()), Origin::App, alive) else {
+            panic!("a new window")
+        };
+        assert_eq!(windows.boot(&by_app), Boot { route: Route::Lock(item.clone()), from_url: false });
+        // A window that's gone is forgotten with its origin.
+        let Placement::New(again) = windows.place(&Route::Open(item.clone()), Origin::App, |label| label != by_url)
+        else {
+            panic!("a new window")
+        };
+        assert!(!windows.boot(&again).from_url);
+        assert!(!windows.from_url.contains(&by_url));
+        assert_eq!(windows.boot("unknown"), Boot { route: Route::Invalid, from_url: false });
+    }
+
+    /// The page reads `action`, `path` and `fromUrl` from 1 object.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn boot_tells_the_page_the_route_and_its_origin() {
+        let boot = Boot { route: Route::Open(PathBuf::from("/a/b.lwfolder")), from_url: true };
+        assert_eq!(
+            serde_json::to_value(&boot).unwrap(),
+            serde_json::json!({ "action": "open", "path": "/a/b.lwfolder", "fromUrl": true })
+        );
+        let boot = Boot { route: Route::Manage, from_url: false };
+        assert_eq!(serde_json::to_value(&boot).unwrap(), serde_json::json!({ "action": "manage", "fromUrl": false }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_later_launch_gets_the_route_its_arguments_give() {
+        let launch = |args: Option<&[&str]>| single_instance::Launch {
+            cwd: PathBuf::from("/Users/sam"),
+            args: args.map(|args| args.iter().map(|arg| (*arg).to_owned()).collect()),
+        };
+        assert_eq!(
+            launch_route(&launch(Some(&["auto-lock", "Finance.lwfolder"]))),
+            Route::AutoLock(PathBuf::from("/Users/sam/Finance.lwfolder"))
+        );
+        assert_eq!(
+            launch_route(&launch(Some(&["lock-warning", "Finance.lwfolder"]))),
+            Route::LockWarning(PathBuf::from("/Users/sam/Finance.lwfolder"))
+        );
+        assert_eq!(launch_route(&launch(Some(&[]))), Route::Manage);
+        assert_eq!(launch_route(&launch(None)), Route::Invalid, "arguments that weren't text");
     }
 
     #[test]
     fn a_window_that_failed_to_open_is_forgotten() {
         let mut windows = Windows::default();
         let route = Route::Recovery;
-        let Placement::New(label) = windows.place(&route, |_| false) else { panic!("new window") };
+        let Placement::New(label) = windows.place(&route, Origin::App, |_| false) else { panic!("new window") };
         windows.opened(&label, false);
         assert_eq!(windows.window_for(&route), None);
-        assert!(matches!(windows.place(&route, |_| false), Placement::New(_)));
+        assert!(matches!(windows.place(&route, Origin::App, |_| false), Placement::New(_)));
     }
 
     #[test]
@@ -773,6 +1577,10 @@ mod tests {
             Command::InspectItem(PathArgs { path: path() }),
             Command::ListKnownItems {},
             Command::GetSettings {},
+            Command::ListLockNotices {},
+            Command::DismissLockNotice(lockwell_controller::protocol::DismissLockNoticeArgs {
+                package_id: lockwell_core::PackageId::new_random(),
+            }),
             open_with_password(r"C:\Fixtures\Finance.lwfolder"),
             open_with_password(r"C:\Fixtures\Tax return.pdf.lwfile"),
             Command::PreflightProtectFile(PathArgs { path: PathBuf::from(r"C:\Fixtures\Tax return.pdf") }),
@@ -826,15 +1634,20 @@ mod tests {
         delays.record(&launcher, &Err(ErrorReply::new(ErrorCode::NetworkUnavailable, "share gone")), start);
         assert_eq!(delays.wait_before(&launcher, start), Duration::from_secs(4));
         // A success resets it.
-        delays.record(&launcher, &Ok(Reply::Locked { session_id: SessionId::new_random() }), start);
+        delays.record(&launcher, &Ok(Reply::Locked { session_id: SessionId::new_random(), failed_writes: 0 }), start);
         assert_eq!(delays.wait_before(&launcher, start), Duration::ZERO);
     }
 
     #[test]
     fn the_delay_counts_per_launcher_for_every_password_command() {
         let spelled = |path: &str| password_target(&open_with_password(path));
+        #[cfg(windows)]
         assert_eq!(spelled(r"C:\Fixtures\Finance.lwfolder"), spelled(r"c:/fixtures/FINANCE.lwfolder"));
-        let path = || PathBuf::from(r"C:\Fixtures\Finance.lwfolder");
+        #[cfg(target_os = "macos")]
+        assert_eq!(spelled("/Fixtures/Finance.lwfolder"), spelled("/fixtures//FINANCE.lwfolder"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(spelled("/Fixtures/Finance.lwfolder"), spelled("/Fixtures//Finance.lwfolder"));
+        let path = || fixtures().join("Finance.lwfolder");
         let change = Command::ChangePassword(ChangePasswordArgs {
             path: path(),
             old: secret(),
@@ -849,8 +1662,8 @@ mod tests {
             delete_package: false,
             acknowledged_plaintext: true,
         });
-        assert_eq!(password_target(&change), spelled(r"C:\Fixtures\Finance.lwfolder"));
-        assert_eq!(password_target(&restore), spelled(r"C:\Fixtures\Finance.lwfolder"));
+        assert_eq!(password_target(&change), spelled(&fixture("Finance.lwfolder")));
+        assert_eq!(password_target(&restore), spelled(&fixture("Finance.lwfolder")));
         assert_eq!(
             password_target(&Command::OpenProtectedItem(OpenArgs {
                 path: path(),
@@ -872,7 +1685,7 @@ mod tests {
 
     #[test]
     fn the_capability_allows_exactly_the_app_commands() {
-        const COMMANDS: [&str; 9] = [
+        const COMMANDS: [&str; 14] = [
             "boot",
             "controller",
             "open_dialog",
@@ -882,6 +1695,11 @@ mod tests {
             "choose_file",
             "diagnostics",
             "show_locked",
+            "touch_id_state",
+            "unlock_with_touch_id",
+            "macfuse_status",
+            "install_macfuse",
+            "open_macfuse_settings",
         ];
         let build = include_str!("../build.rs");
         let capability = include_str!("../capabilities/desktop.json");
@@ -899,6 +1717,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_clear_answer_says_whether_touch_id_is_on() {
+        use lockwell_controller::protocol::SettingsView;
+        let settings = |on| Ok(Reply::Settings(SettingsView { touch_id_unlock: on, ..SettingsView::default() }));
+        assert_eq!(touch_id_setting_in(&settings(true)), TouchIdSetting::On);
+        assert_eq!(touch_id_setting_in(&settings(false)), TouchIdSetting::Off);
+        for unknown in [
+            Err(ErrorReply::new(ErrorCode::ItemBusy, "the controller is busy")),
+            Err(ErrorReply::new(ErrorCode::DependencyMissing, "the Lockwell controller isn't running")),
+            Ok(Reply::ShuttingDown {}),
+        ] {
+            assert_eq!(touch_id_setting_in(&unknown), TouchIdSetting::Unknown, "{unknown:?}");
+        }
+    }
+
+    /// A passing controller glitch used to forget every seal: only a clear "off" does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seals_are_forgotten_only_when_the_controller_says_the_setting_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under_base(tmp.path()).unwrap();
+        let store = touch_id::Store::for_dirs(&dirs);
+        let package = lockwell_core::PackageId::new_random();
+        let seal = dirs.data_dir.join("touch-id").join(format!("{}.json", package.to_canonical()));
+        std::fs::create_dir_all(seal.parent().unwrap()).unwrap();
+        std::fs::write(&seal, b"{}").unwrap();
+        assert!(store.enrolled(&package));
+        assert!(!follow_touch_id_setting(&store, TouchIdSetting::Unknown), "not allowed for now");
+        assert!(store.enrolled(&package), "an unknown answer forgets nothing");
+        assert!(follow_touch_id_setting(&store, TouchIdSetting::On));
+        assert!(store.enrolled(&package));
+        assert!(!follow_touch_id_setting(&store, TouchIdSetting::Off));
+        assert!(!store.enrolled(&package), "a clear off forgets every seal");
+    }
+
+    /// The system prompt reads "Lockwell is trying to unlock “Finance”."
+    #[test]
+    fn the_touch_id_prompt_names_the_item_on_1_line() {
+        assert_eq!(touch_id_reason("Finance"), "unlock \u{201c}Finance\u{201d}");
+        assert_eq!(touch_id_reason("Tax\r\n2026"), "unlock \u{201c}Tax  2026\u{201d}");
+        assert_eq!(touch_id_reason(" \t "), "unlock an item");
+    }
+
+    #[test]
     fn the_locked_message_names_the_item() {
         assert_eq!(LOCKED_TITLE, "Lockwell");
         assert_eq!(locked_message("Finance"), "Finance is locked.");
@@ -906,6 +1767,15 @@ mod tests {
         assert_eq!(locked_message("Tax 2026 & receipts"), "Tax 2026 & receipts is locked.");
         assert_eq!(locked_message("Line\r\nbreak"), "Line  break is locked.");
         assert_eq!(locked_message("  \t "), "The item is locked.");
+    }
+
+    /// A temp folder whose socket path fits: on Unix a socket path has at most 103 bytes, and
+    /// the macOS temp folder leaves too little room for the endpoint's 32-character suffix.
+    fn ipc_tempdir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        return tempfile::Builder::new().prefix("lw").tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        return tempfile::tempdir().unwrap();
     }
 
     fn endpoint(temp: &Path) -> Endpoint {
@@ -916,7 +1786,7 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_forwards_password_free_open_and_preserves_dependency_error() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = ipc_tempdir();
         let endpoint = endpoint(temp.path());
         let mut listener = Listener::bind(&endpoint).unwrap();
         let backend = tokio::spawn(async move {
@@ -1036,7 +1906,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn progress_events_reach_the_window_in_order_before_the_reply() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = ipc_tempdir();
         let endpoint = endpoint(temp.path());
         let backend = Arc::new(ProgressBackend { operations: OperationRegistry::new() });
         let catalogue = Arc::new(Catalogue::open_in_memory());

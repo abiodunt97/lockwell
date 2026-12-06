@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult, OperationId, PackageId, ProgressSink, SessionId};
 
 use crate::protocol::{
-    ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClearStaleClaimArgs, ItemView, LockAllView, LongOperation,
-    OpenArgs, PasswordChangedView, PendingView, PreflightView, ProtectArgs, ProtectedView, RecoverArgs, RecoveredView,
-    RemoveProtectionArgs, RemovedView, Reply, SessionView, SetReminderArgs, StillUnlocked, UnreadableRecordView,
+    ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClearStaleClaimArgs, ConversionClaimClearedView,
+    ConversionClaimView, FailedWrites, ItemView, LockAllView, LongOperation, OpenArgs, PasswordChangedView,
+    PendingView, PreflightView, ProtectArgs, ProtectedView, RecoverArgs, RecoveredView, RemoveProtectionArgs,
+    RemovedView, Reply, SessionView, SetReminderArgs, StillUnlocked, UnreadableRecordView,
 };
 
 /// Result of [`Backend::list_pending`]: the operations that can be recovered, and the
@@ -151,6 +152,13 @@ pub enum AutoLock {
     Skipped,
 }
 
+/// What a lock that worked has to tell the user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockReport {
+    /// Files whose last changes didn't reach storage ([`crate::protocol::Reply::Locked`]).
+    pub failed_writes: u64,
+}
+
 /// Everything the controller does with protected items, sessions and operations.
 pub trait Backend: Send + Sync + 'static {
     /// The registry of running long operations.
@@ -196,12 +204,33 @@ pub trait Backend: Send + Sync + 'static {
     /// error says why. Never forced.
     fn lock(&self, session_id: SessionId) -> LwResult<()>;
 
+    /// [`Backend::lock`], with what the user must hear about a lock that worked. The default
+    /// reports nothing.
+    fn lock_with_report(&self, session_id: SessionId) -> LwResult<LockReport> {
+        self.lock(session_id).map(|()| LockReport::default())
+    }
+
+    /// [`Backend::lock_all`] when nobody sees the result (a shutdown). A backend that can,
+    /// keeps what the user must hear as lock notices. The default only locks.
+    fn lock_all_unattended(&self) -> LockAllView {
+        self.lock_all()
+    }
+
     /// Try to lock every session. Busy ones stay unlocked and are listed.
     fn lock_all(&self) -> LockAllView {
         let mut view = LockAllView::default();
         for session in self.list_sessions() {
-            match self.lock(session.session_id) {
-                Ok(()) => view.locked.push(session.session_id),
+            match self.lock_with_report(session.session_id) {
+                Ok(report) => {
+                    view.locked.push(session.session_id);
+                    if report.failed_writes > 0 {
+                        view.failed_writes.push(FailedWrites {
+                            session_id: session.session_id,
+                            display_name: session.display_name,
+                            failed_writes: report.failed_writes,
+                        });
+                    }
+                }
                 Err(e) => view.still_unlocked.push(StillUnlocked::new(session.session_id, session.display_name, &e)),
             }
         }
@@ -290,6 +319,23 @@ pub trait Backend: Send + Sync + 'static {
     /// is pending, while a Lockwell drive it can't account for is mounted, and when the
     /// claim changed since it was shown. Never runs by itself.
     fn clear_stale_claim(&self, _args: ClearStaleClaimArgs) -> LwResult<ClaimClearedView> {
+        Err(no_claim_recovery())
+    }
+
+    /// Guided clear of the claim that lets only 1 protect run at a time in the folder at
+    /// `path`, step 1: the claim, for the user to look at. Refuses what
+    /// [`Backend::clear_conversion_claim`] would refuse, apart from a claim that's too
+    /// recent. A free claim isn't refused. Changes nothing.
+    fn inspect_conversion_claim(&self, _path: &Path) -> LwResult<ConversionClaimView> {
+        Err(no_claim_recovery())
+    }
+
+    /// Step 2: clear the claim the user was shown, once they confirmed that no device is
+    /// protecting anything in the folder. Refused while a protect, a recovery or another
+    /// change runs on this computer, while this computer's journal has an unfinished protect
+    /// in the folder or of the claim's operation, while the claim is recent, and when it
+    /// changed since it was shown. Never runs by itself.
+    fn clear_conversion_claim(&self, _args: ClearStaleClaimArgs) -> LwResult<ConversionClaimClearedView> {
         Err(no_claim_recovery())
     }
 }

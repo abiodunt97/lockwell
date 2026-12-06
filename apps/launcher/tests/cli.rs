@@ -32,9 +32,10 @@ const SLOW: Duration = Duration::from_secs(180);
 // Harness
 // ---------------------------------------------------------------------------------------
 
-/// A private temp folder with `home/` (the `LOCKWELL_HOME`) and `work/` (fixtures).
+/// A private temp folder with `home/` (the `LOCKWELL_HOME`) and `work/` (fixtures). On macOS
+/// `work/` is in a second temp folder in the user's home folder (see [`Home::new`]).
 struct Home {
-    _tmp: tempfile::TempDir,
+    _tmp: Vec<tempfile::TempDir>,
     home: PathBuf,
     work: PathBuf,
 }
@@ -83,11 +84,31 @@ impl Run {
 
 impl Home {
     fn new() -> Self {
+        // On Unix the controller's socket lives under LOCKWELL_HOME, and a socket path has
+        // at most 103 bytes. The macOS temp folder (/var/folders/xx/<28 characters>/T) leaves
+        // too little room, so use /tmp. Canonical, because /tmp on macOS is a link to
+        // /private/tmp and Lockwell refuses links above an item.
+        #[cfg(unix)]
+        let tmp = tempfile::Builder::new().prefix("lw").tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let work = tmp.path().join("work");
+        #[cfg(unix)]
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        #[cfg(not(unix))]
+        let root = lockwell_platform::long_selection_path(tmp.path()).unwrap();
+        let home = root.join("home");
+        // macOS counts everything under /private, its temp folders included, as a system
+        // location that can't be protected. Items go where a user keeps them: the home folder.
+        #[cfg(target_os = "macos")]
+        let (work, user_tmp) = {
+            let user_home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME is set");
+            let user_tmp = tempfile::Builder::new().prefix("lockwell-cli-test-").tempdir_in(user_home).unwrap();
+            (std::fs::canonicalize(user_tmp.path()).unwrap().join("work"), Some(user_tmp))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (work, user_tmp) = (root.join("work"), None);
         std::fs::create_dir(&work).unwrap();
-        Self { _tmp: tmp, home, work }
+        Self { _tmp: std::iter::once(tmp).chain(user_tmp).collect(), home, work }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -261,11 +282,18 @@ fn read_tree(root: &Path) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
             let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
             let kind = entry.file_type().unwrap();
             assert!(!kind.is_symlink(), "unexpected link {relative}");
+            // The controller's socket on macOS and Linux. It has no content to read.
+            #[cfg(unix)]
+            if std::os::unix::fs::FileTypeExt::is_socket(&kind) {
+                continue;
+            }
             if kind.is_dir() {
                 dirs.push(relative);
                 stack.push(path);
             } else {
-                files.insert(relative, std::fs::read(&path).unwrap());
+                let bytes =
+                    std::fs::read(&path).unwrap_or_else(|error| panic!("couldn't read {}: {error}", path.display()));
+                files.insert(relative, bytes);
             }
         }
     }
@@ -465,6 +493,55 @@ fn errors_show_the_code_the_action_and_the_details() {
 
 /// `lock` of something this computer hasn't unlocked says exactly that, not the general
 /// action about picking a folder. Still exit code 1.
+/// Set the modification time of `path`, a file or a folder, to an hour ago.
+fn backdate(path: &Path) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS so a folder opens too.
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    options.open(path).unwrap().set_modified(an_hour_ago).unwrap();
+}
+
+/// A protect that stopped while it took its claim left the folder's protect claim without a
+/// record. `recover-claim <folder>` shows it, refuses while it's recent or without a
+/// confirmation, and clears it with `--yes`.
+#[test]
+fn recover_claim_with_a_folder_clears_a_protect_claim_left_behind() {
+    let home = Home::new();
+    let _controller = Controller::start(&home, None);
+    let claim = home.work.join(".lockwell-data").join(".conversion").join("claim");
+    std::fs::create_dir_all(&claim).unwrap();
+    let folder = home.work.to_string_lossy().into_owned();
+
+    // Just written: a protect may be starting there.
+    let run = home.run(&["recover-claim", "--yes", &folder]);
+    assert_eq!(run.error(), ErrorCode::ItemBusy);
+    assert!(run.stderr.contains("seconds ago"), "{run:?}");
+    assert!(claim.is_dir());
+    backdate(&claim);
+
+    // No terminal and no --yes: shown, then refused. Nothing is cleared.
+    let run = home.run(&["recover-claim", &folder]);
+    let (code, action) = run.error_and_action();
+    assert_eq!(code, ErrorCode::InvalidSelection, "{run:?}");
+    assert!(action.contains("no device is protecting anything in the folder") && action.contains("--yes"), "{run:?}");
+    assert!(run.stdout.contains(&format!("Folder: {folder}")), "{run:?}");
+    assert!(run.stdout.contains("Protect claim: a claim exists but its record is missing"), "{run:?}");
+    assert!(claim.is_dir());
+
+    let run = home.run(&["recover-claim", "--yes", &folder]);
+    assert!(run.ok().stdout.contains(&format!("Cleared the protect claim in {folder}.")), "{run:?}");
+    assert!(!claim.exists());
+    let run = home.run(&["recover-claim", &folder]);
+    assert!(run.ok().stdout.contains("No protect claim is held in this folder"), "{run:?}");
+}
+
 #[test]
 fn lock_says_when_nothing_is_unlocked_on_this_computer() {
     let home = Home::new();
@@ -475,6 +552,31 @@ fn lock_says_when_nothing_is_unlocked_on_this_computer() {
     assert_eq!(action, NOT_UNLOCKED, "{run:?}");
     assert!(run.stderr.contains("Details: session 0b6f3c52-5d0a-4c1e-9d3f-7a2b8c4e1f60 isn't unlocked"), "{run:?}");
     assert_eq!(run.stdout.trim(), "", "{run:?}");
+}
+
+/// A lock nobody asked for keeps a notice in the catalogue (here written by the test).
+/// `lockwell sessions` shows it once, then it's gone.
+#[test]
+fn sessions_shows_each_lock_notice_once() {
+    let home = Home::new();
+    let dirs = AppDirs::under_base(&home.home).unwrap();
+    dirs.ensure_all().unwrap();
+    {
+        let catalogue = lockwell_controller::catalogue::Catalogue::open(&dirs.catalogue_path);
+        catalogue.record_lock_notice(&lockwell_controller::protocol::LockNotice {
+            package_id: lockwell_core::PackageId::new_random(),
+            launcher: home.work.join("Personal.lwfolder"),
+            display_name: "Personal".into(),
+            message: "Personal was locked, but the last changes to 2 files couldn't be saved.".into(),
+            at_unix: 1_700_000_000,
+        });
+    }
+    let _controller = Controller::start(&home, None);
+    let run = home.run(&["sessions"]);
+    assert_eq!(run.ok().stdout.trim(), "", "{run:?}");
+    assert!(run.stderr.contains("Notice: Personal was locked, but the last changes to 2 files"), "{run:?}");
+    let again = home.run(&["sessions"]);
+    assert!(!again.ok().stderr.contains("Notice:"), "{again:?}");
 }
 
 #[test]
@@ -834,11 +936,11 @@ fn protect_inspect_open_change_password_and_restore_with_the_real_worker() {
     assert!(!Path::new(&launcher).exists(), "--delete-package removes the launcher");
 
     assert_eq!(home.run(&["pending"]).ok().stdout.trim(), "");
-    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
-    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
-
+    // Windows holds a byte-range lock on the endpoint lock file until the controller exits.
     home.run(&["shutdown"]).ok();
     assert_eq!(controller.exit_code(QUICK), Some(0));
+    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
+    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
 }
 
 #[test]
@@ -992,10 +1094,10 @@ fn protect_file_open_lock_change_password_and_restore_with_the_real_worker() {
     }
     assert!(Path::new(&launcher).is_file(), "without --delete-package the package stays");
     assert_eq!(home.run(&["pending"]).ok().stdout.trim(), "");
-    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
-    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
     home.run(&["shutdown"]).ok();
     assert_eq!(controller.exit_code(QUICK), Some(0));
+    assert_no_secret_in(&home.home, &[first_pw, second_pw]);
+    assert_no_secret_in(&home.work, &[first_pw, second_pw]);
 }
 
 #[cfg(debug_assertions)]

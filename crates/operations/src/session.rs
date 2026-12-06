@@ -7,7 +7,7 @@ use lockwell_core::secret::validate_existing_password;
 use lockwell_core::{AccessMode, EngineVaultId, ErrorCode, ItemKind, LwError, LwResult, PackageId, Secret, SessionId};
 use lockwell_descriptor::ResolvedPackage;
 use lockwell_engine_api::{
-    CloseReport, FILE_CONTENT_DIR, MountActivity, MountTarget, TreeEntryKind, VaultEngine, VaultHandle,
+    CloseReport, FILE_CONTENT_DIR, MountActivity, MountTarget, TreeEntryKind, UnmountOutcome, VaultEngine, VaultHandle,
 };
 
 use crate::context::OpContext;
@@ -125,6 +125,9 @@ pub struct UnlockedSession {
     pub(crate) claim: Option<HeldClaim>,
     pub(crate) target: MountTarget,
     shutdown_uncertain: bool,
+    /// Files whose last changes didn't reach storage, from the clean unmount of an earlier
+    /// lock attempt that stopped later on.
+    failed_writes: u64,
 }
 
 impl UnlockedSession {
@@ -239,13 +242,23 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
             // Once the mount was requested, a mount may exist until the engine stops cleanly,
             // so the claim stays. Before that nothing can be mounted: a worker that doesn't
             // stop cleanly is stopped when it's dropped, and the claim is released.
-            if let Some(engine) = engine
-                && let Err(failure) = engine.shutdown()
-            {
-                if mount_requested {
-                    return Err(should_recover("stopping a failed unlock", &failure));
+            if let Some(mut engine) = engine {
+                if mount_requested
+                    && engine.has_exited()
+                    && let Some(target) = target.as_ref()
+                {
+                    drop(engine);
+                    return Err(unlock_engine_gone(ctx, session_id, target, claim, &item.launcher.display_name));
                 }
-                tracing::warn!(code = %failure.code, "the engine didn't stop cleanly after a failed unlock without a mount");
+                if let Err(failure) = engine.shutdown() {
+                    if mount_requested {
+                        return Err(should_recover("stopping a failed unlock", &failure));
+                    }
+                    tracing::warn!(
+                        code = %failure.code,
+                        "the engine didn't stop cleanly after a failed unlock without a mount"
+                    );
+                }
             }
             if let Some(target) = target
                 && let Err(failure) = ctx.platform.release_mount(session_id, &target)
@@ -289,6 +302,7 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
         claim: Some(claim),
         target: target.ok_or_else(|| LwError::internal("mounted session has no allocated location"))?,
         shutdown_uncertain: false,
+        failed_writes: 0,
     })
 }
 
@@ -402,7 +416,10 @@ fn show_item(
 /// Result of a lock attempt.
 pub enum LockResult {
     /// Mount gone, handle closed, worker shut down, claim released, mount target released.
-    Locked { session_id: SessionId },
+    /// `failed_writes` files lost their last changes: saving them failed, the program that
+    /// saved them was told where the mount could tell it (Linux), and the vault is consistent
+    /// without those changes. Tell the user. File names are never known here.
+    Locked { session_id: SessionId, failed_writes: u64 },
     /// Open files or unsaved changes. The session is still unlocked and returned intact.
     Busy { session: UnlockedSession, error: LwError },
     /// Storage unavailable or write state unknown. The claim stays held. The session is
@@ -413,6 +430,17 @@ pub enum LockResult {
     /// last writes may not have reached storage, so the guided stale claim recovery decides
     /// (`RECOVERY_REQUIRED` in `error`, which says so).
     EngineGone { session_id: SessionId, error: LwError },
+    /// The engine's drive is gone, but it couldn't confirm that every change reached storage
+    /// (the volume went away by itself, its file system didn't stop in time, or the final
+    /// flush failed). A retry would get the same answer. The session ends as for
+    /// [`LockResult::EngineGone`]: the mount location is released and the claim stays for the
+    /// guided stale claim recovery (`RECOVERY_REQUIRED` in `error`, which says so).
+    WritesUnconfirmed { session_id: SessionId, error: LwError },
+    /// The item is locked: its drive is gone cleanly and the engine stopped. But the claim
+    /// couldn't be released and its state on the share isn't known, so it needs the guided
+    /// stale claim recovery before the item opens again (`RECOVERY_REQUIRED` in `error`,
+    /// which says so). The session ends.
+    ClaimKept { session_id: SessionId, failed_writes: u64, error: LwError },
 }
 
 /// Lock: graceful unmount only, never forced (plan 6.4).
@@ -424,21 +452,29 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
         };
     }
     if let (Some(engine), Some(handle)) = (session.engine.as_mut(), session.handle.as_ref()) {
-        match engine.unmount(handle) {
-            Ok(CloseReport::Clean) => {}
-            Ok(CloseReport::OpenHandles) => {
+        let outcome = match engine.unmount_outcome(handle) {
+            Ok(outcome) => outcome,
+            Err(error) if engine.has_exited() => return engine_gone(ctx, session, &error),
+            Err(error) => return LockResult::NeedsAttention { session, error },
+        };
+        if outcome.gone_uncertain() {
+            return writes_unconfirmed(ctx, session, &outcome);
+        }
+        match outcome.report {
+            CloseReport::Clean => session.failed_writes = outcome.failed_writes,
+            CloseReport::OpenHandles => {
                 return LockResult::Busy {
                     session,
                     error: LwError::new(ErrorCode::OpenHandles, "close open files in the decrypted view and try again"),
                 };
             }
-            Ok(CloseReport::StorageUnavailable) => {
+            CloseReport::StorageUnavailable => {
                 return LockResult::NeedsAttention {
                     session,
                     error: LwError::new(ErrorCode::NetworkUnavailable, "the vault storage is unavailable"),
                 };
             }
-            Ok(CloseReport::Uncertain) => {
+            CloseReport::Uncertain => {
                 return LockResult::NeedsAttention {
                     session,
                     error: LwError::new(
@@ -447,14 +483,15 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
                     ),
                 };
             }
-            Err(error) if cfg!(windows) && engine.has_exited() => return engine_gone(ctx, session, &error),
-            Err(error) => return LockResult::NeedsAttention { session, error },
         }
         if let Some(handle) = session.handle.take()
             && let Err(error) = engine.close(handle)
         {
             return LockResult::NeedsAttention { session, error };
         }
+    }
+    if session.failed_writes > 0 {
+        tracing::warn!(files = session.failed_writes, "the last changes to some files didn't reach storage");
     }
     if let Some(engine) = session.engine.take()
         && let Err(error) = engine.shutdown()
@@ -465,6 +502,7 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
     if let Err(error) = ctx.platform.release_mount(session.session_id, &session.target) {
         return LockResult::NeedsAttention { session, error };
     }
+    let failed_writes = session.failed_writes;
     if let Some(claim) = session.claim.take() {
         // The claim was cleared or replaced on another device while the item was unlocked
         // here. The drive is gone, so this device has stopped writing. What's on the share
@@ -473,35 +511,56 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
             && error.code == ErrorCode::RecoveryRequired
         {
             tracing::warn!(code = %error.code, "an item was locked after its claim was taken over elsewhere");
-            return LockResult::Locked { session_id: session.session_id };
+            return LockResult::Locked { session_id: session.session_id, failed_writes };
         }
         session.claim = Some(claim);
     }
     if let Some(claim) = session.claim.take()
         && let Err(failure) = coordination::try_release(claim)
     {
-        session.claim = failure.claim;
-        if session.claim.is_none() {
-            session.shutdown_uncertain = true;
-        }
+        return release_failed(session, *failure);
+    }
+    LockResult::Locked { session_id: session.session_id, failed_writes }
+}
+
+/// The claim release at the end of a lock failed. The drive is gone and the engine stopped,
+/// so only the claim is left. A claim that's still there unchanged keeps the session for a
+/// retry. One whose state isn't known ends the session as locked, and the claim needs the
+/// guided recovery: a session kept for it would answer every later lock with a warning and
+/// never end.
+fn release_failed(mut session: UnlockedSession, failure: coordination::ReleaseFailed) -> LockResult {
+    session.claim = failure.claim;
+    if session.claim.is_some() {
         return LockResult::NeedsAttention { session, error: failure.error };
     }
-    LockResult::Locked { session_id: session.session_id }
+    tracing::warn!(code = %failure.error.code, "a locked item's claim couldn't be released");
+    LockResult::ClaimKept {
+        session_id: session.session_id,
+        failed_writes: session.failed_writes,
+        error: LwError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "{} is locked, but its claim couldn't be released ({}). Check that no other device has it open, \
+                 then clear the claim with lockwell recover-claim to open it again",
+                session.display_name, failure.error.message
+            ),
+        ),
+    }
 }
 
 /// [`LockResult::EngineGone`]: the session ends, the mount location is released, the claim
-/// stays. Windows only: there a WinFsp drive ends with the process that served it. A FUSE
-/// mount on macOS or Linux outlives its process until it's unmounted, so it keeps the
-/// session for a retry instead.
+/// stays. A WinFsp drive ends with the process that served it. A FUSE mount on macOS and
+/// Linux outlives it, dead, so it's detached first. Nothing can reach the vault through it
+/// any more. If it can't be detached, the session stays for a retry (`ITEM_BUSY`).
 fn engine_gone(ctx: &OpContext, mut session: UnlockedSession, error: &LwError) -> LockResult {
     tracing::warn!(code = %error.code, "the engine stopped while an item was being locked");
+    if let Err(detach) = ctx.platform.detach_dead_mount(session.session_id, &session.target) {
+        tracing::warn!(code = %detach.code, "the mount of a stopped engine couldn't be detached");
+        return LockResult::NeedsAttention { session, error: detach };
+    }
     session.handle = None;
     session.engine = None;
-    if let Err(failure) = ctx.platform.release_mount(session.session_id, &session.target) {
-        tracing::warn!(code = %failure.code, "the mount location of a stopped engine couldn't be released");
-    }
-    // Dropped, not released: whether every write reached storage isn't known.
-    drop(session.claim.take());
+    end_keeping_claim(ctx, session.session_id, &session.target, session.claim.take());
     LockResult::EngineGone {
         session_id: session.session_id,
         error: LwError::new(
@@ -514,6 +573,85 @@ fn engine_gone(ctx: &OpContext, mut session: UnlockedSession, error: &LwError) -
             ),
         ),
     }
+}
+
+/// [`LockResult::WritesUnconfirmed`]: the engine still runs, but its drive is gone and it
+/// can't confirm the write state. Its vault is closed and it's stopped (the stop reports the
+/// same uncertainty, which changes nothing now), then the session ends as in [`engine_gone`].
+/// Nothing is force-detached: the engine said the drive is gone.
+fn writes_unconfirmed(ctx: &OpContext, mut session: UnlockedSession, outcome: &UnmountOutcome) -> LockResult {
+    tracing::warn!(files = outcome.failed_writes, "an item's drive ended without a confirmed flush");
+    if let Some(mut engine) = session.engine.take() {
+        if let Some(handle) = session.handle.take()
+            && let Err(error) = engine.close(handle)
+        {
+            tracing::warn!(code = %error.code, "the vault of an ended drive didn't close cleanly");
+        }
+        if let Err(error) = engine.shutdown() {
+            tracing::info!(code = %error.code, "the engine of an ended drive stopped with a warning");
+        }
+    }
+    end_keeping_claim(ctx, session.session_id, &session.target, session.claim.take());
+    let lost = match outcome.failed_writes {
+        0 => String::new(),
+        1 => " The last changes to 1 file didn't reach storage.".to_string(),
+        n => format!(" The last changes to {n} files didn't reach storage."),
+    };
+    LockResult::WritesUnconfirmed {
+        session_id: session.session_id,
+        error: LwError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "{}'s drive closed, but Lockwell couldn't confirm that every change reached storage.{lost} Check the \
+                 item's files, then clear its claim with lockwell recover-claim to open it again",
+                session.display_name
+            ),
+        ),
+    }
+}
+
+/// A session's drive is gone without a clean lock: release its mount location and keep its
+/// claim for the guided stale claim recovery, without this device's heartbeat. That recovery
+/// refuses while a heartbeat is recent, and this device has stopped using the item.
+fn end_keeping_claim(ctx: &OpContext, session_id: SessionId, target: &MountTarget, claim: Option<HeldClaim>) {
+    if let Err(failure) = ctx.platform.release_mount(session_id, target) {
+        tracing::warn!(code = %failure.code, "the mount location of an ended session couldn't be released");
+    }
+    if let Some(claim) = claim {
+        if let Err(failure) = coordination::remove_heartbeat(&claim) {
+            tracing::warn!(code = %failure.code, "the heartbeat of a kept claim couldn't be removed");
+        }
+        // Dropped, not released: whether every write reached storage isn't known.
+        drop(claim);
+    }
+}
+
+/// A failed unlock whose engine exited after the mount was asked for. A FUSE mount outlives
+/// its process, dead, and an unreadable folder in the mount root counts as in use, so the
+/// guided recovery would refuse for good: it's detached first, then the session ends as in
+/// [`engine_gone`]. `RECOVERY_REQUIRED` either way, because something may have been written.
+fn unlock_engine_gone(
+    ctx: &OpContext,
+    session_id: SessionId,
+    target: &MountTarget,
+    claim: HeldClaim,
+    display_name: &str,
+) -> LwError {
+    tracing::warn!("the engine stopped while an item was being unlocked");
+    if let Err(detach) = ctx.platform.detach_dead_mount(session_id, target) {
+        tracing::warn!(code = %detach.code, "the mount of a stopped engine couldn't be detached");
+        // Dropped, not released: a mount may still be there.
+        drop(claim);
+        return should_recover("detaching the drive of a stopped engine", &detach);
+    }
+    end_keeping_claim(ctx, session_id, target, Some(claim));
+    LwError::new(
+        ErrorCode::RecoveryRequired,
+        format!(
+            "Lockwell's engine stopped while {display_name} was being unlocked. Its drive is gone. Check the item's \
+             files, then clear its claim with lockwell recover-claim to open it again"
+        ),
+    )
 }
 
 pub(crate) fn require_no_transaction(item: &ResolvedPackage) -> LwResult<()> {
@@ -574,7 +712,7 @@ mod tests {
         #[cfg(unix)]
         return fs::canonicalize(tmp.path()).unwrap();
         #[cfg(not(unix))]
-        return tmp.path().to_path_buf();
+        return lockwell_platform::long_selection_path(tmp.path()).unwrap();
     }
 
     /// Protects a synthetic folder under `root` with `engines` and returns the context and the
@@ -741,9 +879,158 @@ mod tests {
         assert!(!session.shutdown_uncertain);
         assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes, shutdowns), "nothing was closed");
         ctl.set_unmount_report(CloseReport::Clean);
-        assert!(matches!(lock(&ctx, session), LockResult::Locked { session_id: id } if id == session_id));
+        assert!(
+            matches!(lock(&ctx, session), LockResult::Locked { session_id: id, failed_writes: 0 } if id == session_id)
+        );
         assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes + 1, shutdowns + 1));
         assert!(claim(&ctx, &launcher).is_free());
+    }
+
+    /// A lock whose unmount was clean but whose engine counted failed writes still locks and
+    /// releases the claim: the vault is consistent, only those files' last changes are lost.
+    /// The count comes with the result, so the user can be told.
+    #[test]
+    fn a_clean_lock_with_failed_writes_locks_and_reports_them() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let mut session = unlock(&ctx, request(&launcher, password())).unwrap();
+        ctl.set_failed_writes(2);
+        assert_eq!(session.mount_activity().unwrap().failed_writes, 2);
+        let LockResult::Locked { failed_writes, .. } = lock(&ctx, session) else { panic!("the vault is consistent") };
+        assert_eq!(failed_writes, 2);
+        assert!(claim(&ctx, &launcher).is_free());
+    }
+
+    /// A drive that ended without a confirmed flush (the engine answers uncertain and says the
+    /// mount is gone) ends the session like an engine that stopped: no retry can do better.
+    /// The mount location is released, the claim stays without this device's heartbeat, and
+    /// the error tells the user to check the files and run recover-claim.
+    #[test]
+    fn a_drive_that_ended_unconfirmed_ends_the_session_and_keeps_the_claim() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let mount_point = session.mount_point.clone();
+        session.heartbeat().unwrap();
+        let coordination_dir = resolve_item(&launcher).unwrap().layout.coordination_dir;
+        assert!(coordination::read_heartbeat(&coordination_dir).unwrap().is_some());
+        ctl.set_unmount_report(CloseReport::Uncertain);
+        ctl.set_unmount_ends_mount(true);
+        ctl.set_failed_writes(1);
+        let (closes, shutdowns) = (ctl.calls("close"), ctl.calls("shutdown"));
+        let LockResult::WritesUnconfirmed { error, .. } = lock(&ctx, session) else {
+            panic!("the drive is gone, so the session ends")
+        };
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(error.message.contains("recover-claim") && error.message.contains("1 file"), "{error}");
+        assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes + 1, shutdowns + 1), "the engine stopped");
+        assert!(!mount_point.exists(), "the mount location was released");
+        assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(_)), "the claim stays for the guided recovery");
+        assert!(coordination::read_heartbeat(&coordination_dir).unwrap().is_none(), "no heartbeat points here");
+    }
+
+    /// An engine that stopped during a lock ends the session and keeps the claim, without this
+    /// device's heartbeat: the guided recovery refuses while a heartbeat is recent, and it
+    /// would name this computer, where the item isn't open any more.
+    #[test]
+    fn an_engine_that_stopped_leaves_no_heartbeat_behind() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        session.heartbeat().unwrap();
+        let coordination_dir = resolve_item(&launcher).unwrap().layout.coordination_dir;
+        ctl.set_exited(true);
+        let LockResult::EngineGone { error, .. } = lock(&ctx, session) else { panic!("the engine stopped") };
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(_)));
+        assert!(coordination::read_heartbeat(&coordination_dir).unwrap().is_none());
+    }
+
+    /// A platform that records detaches and releases, and otherwise acts like [`FakePlatform`].
+    struct Recording {
+        inner: FakePlatform,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl PlatformHooks for Recording {
+        fn check_selectable(&self, path: &Path) -> LwResult<()> {
+            self.inner.check_selectable(path)
+        }
+        fn allocate_mount(&self, session: SessionId) -> LwResult<MountTarget> {
+            self.inner.allocate_mount(session)
+        }
+        fn release_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()> {
+            self.calls.lock().unwrap().push("release");
+            self.inner.release_mount(session, target)
+        }
+        fn detach_dead_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()> {
+            self.calls.lock().unwrap().push("detach");
+            self.inner.detach_dead_mount(session, target)
+        }
+        fn open_folder(&self, path: &Path) -> LwResult<()> {
+            self.inner.open_folder(path)
+        }
+        fn open_file(&self, path: &Path) -> LwResult<()> {
+            self.inner.open_file(path)
+        }
+    }
+
+    /// An engine that exits after the mount was asked for leaves a dead FUSE mount, which the
+    /// guided recovery counts as in use. The failed unlock detaches it and releases its folder,
+    /// and keeps the claim for the recovery, as a lock does when its engine stops.
+    #[test]
+    fn an_unlock_whose_engine_stopped_after_mounting_detaches_the_dead_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctl = MockController::new();
+        ctl.enable_fake_mount(true);
+        let root = test_root(&tmp);
+        let platform = Arc::new(Recording {
+            inner: FakePlatform::new(&root.join("app").join("mounts")),
+            calls: Default::default(),
+        });
+        let (ctx, launcher) = protect_sample(&root, Arc::new(SharedMock(ctl.clone())), platform.clone());
+        ctl.fail_next("mount", ErrorCode::MountFailed);
+        ctl.set_exited(true);
+        let error = unlock(&ctx, request(&launcher, password())).err().unwrap();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(error.message.contains("recover-claim"), "{error}");
+        assert_eq!(platform.calls.lock().unwrap().as_slice(), ["detach", "release"]);
+        assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(_)), "the claim stays for the guided recovery");
+        let mounts = root.join("app").join("mounts");
+        assert!(fs::read_dir(&mounts).map_or(true, |mut entries| entries.next().is_none()), "the folder was released");
+    }
+
+    /// A claim release that failed in a way that leaves the claim's state unknown no longer
+    /// keeps a session whose drive and engine are gone: the item is locked, and the claim
+    /// needs the guided recovery. A release that left the claim unchanged keeps the session
+    /// for a retry, and the retry locks.
+    #[test]
+    fn a_lost_claim_release_ends_the_session_as_locked() {
+        let (_tmp, ctx, _ctl, launcher) = protected();
+        let mut session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let session_id = session.session_id;
+        session.engine.take().unwrap().shutdown().unwrap();
+        session.handle = None;
+        session.failed_writes = 1;
+        let unchanged = coordination::ReleaseFailed {
+            error: LwError::new(ErrorCode::NetworkUnavailable, "the share is unreachable"),
+            claim: session.claim.take(),
+        };
+        let LockResult::NeedsAttention { mut session, error } = release_failed(session, unchanged) else {
+            panic!("the claim is still there, so a retry can release it")
+        };
+        assert_eq!(error.code, ErrorCode::NetworkUnavailable);
+        assert!(session.claim.is_some());
+        let lost = coordination::ReleaseFailed {
+            error: LwError::new(ErrorCode::WriteOutcomeUnknown, "the storage dropped while moving the claim aside"),
+            claim: None,
+        };
+        let kept = session.claim.take();
+        let LockResult::ClaimKept { session_id: id, failed_writes, error } = release_failed(session, lost) else {
+            panic!("the drive and the engine are gone, so the session ends")
+        };
+        assert_eq!((id, failed_writes), (session_id, 1));
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(error.message.contains("is locked") && error.message.contains("recover-claim"), "{error}");
+        drop(kept);
+        assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(_)));
     }
 
     // ------------------------------------------------------------ real worker and mount
@@ -753,7 +1040,13 @@ mod tests {
     struct TestMounts(AppDirs);
 
     impl PlatformHooks for TestMounts {
-        fn check_selectable(&self, _path: &Path) -> LwResult<()> {
+        /// The part of the real check that matters here: Lockwell's own folders, which hold
+        /// the mounts on macOS and Linux, can't be protected. The system folder rules are
+        /// left out, because a macOS temp folder is under /private, which they refuse.
+        fn check_selectable(&self, path: &Path) -> LwResult<()> {
+            if self.0.all_locations().iter().any(|owned| path.starts_with(owned)) {
+                return Err(LwError::new(ErrorCode::InvalidSelection, "Lockwell's own folders can't be protected"));
+            }
             Ok(())
         }
 
@@ -772,6 +1065,16 @@ mod tests {
                 MountTarget::Directory(path) => MountTargetSpec::Directory { session_id: session, path: path.clone() },
             };
             self.0.release_mount_target(&spec)
+        }
+
+        fn detach_dead_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()> {
+            let spec = match target {
+                MountTarget::DriveLetter(letter) => {
+                    MountTargetSpec::DriveLetter { session_id: session, letter: *letter }
+                }
+                MountTarget::Directory(path) => MountTargetSpec::Directory { session_id: session, path: path.clone() },
+            };
+            self.0.detach_dead_mount(&spec)
         }
 
         fn open_folder(&self, _path: &Path) -> LwResult<()> {
@@ -817,7 +1120,9 @@ mod tests {
         for _ in 0..20 {
             match lock(ctx, session) {
                 LockResult::Locked { .. } => return,
-                LockResult::EngineGone { error, .. } => panic!("the test session's engine stopped: {error}"),
+                LockResult::EngineGone { error, .. }
+                | LockResult::WritesUnconfirmed { error, .. }
+                | LockResult::ClaimKept { error, .. } => panic!("the test session ended without a clean lock: {error}"),
                 LockResult::Busy { session: s, error } | LockResult::NeedsAttention { session: s, error } => {
                     eprintln!("cleanup lock: {error}, retrying");
                     session = s;
@@ -861,7 +1166,9 @@ mod tests {
                     slot = Some(session);
                     panic!("lock needs attention: {error}");
                 }
-                LockResult::EngineGone { error, .. } => panic!("the engine stopped: {error}"),
+                LockResult::EngineGone { error, .. }
+                | LockResult::WritesUnconfirmed { error, .. }
+                | LockResult::ClaimKept { error, .. } => panic!("the session ended: {error}"),
                 LockResult::Locked { .. } => panic!("lock must refuse while a file is open"),
             };
             assert_eq!(error.code, ErrorCode::OpenHandles);
@@ -964,7 +1271,10 @@ mod tests {
             assert_eq!(names, ["Quarterly report.docx"]);
             assert!(!mount_point.join(".lockwell").exists());
             assert!(!mount_point.join("..").join(".lockwell").join("item.json").exists());
-            // Nothing on an unlocked Lockwell drive can be protected again.
+            // Nothing on an unlocked Lockwell drive can be protected again. Windows knows the
+            // drive by its label. On macOS and Linux it's a folder in Lockwell's mount root,
+            // which the location check refuses.
+            #[cfg(windows)]
             assert_eq!(lockwell_storage::fsx::volume_label(&file).unwrap().as_deref(), Some(VOLUME_NAME));
             assert_eq!(
                 crate::selection::preflight_file(&ctx, &file).map(|_| ()).map_err(|e| e.code),
@@ -987,7 +1297,9 @@ mod tests {
                     slot = Some(session);
                     panic!("lock needs attention: {error}");
                 }
-                LockResult::EngineGone { error, .. } => panic!("the engine stopped: {error}"),
+                LockResult::EngineGone { error, .. }
+                | LockResult::WritesUnconfirmed { error, .. }
+                | LockResult::ClaimKept { error, .. } => panic!("the session ended: {error}"),
                 LockResult::Locked { .. } => panic!("lock must refuse while the file is open"),
             };
             assert_eq!(error.code, ErrorCode::OpenHandles);

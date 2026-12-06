@@ -1,5 +1,5 @@
-//! Unix socket transport (macOS and Linux). Compile-checked on Windows hosts only through
-//! cross targets. It hasn't run on those systems yet.
+//! Unix socket transport (macOS and Linux). Its tests, and the request loop tests in
+//! `server.rs` that use it, run on both systems.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -44,7 +44,7 @@ impl Listener {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path.with_extension("lock"))
+            .open(super::lock_path(&path))
             .map_err(|error| LwError::from_io(ErrorCode::Internal, "opening the controller endpoint lock", &error))?;
         match endpoint_lock.try_lock() {
             Ok(()) => {}

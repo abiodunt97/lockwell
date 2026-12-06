@@ -8,7 +8,10 @@
 
 ## What is Lockwell?
 
-Lockwell is a free Windows app that puts a password on a folder or a single file.
+Lockwell is a free app for Windows, macOS and Linux that puts a password on a folder or a
+single file. The steps below show Windows. On a Mac or on Linux it works the same way, with
+the differences in [Install on macOS](#install-on-macos) and
+[Install on Linux](#install-on-linux).
 
 Right-click a folder, choose **Lock folder…** and pick a password. Lockwell encrypts
 everything inside and replaces the folder with a locked item. Without the password, nobody
@@ -150,8 +153,9 @@ The full list is in [Known limitations](docs/limitations.md).
 ## Install
 
 Lockwell doesn't have an installer yet. For now, [build it from source](#build-from-source)
-and then set it up by hand with the steps below. It has only been tested on Windows 11
-(64-bit).
+and then set it up by hand with the steps below. These steps are for Windows 11 (64-bit).
+For a Mac or Linux, see [Install on macOS](#install-on-macos) or
+[Install on Linux](#install-on-linux).
 
 ### 1. Install WinFsp
 
@@ -233,6 +237,93 @@ Cryptomator to open them again. If you want your files back as normal folders, u
 Lockwell keeps its list of items, its settings and its logs in `%LOCALAPPDATA%\Lockwell`.
 You can delete that folder too once nothing is unlocked and the **Recovery** page is empty.
 
+## Install on macOS
+
+1. Build the app on your Mac. You need the tools in [Build from source](#build-from-source)
+   and the Xcode command line tools (`xcode-select --install`). Then run:
+
+   ```bash
+   bash scripts/bundle-macos.sh
+   ```
+
+   It builds everything and makes `target/bundle/macos/Lockwell.app`, with its own Java
+   runtime inside. It's signed for your Mac only, so don't copy it to another one.
+2. Move **Lockwell.app** to your **Applications** folder. Then add Lockwell to Finder:
+
+   ```bash
+   /Applications/Lockwell.app/Contents/MacOS/lockwell register-shell
+   ```
+
+   From then on, double-clicking a locked item opens Lockwell, and right-clicking a folder
+   or file shows **Lock folder…** or **Lock file…**. A locked item gets **Unlock**, **Lock
+   now**, **Change password…** and **Remove protection…**. You can turn these entries off in
+   **System Settings** > **General** > **Login Items & Extensions**.
+3. The first time you unlock an item, Lockwell offers to install
+   [macFUSE](https://macfuse.github.io/), a free add-on it needs to show your unlocked files.
+   Click **Install macFUSE** and type your Mac password when macOS asks. Lockwell then opens
+   **System Settings**: under **General** > **Login Items & Extensions** > **File System
+   Extensions**, turn on **macFUSE**. Lockwell carries on by itself. Don't follow any prompt
+   to restart and lower your Mac's security: Lockwell doesn't need that. Without macFUSE you
+   can still lock items, change their passwords and remove protection, but not unlock them.
+
+You can also lock a folder or file from the Lockwell app: click **Lock folder** or
+**Lock file**.
+
+To unlock items with Touch ID instead of typing the password, turn on **Allow unlocking with
+Touch ID on this Mac** in the app's **Settings**. Then, when you unlock an item, tick **Unlock
+this item with Touch ID next time**. Lockwell keeps that item's password on this Mac, sealed
+so that only a fingerprint opens it. That's a convenience with a cost: anyone whose
+fingerprint is on your Mac can then open the item. You can always type the password instead.
+
+Your unlocked files appear in a folder inside `~/Library/Application Support/Lockwell`,
+which Finder opens for you. Lockwell keeps its list of items and its settings in that same
+folder, and its logs in `~/Library/Logs/Lockwell`.
+
+## Install on Linux
+
+These steps are tested on Ubuntu 24.04 with GNOME. Other distributions and desktops should
+work, but haven't been tried.
+
+1. Install the libraries Lockwell needs:
+
+   ```bash
+   sudo apt install fuse3 libwebkit2gtk-4.1-0
+   ```
+
+2. [Build Lockwell from source](#build-from-source), and download a Java 25 runtime: on
+   [Adoptium](https://adoptium.net/temurin/releases/) choose **Linux**, your CPU (**x64** or
+   **aarch64**), **JRE** and version **25**, and download the **.tar.gz** file. Extract it
+   and rename the folder to `runtime`.
+3. Put the files in 1 folder, such as `~/.local/opt/lockwell`:
+
+   ```text
+   ~/.local/opt/lockwell/
+       lockwell
+       lockwell-desktop
+       engine/
+           lockwell-worker.jar
+       runtime/
+           bin/
+               java
+           (the rest of the Java folder)
+   ```
+
+4. Add Lockwell to your desktop:
+
+   ```bash
+   ~/.local/opt/lockwell/lockwell register-shell
+   ```
+
+   This lets you double-click locked items to open them, adds Lockwell to your apps, and
+   adds **Lock with Lockwell** to the Files app's right-click menu, under **Scripts**. It only
+   changes settings for your own account. `lockwell unregister-shell` takes it away again.
+5. Check that it works with `~/.local/opt/lockwell/lockwell doctor`. It should list
+   **FUSE** as a mount provider.
+
+Your unlocked files appear in a folder inside `$XDG_RUNTIME_DIR/lockwell`, which the Files
+app opens for you. Only your own account can open it, not even root. Lockwell keeps its
+list of items, its settings and its logs in `~/.local/state/lockwell`.
+
 ## Build from source
 
 You need:
@@ -246,7 +337,7 @@ You need:
   The build script looks for the JDK in `%USERPROFILE%\.jdks` first, then in `JAVA_HOME`.
   Maven must be on your `PATH`.
 
-Open PowerShell and run:
+On Windows, open PowerShell and run:
 
 ```powershell
 git clone https://github.com/abiodunt97/lockwell.git
@@ -277,12 +368,29 @@ Copy them into your Lockwell folder as shown in
 `-SkipTests` skips the worker's own tests to save time. To build and run every test, see
 the [developer guide](docs/developers.md) and [developer setup](docs/dev-setup.md).
 
+On macOS and Linux you need the same tools, minus the Visual Studio build tools. On Linux
+you also need the build libraries from [developer setup](docs/dev-setup.md). The build
+script looks for the JDK in `~/.jdks` first, then in `JAVA_HOME`. In a terminal, run:
+
+```bash
+git clone https://github.com/abiodunt97/lockwell.git
+cd lockwell
+bash scripts/build-worker.sh --skip-tests
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run build
+cargo build --release --locked -p lockwell-desktop -p lockwell-launcher
+```
+
+The programs are `target/release/lockwell` and `target/release/lockwell-desktop`, and the
+worker is `engine/cryptomator-worker/target/lockwell-worker.jar`. On a Mac,
+`bash scripts/bundle-macos.sh` does all of this and makes the app.
+
 ## What works today
 
-Lockwell is an early build. On Windows 11, on a local disk, with WinFsp, you can lock,
-unlock, re-lock, change the password of and remove protection from folders and single
-files. If Lockwell is stopped in the middle of a task, the Recovery page helps you finish
-it or undo it.
+Lockwell is an early build. On a local disk, on Windows 11 with WinFsp, on a Mac with
+macFUSE and on Linux with FUSE, you can lock, unlock, re-lock, change the password of and
+remove protection from folders and single files. If Lockwell is stopped in the middle of a
+task, the Recovery page helps you finish it or undo it.
 
 Not ready yet:
 
@@ -291,8 +399,11 @@ Not ready yet:
   On Windows 11 they only show under **Show more options**.
 - Opening a locked file in its usual app hasn't been tested with real apps yet.
 - Network drives (such as a NAS) and using 1 item from 2 computers haven't been tested.
-- **Lock when I lock my Windows session** isn't available yet.
-- There are no macOS or Linux versions yet.
+- **Lock when I lock my computer** isn't available yet.
+- On a Mac the app is only signed for the Mac that built it. Finder tags and other extended
+  attributes can't be set on files in an unlocked item.
+- On Linux the right-click entry is under **Scripts**, and only the Files app (Nautilus)
+  gets one. It hasn't been tried in a real desktop session yet, only in tests.
 - No security review has been done.
 
 ## Get your files back without Lockwell
