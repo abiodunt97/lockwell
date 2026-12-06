@@ -1424,7 +1424,7 @@ mod tests {
         #[cfg(unix)]
         return fs::canonicalize(tmp.path()).unwrap();
         #[cfg(windows)]
-        return tmp.path().to_path_buf();
+        return lockwell_platform::long_selection_path(tmp.path()).unwrap();
     }
 
     fn password() -> Secret {

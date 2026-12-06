@@ -1024,13 +1024,14 @@ mod tests {
     fn steady_events_keep_a_slow_operation_alive() {
         let timings = ClientTimings {
             poll_interval: Duration::from_millis(10),
-            inactivity_timeout: Duration::from_millis(150),
-            cancel_grace: Duration::from_millis(50),
+            inactivity_timeout: Duration::from_millis(750),
+            cancel_grace: Duration::from_secs(1),
         };
         let (mut client, worker) = harness(timings, |mut lines, mut out| {
             let req = lines.next_json().unwrap();
             let id = req["id"].as_u64().unwrap();
-            for i in 0..10u64 {
+            // Run longer than the idle deadline while allowing for CI scheduling delays.
+            for i in 0..20u64 {
                 thread::sleep(Duration::from_millis(50));
                 send(
                     &mut out,
@@ -1046,7 +1047,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(seen, 10);
+        assert_eq!(seen, 20);
         worker.join().unwrap();
     }
 

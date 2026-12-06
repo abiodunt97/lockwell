@@ -88,6 +88,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev
 
+      # Storage tests mount tmpfs and bind mounts in their own user and mount namespaces.
+      # Ubuntu's AppArmor policy may require permission for unshare to set up that namespace.
+      - name: Check Linux storage mount namespaces
+        if: runner.os == 'Linux'
+        run: |
+          probe="$(mktemp -d)"
+          trap 'rmdir "$probe"' EXIT
+          if ! unshare --user --map-root-user --mount -- mount -t tmpfs tmpfs "$probe"; then
+            test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile lockwell-ci-unshare /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            unshare --user --map-root-user --mount -- mount -t tmpfs tmpfs "$probe"
+          fi
+
       # The desktop crate embeds apps/desktop/dist at compile time, and tauri-codegen
       # panics when it's missing (it's gitignored). So this must run before every cargo
       # step below, on every OS.
@@ -171,7 +189,7 @@ jobs:
       # The real-worker tests check that the worker's hello reports a mount provider
       # exactly when LOCKWELL_EXPECT_MOUNT=1. Whether a runner image ships one isn't up
       # to us (the Linux provider counts as available as soon as fusermount3 runs), so
-      # ask the worker itself. No test mounts anything either way.
+      # ask the worker itself. When it finds a provider, the worker tests exercise real mounts.
       - name: Ask the worker for its mount providers
         id: mount
         env:
@@ -194,6 +212,7 @@ jobs:
           LOCKWELL_WORKER_JAR: ${{ steps.worker.outputs.jar }}
           LOCKWELL_REQUIRE_WORKER: "1"
           LOCKWELL_EXPECT_MOUNT: ${{ steps.mount.outputs.expect }}
+          LOCKWELL_EXPECT_STORAGE_MOUNT: ${{ runner.os == 'Linux' && '1' || steps.mount.outputs.expect }}
         run: cargo test --workspace --all-features --locked
 
       - name: Test the fixture generator

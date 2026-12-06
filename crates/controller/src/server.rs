@@ -734,7 +734,7 @@ mod tests {
         #[cfg(unix)]
         let path = std::fs::canonicalize(tmp.path()).unwrap();
         #[cfg(windows)]
-        let path = tmp.path().to_path_buf();
+        let path = lockwell_platform::long_selection_path(tmp.path()).unwrap();
         let source = path.join("Scan 2025-01.pdf");
         std::fs::write(&source, b"synthetic scan").unwrap();
         let dirs = AppDirs::under_base(&path).unwrap();

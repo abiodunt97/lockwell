@@ -9,7 +9,7 @@
 //!   (Docker needs `--cap-add SYS_ADMIN`).
 //!
 //! Where that isn't possible the test prints `SKIPPED` and why, and passes, unless
-//! `LOCKWELL_EXPECT_MOUNT=1` says mounts must work here.
+//! `LOCKWELL_EXPECT_STORAGE_MOUNT=1` (or `LOCKWELL_EXPECT_MOUNT=1` when unset) requires them.
 //!
 //! The integration tests include this file with `#[path]`, so it only uses `std`, `libc`
 //! and `tempfile`.
@@ -20,12 +20,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const EXPECT_MOUNT_ENV: &str = "LOCKWELL_EXPECT_MOUNT";
+const EXPECT_STORAGE_MOUNT_ENV: &str = "LOCKWELL_EXPECT_STORAGE_MOUNT";
 #[cfg(target_os = "linux")]
 const CHILD_ENV: &str = "LOCKWELL_TEST_IN_MOUNT_NAMESPACE";
 
 /// A mount test can't run here: a failure with `LOCKWELL_EXPECT_MOUNT=1`, a skip otherwise.
 fn unavailable(test: &str, why: &str) {
-    assert!(std::env::var(EXPECT_MOUNT_ENV).as_deref() != Ok("1"), "{test}: {EXPECT_MOUNT_ENV}=1 but {why}");
+    let required_by = if std::env::var_os(EXPECT_STORAGE_MOUNT_ENV).is_some() {
+        EXPECT_STORAGE_MOUNT_ENV
+    } else {
+        EXPECT_MOUNT_ENV
+    };
+    assert!(std::env::var(required_by).as_deref() != Ok("1"), "{test}: {required_by}=1 but {why}");
     println!("SKIPPED {test}: {why}");
 }
 

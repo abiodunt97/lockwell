@@ -523,7 +523,7 @@ mod tests {
         #[cfg(unix)]
         return std::fs::canonicalize(tmp.path()).unwrap();
         #[cfg(not(unix))]
-        tmp.path().to_path_buf()
+        lockwell_platform::long_selection_path(tmp.path()).unwrap()
     }
 
     #[test]

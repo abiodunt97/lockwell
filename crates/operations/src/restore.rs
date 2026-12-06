@@ -807,7 +807,7 @@ mod tests {
             #[cfg(unix)]
             let root = fs::canonicalize(tmp.path()).unwrap();
             #[cfg(not(unix))]
-            let root = tmp.path().to_path_buf();
+            let root = lockwell_platform::long_selection_path(tmp.path()).unwrap();
             let share = root.join("share");
             fs::create_dir_all(&share).unwrap();
             let faults = Arc::new(ScriptedFaults::new());

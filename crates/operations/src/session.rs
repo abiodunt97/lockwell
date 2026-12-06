@@ -712,7 +712,7 @@ mod tests {
         #[cfg(unix)]
         return fs::canonicalize(tmp.path()).unwrap();
         #[cfg(not(unix))]
-        return tmp.path().to_path_buf();
+        return lockwell_platform::long_selection_path(tmp.path()).unwrap();
     }
 
     /// Protects a synthetic folder under `root` with `engines` and returns the context and the

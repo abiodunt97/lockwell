@@ -95,7 +95,7 @@ impl Home {
         #[cfg(unix)]
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         #[cfg(not(unix))]
-        let root = tmp.path().to_path_buf();
+        let root = lockwell_platform::long_selection_path(tmp.path()).unwrap();
         let home = root.join("home");
         // macOS counts everything under /private, its temp folders included, as a system
         // location that can't be protected. Items go where a user keeps them: the home folder.

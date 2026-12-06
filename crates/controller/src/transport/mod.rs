@@ -375,6 +375,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("Home");
         let home = Endpoint::for_home(&AppDirs::under_base(&base).unwrap()).unwrap();
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&home.dir).unwrap();
+            std::fs::write(home.dir.join("fixture"), b"same runtime folder").unwrap();
+        }
         let other = Endpoint::for_home(&AppDirs::under_base(&tmp.path().join("Other")).unwrap()).unwrap();
         assert_ne!(home, other);
         assert_ne!(home, Endpoint::for_user(&AppDirs::under_base(&base).unwrap()).unwrap());
@@ -386,7 +391,16 @@ mod tests {
         }
         for spelling in spellings {
             let dirs = AppDirs::under_base(std::path::Path::new(&spelling)).unwrap();
-            assert_eq!(Endpoint::for_home(&dirs).unwrap(), home, "{spelling}");
+            let endpoint = Endpoint::for_home(&dirs).unwrap();
+            #[cfg(unix)]
+            assert_eq!(endpoint, home, "{spelling}");
+            #[cfg(windows)]
+            {
+                // Windows retains the supplied case in PathBuf. Check the pipe name
+                // and confirm that both spellings reach the same runtime folder.
+                assert_eq!(endpoint.name_file.file_name(), home.name_file.file_name(), "{spelling}");
+                assert_eq!(std::fs::read(endpoint.dir.join("fixture")).unwrap(), b"same runtime folder", "{spelling}");
+            }
         }
         assert!(!home.describe().contains("Home"), "the endpoint description must not show the path");
     }

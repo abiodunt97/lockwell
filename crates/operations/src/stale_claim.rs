@@ -523,7 +523,7 @@ mod tests {
         #[cfg(unix)]
         let root = fs::canonicalize(tmp.path()).unwrap();
         #[cfg(not(unix))]
-        let root = tmp.path().to_path_buf();
+        let root = lockwell_platform::long_selection_path(tmp.path()).unwrap();
         let engine = MockController::new();
         engine.enable_fake_mount(true);
         let source = root.join("share").join("Stale data");
