@@ -1223,6 +1223,12 @@ mod tests {
         fixtures().join(name).to_string_lossy().into_owned()
     }
 
+    fn finder_url(verb: &str, path: &str) -> tauri::Url {
+        let mut url = tauri::Url::parse(&format!("lockwell://{verb}")).unwrap();
+        url.query_pairs_mut().append_pair("path", path);
+        url
+    }
+
     /// Windows and macOS (by default) ignore case in names. Linux doesn't.
     const NAMES_IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
@@ -1361,40 +1367,42 @@ mod tests {
     /// give the routes the verb and path give as arguments. Anything else is invalid.
     #[test]
     fn finder_requests_become_the_same_routes_as_arguments() {
-        let route = |url: &str| finder_request_route(&tauri::Url::parse(url).unwrap());
-        assert_eq!(
-            route("lockwell://lock?path=/Users/sam/Tax%20%2B%20receipts%20%26%20more%20%3D%23%3Fe%CC%81.lwfolder"),
-            Route::Lock(PathBuf::from("/Users/sam/Tax + receipts & more =#?e\u{301}.lwfolder"))
-        );
-        assert_eq!(
-            route("lockwell://protect-folder?path=/Users/sam/Finance"),
-            Route::Protect(PathBuf::from("/Users/sam/Finance"))
-        );
-        assert_eq!(route("lockwell://protect-file?path=/a/b.pdf"), Route::ProtectFile(PathBuf::from("/a/b.pdf")));
-        assert_eq!(route("lockwell://open?path=/a/b.lwfile"), Route::Open(PathBuf::from("/a/b.lwfile")));
-        assert_eq!(
-            route("lockwell://change-password?path=/a/b.lwfile"),
-            Route::ChangePassword(PathBuf::from("/a/b.lwfile"))
-        );
-        assert_eq!(route("lockwell://restore?path=/a/b.lwfolder"), Route::Restore(PathBuf::from("/a/b.lwfolder")));
-        for invalid in [
-            "lockwell://auto-lock?path=/a/b.lwfolder",
-            "lockwell://lock-warning?path=/a/b.lwfolder",
-            "lockwell://reminder?path=/a/b.lwfolder",
-            "lockwell://open?path=/a/b.pdf",
-            "lockwell://lock?path=relative.lwfolder",
-            "lockwell://lock?path=/a/b.lwfolder&path=/c/d.lwfolder",
-            "lockwell://lock?path=/a/b.lwfolder&x=1",
-            "lockwell://lock?file=/a/b.lwfolder",
-            "lockwell://lock",
-            "lockwell://lock/extra?path=/a/b.lwfolder",
-            "lockwell://lock?path=/a/b.lwfolder#x",
-            "lockwell://user@lock?path=/a/b.lwfolder",
-            "lockwell://lock:8080?path=/a/b.lwfolder",
-            "other://lock?path=/a/b.lwfolder",
-            "https://lock/?path=/a/b.lwfolder",
+        let folder = fixture("Tax + receipts & more =#e\u{301}.lwfolder");
+        let protected_file = fixture("b.lwfile");
+        let plain_folder = fixture("Finance");
+        let plain_file = fixture("b.pdf");
+        for (verb, path, expected) in [
+            ("lock", &folder, Route::Lock(PathBuf::from(&folder))),
+            ("protect-folder", &plain_folder, Route::Protect(PathBuf::from(&plain_folder))),
+            ("protect-file", &plain_file, Route::ProtectFile(PathBuf::from(&plain_file))),
+            ("open", &protected_file, Route::Open(PathBuf::from(&protected_file))),
+            ("change-password", &protected_file, Route::ChangePassword(PathBuf::from(&protected_file))),
+            ("restore", &folder, Route::Restore(PathBuf::from(&folder))),
         ] {
-            assert_eq!(route(invalid), Route::Invalid, "{invalid}");
+            assert_eq!(finder_request_route(&finder_url(verb, path)), expected, "{verb}");
+        }
+        assert_eq!(finder_request_route(&finder_url("open", &plain_file)), Route::Invalid);
+
+        let lock = finder_url("lock", &folder);
+        let query = lock.query().unwrap();
+        let encoded_path = query.strip_prefix("path=").unwrap();
+        for invalid in [
+            format!("lockwell://auto-lock?{query}"),
+            format!("lockwell://lock-warning?{query}"),
+            format!("lockwell://reminder?{query}"),
+            "lockwell://lock?path=relative.lwfolder".into(),
+            format!("{lock}&{query}"),
+            format!("{lock}&x=1"),
+            format!("lockwell://lock?file={encoded_path}"),
+            "lockwell://lock".into(),
+            format!("lockwell://lock/extra?{query}"),
+            format!("{lock}#x"),
+            format!("lockwell://user@lock?{query}"),
+            format!("lockwell://lock:8080?{query}"),
+            format!("other://lock?{query}"),
+            format!("https://lock/?{query}"),
+        ] {
+            assert_eq!(finder_request_route(&tauri::Url::parse(&invalid).unwrap()), Route::Invalid, "{invalid}");
         }
     }
 
@@ -1443,12 +1451,9 @@ mod tests {
     /// requests and the app's windows still do.
     #[test]
     fn only_a_window_a_lockwell_url_opened_is_marked_as_such() {
-        let urls: Vec<tauri::Url> =
-            ["file:///Users/sam/Finance.lwfolder", "lockwell://open?path=/Users/sam/Finance.lwfolder"]
-                .iter()
-                .map(|url| tauri::Url::parse(url).unwrap())
-                .collect();
-        let item = PathBuf::from("/Users/sam/Finance.lwfolder");
+        let path = fixture("Finance.lwfolder");
+        let item = PathBuf::from(&path);
+        let urls = [tauri::Url::from_file_path(&item).unwrap(), finder_url("open", &path)];
         assert_eq!(
             opened_routes(&urls),
             vec![(Route::Open(item.clone()), Origin::App), (Route::Open(item.clone()), Origin::Url)]
