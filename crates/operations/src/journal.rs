@@ -216,6 +216,16 @@ pub struct Journal {
     dir: PathBuf,
 }
 
+pub(crate) struct ConversionLock(File);
+
+impl Drop for ConversionLock {
+    fn drop(&mut self) {
+        // A Unix child briefly inherits the descriptor between fork and exec. Explicitly
+        // release the lock even if that child still has the same open file description.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Journal {
     /// Use `dir` (created if missing, must be a real directory). The caller is responsible
     /// for making it private (platform `ensure_private_dir`).
@@ -241,7 +251,7 @@ impl Journal {
 
     /// Serialize conversion and recovery processes that share this private local journal.
     /// The OS releases the lock on process exit, including after a crash.
-    pub(crate) fn lock_conversion(&self) -> LwResult<File> {
+    pub(crate) fn lock_conversion(&self) -> LwResult<ConversionLock> {
         let path = self.dir.join("conversion.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -251,7 +261,7 @@ impl Journal {
             .open(path)
             .map_err(|e| fsx::map_io_error(ErrorCode::Internal, "opening the conversion lock", &e))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(ConversionLock(file)),
             Err(TryLockError::WouldBlock) => {
                 Err(LwError::new(ErrorCode::ItemBusy, "another conversion or recovery is active"))
             }
@@ -435,6 +445,19 @@ mod tests {
         j.complete(r.operation_id).unwrap();
         assert!(j.list().unwrap().is_empty());
         j.complete(r.operation_id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_conversion_releases_its_lock_even_with_an_inherited_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&tmp.path().join("journal")).unwrap();
+        let lock = journal.lock_conversion().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(matches!(journal.lock_conversion(), Err(error) if error.code == ErrorCode::ItemBusy));
+        drop(lock);
+        let _next = journal.lock_conversion().unwrap();
+        drop(inherited);
     }
 
     #[test]
