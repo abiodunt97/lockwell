@@ -9,10 +9,8 @@
 
 [graph]
 all-features = true
-# Only the targets Lockwell builds for. Without this list cargo-deny checks the
-# dependencies of every platform Rust knows, including the Linux gtk and zbus crates that
-# Tauri needs there. The desktop app's Tauri dependencies are cfg(windows) only, so those
-# crates aren't in any of these graphs. Check with:
+# Only the targets Lockwell builds for. The Linux desktop graph includes GTK and D-Bus
+# dependencies through Tauri and its single-instance plugin. Check with:
 #   cargo metadata --format-version 1 --all-features --locked --filter-platform <target>
 targets = [
   "x86_64-pc-windows-msvc",
@@ -34,12 +32,12 @@ yanked = "deny"
 # { id = "RUSTSEC-0000-0000", reason = "not reachable: we never call X, see #123" },
 # Only add an entry for a crate that stays in the graph of a target listed under [graph].
 ignore = [
-  # chrono 0.4.45, Windows graph only. It's an optional dependency of serde_with, which
-  # tauri-utils uses. cargo metadata lists it for x86_64-pc-windows-msvc, which cargo-deny
-  # reads, but `cargo tree --target all -i chrono` prints nothing: no target compiles it.
-  # If cargo-deny reports this entry as unused, delete it. Remove it too when chrono
-  # leaves Cargo.lock.
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no known vulnerability) and only reaches the Windows graph as an optional serde_with dependency under tauri-utils that no target compiles" },
+  # Linux desktop dependencies. Keep accepting only these maintenance advisories while
+  # Tauri uses GTK 3 and its single-instance plugin uses zbus 5.
+  { id = "RUSTSEC-2024-0370", reason = "build-time dependency of the Linux GTK bindings required by Tauri; maintenance advisory, https://gitlab.com/CreepySkeleton/proc-macro-error/-/issues/20" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant moved into zbus 6; the Tauri single-instance plugin requires zbus 5 on Linux, https://github.com/z-galaxy/zbus/issues/2043" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names moved into zbus 6; the Tauri single-instance plugin requires zbus 5 on Linux, https://github.com/z-galaxy/zbus/issues/2043" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive moved into zbus 6; the Tauri single-instance plugin requires zbus 5 on Linux, https://github.com/z-galaxy/zbus/issues/2043" },
 ]
 
 [licenses]

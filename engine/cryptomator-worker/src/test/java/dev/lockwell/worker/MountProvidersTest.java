@@ -119,6 +119,21 @@ class MountProvidersTest {
     }
 
     @Test
+    void macFuseMountsThroughFskitFromMacOs154() {
+        assertTrue(MountProviders.macFuseUsesFskit("26.7.1"));
+        assertTrue(MountProviders.macFuseUsesFskit("15.4"));
+        assertTrue(MountProviders.macFuseUsesFskit("16.0"));
+        assertFalse(MountProviders.macFuseUsesFskit("15.3.2"));
+        assertFalse(MountProviders.macFuseUsesFskit("14.7"));
+        assertFalse(MountProviders.macFuseUsesFskit("not a version"));
+        assertFalse(MountProviders.macFuseUsesFskit(null));
+        assertEquals("-ovolname=Lockwell,auto_xattr -obackend=fskit",
+                MountProviders.withBackend("-ovolname=Lockwell,auto_xattr,backend=kext", "fskit"));
+        assertEquals("-oumask=0077 -obackend=fskit",
+                MountProviders.withBackend(MountProviders.withUmask("-oallow_other", "0077"), "fskit"));
+    }
+
+    @Test
     void withUmaskReplacesAnyMaskAndKeepsTheRest() {
         assertEquals("-ouid=-1 -ogid=-1 -oumask=0077", MountProviders.withUmask("-ouid=-1 -ogid=-1", "0077"));
         assertEquals("-ouid=-1,ro -oumask=0277", MountProviders.withUmask("-ouid=-1,umask=0000,ro", "0277"));

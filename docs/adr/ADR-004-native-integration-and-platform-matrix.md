@@ -62,7 +62,17 @@ inside Explorer, Finder or Nautilus.
 - Mount drivers are external dependencies with their own licences, installers and OS
   approval steps.
 - Each platform needs its own signing, packaging and test effort.
-- Status today: none of the native integrations exist. The WP1 work runs on Windows only.
+- Status today: Windows has legacy Explorer verbs and file types, registered per user. macOS
+  has the 2 document types and a Finder Sync extension in an app bundle built by
+  `scripts/bundle-macos.sh`, registered with `lockwell register-shell`. It opens a
+  double-clicked item in its unlock prompt, and the extension monitors `/` and hands choices to
+  the app as `lockwell://` URLs (tested on macOS 26, ad-hoc signed). Linux has a per-user
+  desktop entry, MIME types and a Nautilus script (`lockwell register-shell`). The modern
+  Windows menu, a Quick Action, Finder badges, a Nautilus extension and signed packages don't
+  exist yet. Tests run on all 3 OSes. Mounting is tested with WinFsp, with FUSE 3 on Linux and
+  with macFUSE 5.5 on macOS 26. On macOS 15.4 and later Lockwell mounts through macFUSE's
+  FSKit backend, never its kernel extension, with its own adapter for what FSKit needs
+  (owners, AppleDouble files). The route tested so far is macFUSE through FSKit.
 
 ## Decision needed from the product owner
 
@@ -71,5 +81,11 @@ inside Explorer, Finder or Nautilus.
 - [ ] Whether Windows on ARM is in the first release.
 - [ ] Which Linux file managers beyond Nautilus, and in which order.
 - [ ] Windows packaging route for app identity (MSIX or sparse package).
-- [ ] Driver installation policy: bundled installer, guided download, or user installs it.
+- [x] Driver installation policy: bundled installer, guided download, or user installs it.
+      macOS: a guided download (2026-12-06). When an unlock finds no usable macFUSE, the app
+      offers to install 1 pinned release. After the user clicks, it downloads it, checks the
+      SHA-256, Apple's notarization and the author's signature (team `3T5GSNBU6W`), and
+      installs it through macOS's own password prompt. Then it opens System Settings, where
+      the user turns on the file system extension, and continues the unlock once it's on.
+      Windows (WinFsp) and Linux (FUSE 3) aren't decided yet.
 - [ ] Accept that macOS menus only appear in locations registered with Finder Sync.

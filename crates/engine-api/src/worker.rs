@@ -29,8 +29,9 @@ use serde::de::DeserializeOwned;
 use crate::client::{ClientState, ClientTimings, ProtocolClient};
 use crate::engine::{
     CloseReport, EngineCapabilities, EngineInfo, MountActivity, MountInfo, MountTarget, TreeEntry, TreeEntryKind,
-    TreeSummary, VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password,
-    check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
+    TreeSummary, UnmountOutcome, VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path,
+    check_password, check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem,
+    next_engine_instance,
 };
 use crate::protocol::{
     AuditVaultResult, AuthenticateResult, EmptyResult, EntryEvent, Event, HelloResult, InitializeResult, InnerStr,
@@ -55,6 +56,20 @@ const JVM_INJECTION_ENV: [&str; 5] =
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// True when the locale that sets the character set names UTF-8. POSIX order: the first of
+/// `LC_ALL`, `LC_CTYPE` and `LANG` that's set and not empty counts. Nothing set is the
+/// `C` locale, which is ASCII.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn locale_is_utf8(lookup: impl Fn(&str) -> Option<OsString>) -> bool {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(value) = lookup(name).filter(|value| !value.is_empty()) {
+            let value = value.to_string_lossy().to_ascii_lowercase();
+            return value.contains("utf-8") || value.contains("utf8");
+        }
+    }
+    false
+}
 
 /// How to start the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +106,9 @@ impl WorkerConfig {
     }
 
     /// Find the runtime and the worker jar: in debug builds `LOCKWELL_JAVA` and
-    /// `LOCKWELL_WORKER_JAR` first, then `<exe dir>/runtime/bin/java(.exe)` and
-    /// `<exe dir>/engine/lockwell-worker.jar`. `DEPENDENCY_MISSING` if a file
+    /// `LOCKWELL_WORKER_JAR` first, then `<base>/runtime/bin/java(.exe)` and
+    /// `<base>/engine/lockwell-worker.jar`. The base is the program's folder, or in a macOS
+    /// app bundle its `Contents/Resources` (see [`bundled_base`]). `DEPENDENCY_MISSING` if a file
     /// isn't there. A variable that is set must name an existing absolute file: there is no
     /// silent fallback.
     ///
@@ -123,16 +139,17 @@ impl WorkerConfig {
         error_dir: PathBuf,
     ) -> LwResult<Self> {
         let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+        let base = exe_dir.map(bundled_base);
         let java = pick_file(
             env_java,
             Self::ENV_JAVA,
-            exe_dir.map(|d| d.join("runtime").join("bin").join(java_name)),
+            base.as_ref().map(|d| d.join("runtime").join("bin").join(java_name)),
             "the bundled Java runtime",
         )?;
         let jar = pick_file(
             env_jar,
             Self::ENV_WORKER_JAR,
-            exe_dir.map(|d| d.join("engine").join(Self::JAR_FILE_NAME)),
+            base.as_ref().map(|d| d.join("engine").join(Self::JAR_FILE_NAME)),
             "the engine worker",
         )?;
         Ok(Self::new(java, jar, error_dir))
@@ -178,6 +195,19 @@ impl WorkerConfig {
         ];
         args.push(self.jar.clone().into_os_string());
         Ok(args)
+    }
+}
+
+/// Where the bundled runtime and worker live for a program in `exe_dir`. In a macOS app
+/// bundle the program is in `Contents/MacOS`, which code signing reserves for signed code, so
+/// they're in `Contents/Resources`. Everywhere else they're next to the program.
+fn bundled_base(exe_dir: &Path) -> PathBuf {
+    let in_app_bundle = cfg!(target_os = "macos")
+        && exe_dir.file_name().is_some_and(|name| name == "MacOS")
+        && exe_dir.parent().and_then(Path::file_name).is_some_and(|name| name == "Contents");
+    match exe_dir.parent() {
+        Some(contents) if in_app_bundle => contents.join("Resources"),
+        _ => exe_dir.to_path_buf(),
     }
 }
 
@@ -486,6 +516,14 @@ impl WorkerEngine {
         for name in JVM_INJECTION_ENV {
             cmd.env_remove(name);
         }
+        // Java on Linux reads and writes file names in the locale's character set. Without a
+        // UTF-8 locale (LANG unset, as in some services, SSH sessions and minimal desktops)
+        // that's ASCII, and every name outside it fails with PATH_UNSAFE. macOS always uses
+        // UTF-8 for file names.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if !locale_is_utf8(|name| std::env::var_os(name)) {
+            cmd.env("LC_ALL", "C.UTF-8");
+        }
         if let Some(dir) = config.jar.parent().filter(|d| d.is_absolute() && d.is_dir()) {
             cmd.current_dir(dir);
         }
@@ -493,6 +531,15 @@ impl WorkerEngine {
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        // A process group of its own: Ctrl-C or a hang-up in the terminal that started the
+        // controller goes to the terminal's foreground group and would otherwise end the
+        // worker through the JVM's signal handler, with no graceful unmount of the mounts it
+        // serves. The controller stops workers through the protocol (stdin), never by signal.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
         let mut child = cmd
             .spawn()
@@ -632,6 +679,7 @@ impl WorkerEngine {
                 mount_root: c.mount_root,
                 audit_vault: c.audit_vault,
                 mount_activity: c.mount_activity,
+                failed_writes: c.failed_writes,
                 mount: c.mount,
                 mount_providers: c.mount_providers,
             },
@@ -1084,10 +1132,20 @@ impl VaultEngine for WorkerEngine {
         self.require(self.info.capabilities.mount_activity, "reporting mount activity")?;
         let r: MountActivityResult =
             self.run(RequestOp::MountActivity { handle: vault.wire() }, None, &mut reject_events)?;
-        Ok(MountActivity { open_handles: r.open_handles, idle: Duration::from_millis(r.idle_millis) })
+        Ok(MountActivity {
+            open_handles: r.open_handles,
+            idle: Duration::from_millis(r.idle_millis),
+            failed_writes: r.failed_writes,
+        })
     }
 
     fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
+        self.unmount_outcome(vault).map(|outcome| outcome.report)
+    }
+
+    /// A clean answer, or one that says the mount is gone, stops counting the handle as
+    /// mounted: the worker serves nothing there any more.
+    fn unmount_outcome(&mut self, vault: &VaultHandle) -> LwResult<UnmountOutcome> {
         vault.check_owner(self.instance)?;
         let r: UnmountResult = self.run(RequestOp::Unmount { handle: vault.wire() }, None, &mut reject_events)?;
         let report = match r.status {
@@ -1096,10 +1154,16 @@ impl VaultEngine for WorkerEngine {
             UnmountStatus::StorageUnavailable => CloseReport::StorageUnavailable,
             UnmountStatus::Uncertain => CloseReport::Uncertain,
         };
-        if report == CloseReport::Clean {
+        // A clean answer always means the mount is gone, whatever an odd `mounted` says.
+        let mounted = if report == CloseReport::Clean {
+            Some(false)
+        } else {
+            r.mounted
+        };
+        if mounted == Some(false) {
             self.mounted.remove(vault.wire());
         }
-        Ok(report)
+        Ok(UnmountOutcome { report, mounted, failed_writes: r.failed_writes })
     }
 
     fn shutdown(mut self: Box<Self>) -> LwResult<()> {
@@ -1158,6 +1222,22 @@ impl Drop for WorkerEngine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_locale_counts_as_utf8_only_when_it_names_utf8() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
+        };
+        assert!(!locale_is_utf8(env(&[])), "nothing set is the C locale");
+        assert!(locale_is_utf8(env(&[("LANG", "en_GB.UTF-8")])));
+        assert!(locale_is_utf8(env(&[("LANG", "C.utf8")])));
+        assert!(!locale_is_utf8(env(&[("LANG", "POSIX")])));
+        assert!(!locale_is_utf8(env(&[("LANG", "de_DE.ISO-8859-1")])));
+        // LC_ALL wins over LC_CTYPE, which wins over LANG. Empty values don't count.
+        assert!(!locale_is_utf8(env(&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")])));
+        assert!(locale_is_utf8(env(&[("LC_ALL", ""), ("LC_CTYPE", "C.UTF-8"), ("LANG", "C")])));
+        assert!(!locale_is_utf8(env(&[("LC_CTYPE", "C"), ("LANG", "en_US.UTF-8")])));
+    }
+
     fn touch(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"x").unwrap();
@@ -1195,6 +1275,26 @@ mod tests {
             WorkerConfig::discover_from(None, Some(OsString::new()), Some(&exe_dir), dir.path().join("err")).unwrap();
         assert_eq!(cfg.java, java);
         assert_eq!(cfg.jar, jar);
+    }
+
+    #[test]
+    fn a_macos_app_bundle_keeps_the_runtime_and_worker_in_its_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Lockwell.app").join("Contents");
+        let exe_dir = contents.join("MacOS");
+        let base = if cfg!(target_os = "macos") {
+            contents.join("Resources")
+        } else {
+            exe_dir.clone()
+        };
+        let java = base.join("runtime").join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+        let jar = base.join("engine").join(WorkerConfig::JAR_FILE_NAME);
+        touch(&java);
+        touch(&jar);
+        let cfg = WorkerConfig::discover_from(None, None, Some(&exe_dir), dir.path().join("err")).unwrap();
+        assert_eq!((cfg.java, cfg.jar), (java, jar));
+        // Only a real bundle layout counts: a folder named MacOS elsewhere is a plain folder.
+        assert_eq!(bundled_base(&dir.path().join("MacOS")), dir.path().join("MacOS"));
     }
 
     #[test]

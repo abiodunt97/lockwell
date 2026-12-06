@@ -1,8 +1,10 @@
 //! Command-line entry point for the local conversion workflows.
 //!
 //! Exit codes: 0 success, 1 error, 2 usage error, 3 when the error needs recovery
-//! (`RECOVERY_REQUIRED`, `PLAINTEXT_CLEANUP_INCOMPLETE` or `WRITE_OUTCOME_UNKNOWN`). An
-//! error prints `Error CODE: <action>` and then `Details: <message>` on stderr. The action
+//! (`RECOVERY_REQUIRED`, `PLAINTEXT_CLEANUP_INCOMPLETE` or `WRITE_OUTCOME_UNKNOWN`), 4 when
+//! `lock` locked the item but the last changes to some files didn't reach storage. An
+//! error prints `Error CODE: <action>` and then `Details: <message>` on stderr, and exit code 4
+//! prints `Warning: <message>`. The action
 //! is the code's user action, or for a problem with the CLI's own input (a refused password
 //! line, no console to ask for a password in) an action about that input.
 
@@ -36,7 +38,8 @@ Automation:
   A line that starts with a UTF-8 byte order mark is refused. Without --password-stdin
   and without a console window to type in, a command that needs a password fails at once.
   --yes answers the confirmations: for protect and protect-file, that programs writing to
-  the folder or file are closed. For recover-claim, that no other device has the item open.
+  the folder or file are closed. For recover-claim, that no other device has the item open,
+  or with a folder, that no device is protecting anything in it.
   open --no-launch only unlocks: it starts no file manager and no app, and prints the
   session, the mount point and, for a protected file, the file's path.
   LOCKWELL_HOME=<absolute folder> keeps every local file and the controller endpoint under
@@ -50,7 +53,8 @@ Originals:
   be read, they stop with exit code 2 before anything changes.
 
 Exit codes: 0 success, 1 error, 2 usage error, 3 recovery needed (RECOVERY_REQUIRED,
-PLAINTEXT_CLEANUP_INCOMPLETE or WRITE_OUTCOME_UNKNOWN).";
+PLAINTEXT_CLEANUP_INCOMPLETE or WRITE_OUTCOME_UNKNOWN), 4 locked, but the last changes to
+some files didn't reach storage.";
 
 #[derive(Parser)]
 #[command(version, about = "Lockwell development CLI for disposable folders and files", after_help = AUTOMATION_HELP)]
@@ -62,7 +66,8 @@ struct Cli {
     password_stdin: bool,
     /// Answer yes to the confirmations. For protect and protect-file: programs writing to the
     /// folder or file are closed and backups may still hold plaintext (the same as
-    /// --acknowledge-quiescence). For recover-claim: no other device has the item open.
+    /// --acknowledge-quiescence). For recover-claim: no other device has the item open, or
+    /// with a folder, no device is protecting anything in it.
     #[arg(long, global = true)]
     yes: bool,
     #[command(subcommand)]
@@ -143,7 +148,8 @@ enum Command {
     },
     /// Gracefully close the decrypted view for a session.
     Lock { session_or_launcher: String },
-    /// List the controller's active sessions.
+    /// List the controller's active sessions, then the notices of locks nobody asked for
+    /// (inactivity, a lost claim, a shutdown) that the desktop app hasn't shown.
     Sessions,
     /// Ask the controller to lock its sessions and exit.
     Shutdown,
@@ -195,9 +201,11 @@ enum Command {
     },
     /// Recover a password change using both the current and replacement passwords.
     RecoverPasswordChange { operation_id: String },
-    /// Clear a claim that a crash, a killed process or a reboot left behind, so the item can
-    /// be opened again. Shows the claim and checks that nothing on this computer still uses
-    /// the item first. Asks for confirmation unless --yes is given.
+    /// Clear a claim that a crash, a killed process or a reboot left behind. Give a launcher
+    /// for the claim on that item, so it can be opened again. Give a folder for the claim
+    /// that lets only 1 protect run at a time in it, which a protect that stopped while it
+    /// was starting can leave behind. Shows the claim and checks that nothing on this
+    /// computer still uses it first. Asks for confirmation unless --yes is given.
     RecoverClaim { path: PathBuf },
     /// Show the settings, or change them with the options below. The keep-original setting
     /// decides what protect and protect-file do with the original when neither
@@ -212,7 +220,7 @@ enum Command {
         /// or closed, and opening the item through Lockwell.
         #[arg(long, value_name = "SECS", value_parser = parse_idle_timeout)]
         idle_timeout: Option<u64>,
-        /// Lock every unlocked item when the Windows session locks.
+        /// Lock every unlocked item when the computer's session locks.
         #[arg(long, value_name = "on|off")]
         lock_on_session_lock: Option<Switch>,
         /// How items in a folder that a sync service (OneDrive, Dropbox and others) copies to
@@ -224,12 +232,13 @@ enum Command {
     },
     /// Check the configured worker and discover local mount providers.
     Doctor,
-    /// Register the .lwfolder and .lwfile types and the "Lock folder..." and "Lock file..."
-    /// Explorer entries for this user.
-    #[cfg(windows)]
+    /// Register the .lwfolder and .lwfile types for this user, with the "Lock folder..." and
+    /// "Lock file..." Explorer entries on Windows, the app menu entry and the Nautilus "Lock
+    /// with Lockwell" script on Linux, and the app bundle and its Finder entries on macOS.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     RegisterShell,
     /// Remove Lockwell's file associations and context menu entries for this user.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     UnregisterShell,
 }
 
@@ -321,21 +330,39 @@ pub(crate) struct Failure {
     /// A problem with how the command was called that only shows after clap accepted it.
     /// It exits with 2, like the usage errors clap reports.
     pub(crate) usage: bool,
+    /// The command did what it was asked, but changes were lost on the way. Only the message
+    /// is shown, as a warning, and it exits with [`LOST_CHANGES_EXIT_CODE`].
+    pub(crate) lost_changes: bool,
 }
+
+/// `lock` locked the item, but the last changes to some files didn't reach storage.
+const LOST_CHANGES_EXIT_CODE: u8 = 4;
 
 impl Failure {
     pub(crate) fn with_action(error: LwError, action: &'static str) -> Self {
-        Self { error, action, usage: false }
+        Self { error, action, usage: false, lost_changes: false }
     }
 
     pub(crate) fn usage(error: LwError, action: &'static str) -> Self {
-        Self { error, action, usage: true }
+        Self { error, action, usage: true, lost_changes: false }
+    }
+
+    /// A command that worked, with a warning that changes were lost.
+    fn lost_changes(message: String) -> Self {
+        Self {
+            error: LwError::new(ErrorCode::WriteOutcomeUnknown, message),
+            action: "",
+            usage: false,
+            lost_changes: true,
+        }
     }
 
     /// The process exit code for this failure.
     fn exit_code(&self) -> u8 {
         if self.usage {
             2
+        } else if self.lost_changes {
+            LOST_CHANGES_EXIT_CODE
         } else {
             exit_code(self.error.code)
         }
@@ -344,7 +371,7 @@ impl Failure {
 
 impl From<LwError> for Failure {
     fn from(error: LwError) -> Self {
-        Self { action: error.code.user_action(), error, usage: false }
+        Self { action: error.code.user_action(), error, usage: false, lost_changes: false }
     }
 }
 
@@ -356,9 +383,28 @@ fn exit_code(code: ErrorCode) -> u8 {
     }
 }
 
-/// What the CLI prints for an error: the code with its action, then the details.
+/// What the CLI prints for an error: the code with its action, then the details. Lost
+/// changes after a command that worked are a warning with only the message.
 fn error_text(failure: &Failure) -> String {
+    if failure.lost_changes {
+        return format!("Warning: {}", failure.error.message);
+    }
     format!("Error {}: {}\nDetails: {}", failure.error.code, failure.action, failure.error.message)
+}
+
+/// The warning after a lock whose last changes to `files` files didn't reach storage. Names
+/// are never known: the worker doesn't send them.
+fn lost_changes_text(name: &str, files: u64) -> String {
+    let files = if files == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{files} files")
+    };
+    format!(
+        "{name} is locked, but the last changes to {files} didn't reach storage. Saving them failed, for example \
+         because the disk was full or the share went away, and the programs that saved them may not have said so. \
+         Open the item and check the files you changed last."
+    )
 }
 
 fn context(dirs: &AppDirs) -> LwResult<OpContext> {
@@ -403,33 +449,44 @@ fn computer_name() -> Option<String> {
 }
 
 /// Warn that the idle item with `launcher` is about to lock: the desktop app beside this
-/// program shows a small dialog with Keep unlocked and Lock now. Without the desktop app
-/// (a CLI-only setup, or macOS and Linux for now) nothing is shown, and the item still
-/// locks only after the warning time.
+/// program shows a small dialog with Keep unlocked and Lock now. A running desktop app gets
+/// the request from the new process and shows it itself. Without the desktop app (a CLI-only
+/// setup) nothing is shown, and the item still locks only after the warning time.
 fn show_auto_lock_warning(launcher: &std::path::Path) {
-    #[cfg(windows)]
-    {
-        let Ok(this) = std::env::current_exe() else { return };
-        let desktop = this.with_file_name("lockwell-desktop.exe");
-        if !desktop.is_file() {
-            return;
-        }
-        let mut command = std::process::Command::new(&desktop);
-        command
-            .arg("auto-lock")
-            .arg(launcher)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if let Some(dir) = desktop.parent() {
-            command.current_dir(dir);
-        }
-        if let Err(error) = command.spawn() {
-            tracing::info!(error = ?error.kind(), "the warning before an automatic lock couldn't be shown");
-        }
+    start_desktop("auto-lock", launcher);
+}
+
+/// Tell the user what a lock nobody asked for did to the item with `launcher` (lost changes,
+/// or a session that ended without a clean lock): the desktop app beside this program shows
+/// the item's lock notice. Without the desktop app, `lockwell sessions` shows it next time.
+fn show_lock_warning(launcher: &std::path::Path) {
+    start_desktop("lock-warning", launcher);
+}
+
+/// Start the desktop app beside this program with `verb` and `launcher`, if it's there.
+fn start_desktop(verb: &str, launcher: &std::path::Path) {
+    let Ok(this) = std::env::current_exe() else { return };
+    let desktop = this.with_file_name(if cfg!(windows) {
+        "lockwell-desktop.exe"
+    } else {
+        "lockwell-desktop"
+    });
+    if !desktop.is_file() {
+        return;
     }
-    #[cfg(not(windows))]
-    let _ = launcher;
+    let mut command = std::process::Command::new(&desktop);
+    command
+        .arg(verb)
+        .arg(launcher)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = desktop.parent() {
+        command.current_dir(dir);
+    }
+    if let Err(error) = command.spawn() {
+        tracing::info!(error = ?error.kind(), verb, "the desktop app couldn't be started to show a notice");
+    }
 }
 
 /// Debug builds honour `LOCKWELL_DEBUG_CRASH_AT` (see `debug_crash`). Release builds
@@ -460,6 +517,29 @@ async fn run(command: Command, options: Options) -> Result<(), Failure> {
         Command::UnregisterShell => return Ok(lockwell_platform::registry::unregister_for_current_user()?),
         _ => {}
     }
+    #[cfg(target_os = "macos")]
+    match command {
+        Command::RegisterShell => {
+            let bundle = this_app_bundle()?;
+            lockwell_platform::finder::register(&bundle)?;
+            println!(
+                "Registered {} for this user. Finder now has Lockwell's right-click entries. Turn them off in System Settings, General, Login Items & Extensions.",
+                bundle.display()
+            );
+            return Ok(());
+        }
+        Command::UnregisterShell => return Ok(lockwell_platform::finder::unregister(&this_app_bundle()?)?),
+        _ => {}
+    }
+    #[cfg(target_os = "linux")]
+    match command {
+        Command::RegisterShell => return Ok(register_shell()?),
+        Command::UnregisterShell => {
+            print_notes(lockwell_platform::xdg::unregister_for_current_user()?);
+            return Ok(());
+        }
+        _ => {}
+    }
     let dirs = AppDirs::resolve()?;
     let endpoint = Endpoint::resolve(&dirs)?;
     if matches!(command, Command::Controller) {
@@ -467,7 +547,9 @@ async fn run(command: Command, options: Options) -> Result<(), Failure> {
         // Best effort: without a usable log folder the controller runs without a log.
         lockwell_controller::logging::init(&dirs.log_dir);
         let catalogue = Arc::new(Catalogue::open(&dirs.catalogue_path));
-        let backend = LocalBackend::new(ctx, catalogue.clone()).with_auto_lock_notice(Arc::new(show_auto_lock_warning));
+        let backend = LocalBackend::new(ctx, catalogue.clone())
+            .with_auto_lock_notice(Arc::new(show_auto_lock_warning))
+            .with_lock_warning(Arc::new(show_lock_warning));
         return Ok(serve(&endpoint, Arc::new(backend), catalogue).await?);
     }
     if matches!(command, Command::Doctor | Command::RecoverPasswordChange { .. }) {
@@ -522,6 +604,8 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 lock_on_session_lock: lock_on_session_lock.map(Switch::on),
                 keep_original: keep_original.map(Switch::on),
                 sync_folders: sync_folders.map(SyncFolders::policy),
+                // The macOS desktop app's setting, changed only there.
+                touch_id_unlock: None,
             };
             let request = if update == ipc::SettingsUpdate::default() {
                 Request::GetSettings {}
@@ -534,7 +618,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             print!("{}", settings_text(&view));
         }
         Command::Inspect { path } => {
-            let reply = call(client, Request::InspectItem(ipc::PathArgs { path: absolute(path)? })).await?;
+            let reply = call(client, Request::InspectItem(ipc::PathArgs { path: launcher_path(path)? })).await?;
             let Reply::Item(item) = reply else {
                 return Err(unexpected().into());
             };
@@ -545,7 +629,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             }
         }
         Command::Open { path, read_only, edit, no_launch } => {
-            let path = absolute(path)?;
+            let path = launcher_path(path)?;
             let launch = !no_launch;
             let sync_edit = edit.then_some(true);
             let open = |path: PathBuf, password| ipc::OpenArgs { path, password, read_only, sync_edit, launch };
@@ -589,15 +673,23 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             }
         }
         Command::Lock { session_or_launcher } => {
+            // Whether the session was seen unlocked before the lock was asked for.
+            let mut seen = true;
             let (session_id, name) = match SessionId::parse(&session_or_launcher) {
                 Ok(id) => {
-                    let Reply::Sessions { sessions } = call(client, Request::ListSessions {}).await? else {
+                    let Reply::Sessions { sessions, truncated } = call(client, Request::ListSessions {}).await? else {
                         return Err(unexpected().into());
                     };
-                    let Some(session) = sessions.into_iter().find(|session| session.session_id == id) else {
-                        return Err(not_unlocked(format!("session {id} isn't unlocked on this computer")));
-                    };
-                    (id, session.display_name)
+                    match sessions.into_iter().find(|session| session.session_id == id) {
+                        Some(session) => (id, session.display_name),
+                        // The list was cut to fit in 1 reply, so the session may still be
+                        // unlocked. The lock request finds out.
+                        None if truncated => {
+                            seen = false;
+                            (id, format!("session {id}"))
+                        }
+                        None => return Err(not_unlocked(format!("session {id} isn't unlocked on this computer"))),
+                    }
                 }
                 Err(_) => {
                     let path = absolute(session_or_launcher.into())?;
@@ -611,17 +703,22 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 }
             };
             match call(client, Request::Lock(ipc::LockArgs { session_id })).await {
-                Ok(Reply::Locked { .. }) => println!("Locked {name}"),
+                Ok(Reply::Locked { failed_writes: 0, .. }) => println!("Locked {name}"),
+                Ok(Reply::Locked { failed_writes, .. }) => {
+                    println!("Locked {name}");
+                    return Err(Failure::lost_changes(lost_changes_text(&name, failed_writes)));
+                }
                 Ok(_) => return Err(unexpected().into()),
                 // The session ended in the meantime, an idle lock for example.
                 Err(error) if error.code == ErrorCode::InvalidSelection => {
-                    return Err(not_unlocked(format!("{name} isn't unlocked on this computer anymore")));
+                    let when = if seen { " anymore" } else { "" };
+                    return Err(not_unlocked(format!("{name} isn't unlocked on this computer{when}")));
                 }
                 Err(error) => return Err(error.into()),
             }
         }
         Command::Sessions => {
-            let Reply::Sessions { sessions } = call(client, Request::ListSessions {}).await? else {
+            let Reply::Sessions { sessions, truncated } = call(client, Request::ListSessions {}).await? else {
                 return Err(unexpected().into());
             };
             for session in sessions {
@@ -630,6 +727,10 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                     eprintln!("{code}");
                 }
             }
+            if truncated {
+                eprintln!("More items are unlocked than fit in this list.");
+            }
+            show_lock_notices(client).await?;
         }
         Command::Shutdown => {
             if !matches!(call(client, Request::Shutdown {}).await?, Reply::ShuttingDown {}) {
@@ -637,7 +738,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             }
         }
         Command::ChangePassword { path, reminder } => {
-            let path = absolute(path)?;
+            let path = launcher_path(path)?;
             let old = passwords.read("Current vault password: ")?;
             let new = passwords.read("New vault password: ")?;
             let confirmation = passwords.read("Confirm new vault password: ")?;
@@ -651,7 +752,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             }
         }
         Command::Reminder { path, set, clear } => {
-            let path = absolute(path)?;
+            let path = launcher_path(path)?;
             if set.is_none() && !clear {
                 let Reply::Reminder { reminder } = call(client, Request::ShowReminder(ipc::PathArgs { path })).await?
                 else {
@@ -682,7 +783,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 )
                 .into());
             }
-            let path = absolute(path)?;
+            let path = launcher_path(path)?;
             let password = passwords.read("Vault password: ")?;
             let Reply::ProtectionRemoved(view) = call(
                 client,
@@ -749,6 +850,11 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
         }
         Command::RecoverClaim { path } => {
             let path = absolute(path)?;
+            // A launcher is a file. A folder means the claim that lets 1 protect run at a time
+            // in it.
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                return recover_protect_claim(client, path, options.yes).await;
+            }
             let Reply::ClaimInspected(view) =
                 call(client, Request::InspectClaim(ipc::PathArgs { path: path.clone() })).await?
             else {
@@ -760,7 +866,15 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 return Ok(());
             }
             if !options.yes {
-                confirm_claim_clear(&view.display_name)?;
+                confirm_claim_clear(
+                    &format!(
+                        "Make sure no other device has {} open and that no device still shows its unlocked drive or \
+                     folder. Clearing a claim that's still in use can let 2 devices write to the item at once and \
+                     damage it.",
+                        view.display_name
+                    ),
+                    CONFIRM_CLAIM_ACTION,
+                )?;
             }
             let Reply::ClaimCleared(cleared) = call(
                 client,
@@ -793,8 +907,80 @@ const NOT_UNLOCKED_ACTION: &str = "This item isn't unlocked on this computer, so
 const CONFIRM_CLAIM_ACTION: &str =
     "Make sure no other device has the item open, then run recover-claim again with --yes.";
 
+/// Shown when `recover-claim <folder>` can't ask for its confirmation.
+const CONFIRM_PROTECT_CLAIM_ACTION: &str =
+    "Make sure no device is protecting anything in the folder, then run recover-claim again with --yes.";
+
+/// `recover-claim <folder>`: the guided clear of the claim that lets only 1 protect run at a
+/// time in the folder. A protect that stopped while it took it can leave it without a
+/// readable record, and then every protect there says `ITEM_BUSY`.
+async fn recover_protect_claim(client: &Client, folder: PathBuf, yes: bool) -> Result<(), Failure> {
+    use ipc::Command as Request;
+    let Reply::ConversionClaimInspected(view) =
+        call(client, Request::InspectConversionClaim(ipc::PathArgs { path: folder.clone() })).await?
+    else {
+        return Err(unexpected().into());
+    };
+    println!("Folder: {}", view.folder.display());
+    if view.claim == (ipc::ObservedClaim::Free {}) {
+        println!("No protect claim is held in this folder, so there's nothing to clear.");
+        return Ok(());
+    }
+    println!("Protect claim: {}", view.description);
+    if let ipc::ObservedClaim::Held { record } = &view.claim {
+        println!("Created: {} (Unix time {})", utc_text(record.created_at_unix), record.created_at_unix);
+        println!("Device label: {}", record.device_label.as_deref().unwrap_or("none"));
+        if let Some(operation) = record.operation_id {
+            println!("Operation: {operation}");
+        }
+        println!("Made by Lockwell {}", record.app_version);
+    }
+    if !yes {
+        confirm_claim_clear(
+            "Make sure no Lockwell device is protecting anything in this folder right now, and that lockwell \
+             pending lists no protect for it on any computer. A protect still running elsewhere would stop and \
+             need recovery.",
+            CONFIRM_PROTECT_CLAIM_ACTION,
+        )?;
+    }
+    let Reply::ConversionClaimCleared(cleared) = call(
+        client,
+        Request::ClearConversionClaim(ipc::ClearStaleClaimArgs { path: folder, observed: view.claim, confirmed: true }),
+    )
+    .await?
+    else {
+        return Err(unexpected().into());
+    };
+    if cleared.cleared {
+        println!("Cleared the protect claim in {}. Protect can run there again.", cleared.folder.display());
+    } else {
+        println!("The protect claim in {} was already gone. Nothing was cleared.", cleared.folder.display());
+    }
+    Ok(())
+}
+
 fn not_unlocked(message: String) -> Failure {
     Failure::with_action(LwError::new(ErrorCode::InvalidSelection, message), NOT_UNLOCKED_ACTION)
+}
+
+/// Print what locks nobody asked for have to tell the user (lost changes, or a session that
+/// ended without a clean lock), then dismiss those notices: each shows once, here or in the
+/// desktop app.
+async fn show_lock_notices(client: &Client) -> Result<(), Failure> {
+    let Reply::LockNotices { notices, truncated } = call(client, ipc::Command::ListLockNotices {}).await? else {
+        return Err(unexpected().into());
+    };
+    for notice in notices {
+        eprintln!("Notice: {}", notice.message);
+        let args = ipc::DismissLockNoticeArgs { package_id: notice.package_id };
+        if !matches!(call(client, ipc::Command::DismissLockNotice(args)).await?, Reply::LockNoticeDismissed {}) {
+            return Err(unexpected().into());
+        }
+    }
+    if truncated {
+        eprintln!("There are more notices. Run lockwell sessions again to see them.");
+    }
+    Ok(())
 }
 
 /// Why `lock` has nothing to lock for `item`, with a hint when its claim is still held.
@@ -841,22 +1027,20 @@ fn show_claim(view: &ipc::ClaimRecoveryView) {
     }
 }
 
-/// The y/N question before a claim is cleared. Without a terminal and a console window to
-/// answer in, it refuses at once: `--yes` is the way to confirm then.
-fn confirm_claim_clear(name: &str) -> Result<(), Failure> {
+/// The y/N question before a claim is cleared, after `warning`. Without a terminal and a
+/// console window to answer in, it refuses at once with `action`: `--yes` is the way to
+/// confirm then.
+fn confirm_claim_clear(warning: &str, action: &'static str) -> Result<(), Failure> {
     if !std::io::stdin().is_terminal() || !passwords::console_reachable() {
         return Err(Failure::with_action(
             LwError::new(
                 ErrorCode::InvalidSelection,
                 "clearing a claim needs a confirmation, and there's no terminal to ask in. Nothing was cleared",
             ),
-            CONFIRM_CLAIM_ACTION,
+            action,
         ));
     }
-    eprintln!(
-        "Make sure no other device has {name} open and that no device still shows its unlocked drive or folder. \
-         Clearing a claim that's still in use can let 2 devices write to the item at once and damage it."
-    );
+    eprintln!("{warning}");
     eprint!("Clear the claim? [y/N]: ");
     std::io::stderr()
         .flush()
@@ -929,6 +1113,13 @@ fn run_local(dirs: &AppDirs, command: Command, options: Options) -> Result<(), F
 fn absolute(path: PathBuf) -> LwResult<PathBuf> {
     std::path::absolute(path)
         .map_err(|error| LwError::from_io(ErrorCode::PathUnsafe, "resolving the selected path", &error))
+}
+
+/// A launcher path given on the command line: absolute, and on Windows without 8.3 short
+/// names (`PERSON~1.LWF`), so messages and the controller name the launcher as Explorer does
+/// ([`lockwell_controller::long_launcher_path`]).
+fn launcher_path(path: PathBuf) -> LwResult<PathBuf> {
+    Ok(lockwell_controller::long_launcher_path(&absolute(path)?))
 }
 
 /// What `protect` and `protect-file` were asked to do.
@@ -1022,12 +1213,17 @@ fn settings_text(view: &ipc::SettingsView) -> String {
         on_off(view.keep_original),
         on_off(view.lock_on_session_lock)
     );
+    if cfg!(target_os = "macos") {
+        text.push_str(&format!("Unlock with Touch ID (set in the Lockwell app): {}\n", on_off(view.touch_id_unlock)));
+    }
     if view.keep_original {
         text.push_str(KEEP_ORIGINAL_DISCLAIMER);
         text.push('\n');
     }
     if !view.session_events_supported {
-        text.push_str("This build can't detect a locked Windows session, so lock on session lock has no effect yet.\n");
+        text.push_str(
+            "This build can't detect when the computer is locked, so lock on session lock has no effect yet.\n",
+        );
     }
     text
 }
@@ -1123,6 +1319,44 @@ fn register_shell() -> LwResult<()> {
     lockwell_platform::registry::register_for_current_user(&desktop)
 }
 
+/// Register the desktop app beside this executable for the current user's Linux desktop.
+#[cfg(target_os = "linux")]
+fn register_shell() -> LwResult<()> {
+    let exe = std::env::current_exe().map_err(|error| {
+        LwError::from_io(ErrorCode::InvalidSelection, "locating launcher for shell registration", &error)
+    })?;
+    let desktop = exe.with_file_name("lockwell-desktop");
+    if !desktop.is_file() {
+        return Err(LwError::new(
+            ErrorCode::DependencyMissing,
+            "build or install lockwell-desktop beside lockwell before registering the file types",
+        ));
+    }
+    print_notes(lockwell_platform::xdg::register_for_current_user(&desktop)?);
+    println!("Registered {} for this user. In Nautilus: right-click, Scripts, Lock with Lockwell.", desktop.display());
+    Ok(())
+}
+
+/// The Lockwell.app that holds this program.
+#[cfg(target_os = "macos")]
+fn this_app_bundle() -> LwResult<PathBuf> {
+    let exe = std::env::current_exe()
+        .map_err(|error| LwError::from_io(ErrorCode::InvalidSelection, "locating the launcher", &error))?;
+    lockwell_platform::finder::app_bundle_of(&exe).ok_or_else(|| {
+        LwError::new(
+            ErrorCode::DependencyMissing,
+            "run register-shell from the app bundle: Lockwell.app/Contents/MacOS/lockwell register-shell",
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn print_notes(notes: Vec<String>) {
+    for note in notes {
+        println!("Note: {note}.");
+    }
+}
+
 async fn show_preflight(client: &Client, source: PathBuf, kind: ItemKind) -> LwResult<()> {
     let args = ipc::PathArgs { path: source };
     let command = match kind {
@@ -1183,6 +1417,19 @@ mod tests {
         }
     }
 
+    /// A lock that worked but lost changes exits with 4 and a warning that says how many
+    /// files, never which: names from inside a vault never reach the CLI.
+    #[test]
+    fn lost_changes_after_a_lock_are_a_warning_with_exit_code_4() {
+        let failure = Failure::lost_changes(lost_changes_text("Personal", 2));
+        assert_eq!(failure.exit_code(), 4);
+        let text = error_text(&failure);
+        assert!(text.starts_with("Warning: Personal is locked, but the last changes to 2 files"), "{text}");
+        assert!(!text.contains("Error"), "{text}");
+        assert!(lost_changes_text("Personal", 1).contains("to 1 file didn't"));
+        assert!(AUTOMATION_HELP.contains("4 locked, but the last changes"));
+    }
+
     #[test]
     fn error_text_has_the_code_the_action_and_the_details() {
         let text = error_text(&LwError::new(ErrorCode::ItemBusy, "claim held").into());
@@ -1226,7 +1473,7 @@ mod tests {
 
     #[test]
     fn lock_and_recover_claim_actions_follow_the_writing_rules() {
-        for action in [NOT_UNLOCKED_ACTION, CONFIRM_CLAIM_ACTION] {
+        for action in [NOT_UNLOCKED_ACTION, CONFIRM_CLAIM_ACTION, CONFIRM_PROTECT_CLAIM_ACTION] {
             assert!(!action.contains(';') && !action.contains('\u{2014}'), "{action}");
             assert_ne!(action, ErrorCode::InvalidSelection.user_action());
         }
@@ -1320,6 +1567,17 @@ mod tests {
         assert!(matches!(cli.command, Command::Open { no_launch: true, read_only: false, .. }));
         let cli = Cli::try_parse_from(["lockwell", "open", "x.lwfolder"]).unwrap();
         assert!(matches!(cli.command, Command::Open { no_launch: false, .. }));
+    }
+
+    /// Launcher paths are made absolute and given their long names (Windows), and a path
+    /// that can't be expanded is kept as it was given.
+    #[test]
+    fn launcher_paths_are_absolute_and_long() {
+        let relative = launcher_path(PathBuf::from("Finance.lwfolder")).unwrap();
+        assert!(relative.is_absolute());
+        assert_eq!(relative, std::env::current_dir().unwrap().join("Finance.lwfolder"));
+        let missing = std::env::temp_dir().join("lockwell-no-such-folder").join("NOPE~1.LWF");
+        assert_eq!(launcher_path(missing.clone()).unwrap(), missing);
     }
 
     #[test]

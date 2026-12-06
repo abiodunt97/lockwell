@@ -46,8 +46,8 @@ use zeroize::Zeroizing;
 
 use crate::engine::{
     CloseReport, EngineCapabilities, EngineInfo, MASTERKEY_FILE, METADATA_MAX_BYTES, MountActivity, MountInfo,
-    MountTarget, REWRAP_BACKUP_PREFIX, REWRAP_STAGED_PREFIX, TreeEntry, TreeEntryKind, TreeSummary, VAULT_CONFIG_FILE,
-    VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password,
+    MountTarget, REWRAP_BACKUP_PREFIX, REWRAP_STAGED_PREFIX, TreeEntry, TreeEntryKind, TreeSummary, UnmountOutcome,
+    VAULT_CONFIG_FILE, VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password,
     check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
     portable_name_problem, rewrap_backup_name, rewrap_staged_name,
 };
@@ -383,6 +383,8 @@ struct ControlState {
     calls: HashMap<&'static str, u64>,
     fake_mount: bool,
     unmount_report: CloseReport,
+    unmount_ends_mount: bool,
+    failed_writes: u64,
     mount_roots: Vec<Option<String>>,
     mount_activity: MountActivity,
     exited: bool,
@@ -397,9 +399,11 @@ impl Default for ControlState {
             calls: HashMap::new(),
             fake_mount: false,
             unmount_report: CloseReport::Clean,
+            unmount_ends_mount: false,
+            failed_writes: 0,
             mount_roots: Vec::new(),
             // No file was ever opened through a mock mount.
-            mount_activity: MountActivity { open_handles: 0, idle: Duration::MAX },
+            mount_activity: MountActivity { open_handles: 0, idle: Duration::MAX, failed_writes: 0 },
             exited: false,
         }
     }
@@ -453,7 +457,21 @@ impl MockController {
         lock(&self.0).unmount_report = report;
     }
 
-    /// Act like a worker whose process exited: `has_exited` says so and `unmount` fails.
+    /// With `true`, an `unmount` that isn't clean ends the mount anyway, like a worker whose
+    /// mount went away while it couldn't confirm the write state: the answer says the mount is
+    /// gone, and every later unmount of the handle answers the same report (default false).
+    pub fn set_unmount_ends_mount(&self, ends: bool) {
+        lock(&self.0).unmount_ends_mount = ends;
+    }
+
+    /// Files whose changes failed to reach storage, as every following `unmount` and
+    /// `mount_activity` reports them (default 0).
+    pub fn set_failed_writes(&self, count: u64) {
+        lock(&self.0).failed_writes = count;
+    }
+
+    /// Act like a worker whose process exited: `has_exited` says so, and `unmount` and
+    /// `shutdown` fail.
     pub fn set_exited(&self, exited: bool) {
         lock(&self.0).exited = exited;
     }
@@ -505,6 +523,14 @@ impl MockController {
         lock(&self.0).unmount_report
     }
 
+    fn unmount_ends_mount(&self) -> bool {
+        lock(&self.0).unmount_ends_mount
+    }
+
+    fn failed_writes(&self) -> u64 {
+        lock(&self.0).failed_writes
+    }
+
     fn mount_activity(&self) -> MountActivity {
         lock(&self.0).mount_activity
     }
@@ -525,6 +551,8 @@ pub struct MockEngine {
     /// Open handles: vault ID and the vault directory they were opened from.
     open: HashMap<String, (EngineVaultId, PathBuf)>,
     mounted: HashSet<String>,
+    /// Handles whose mount ended without a clean answer: they never answer clean again.
+    write_state_unknown: HashMap<String, CloseReport>,
 }
 
 impl Default for MockEngine {
@@ -541,7 +569,13 @@ impl MockEngine {
     /// An engine sharing `ctl` with other engines, for code that starts a new engine per
     /// operation.
     pub fn with_controller(ctl: MockController) -> Self {
-        Self { ctl, instance: next_engine_instance(), open: HashMap::new(), mounted: HashSet::new() }
+        Self {
+            ctl,
+            instance: next_engine_instance(),
+            open: HashMap::new(),
+            mounted: HashSet::new(),
+            write_state_unknown: HashMap::new(),
+        }
     }
 
     /// The fault injection handle. Keep a clone before moving the engine into code under test.
@@ -1245,21 +1279,28 @@ impl MockEngine {
         Ok(Some(text))
     }
 
-    fn do_unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
+    fn do_unmount(&mut self, vault: &VaultHandle) -> LwResult<UnmountOutcome> {
         self.vault_id(vault)?;
         if self.ctl.exited() {
             self.mounted.remove(vault.wire());
             return Err(LwError::new(ErrorCode::Internal, "mock: the worker process exited"));
         }
+        let failed_writes = self.ctl.failed_writes();
         if !self.mounted.contains(vault.wire()) {
-            // Like the worker: nothing to unmount is a clean result.
-            return Ok(CloseReport::Clean);
+            // Like the worker: nothing to unmount is a clean result, unless the mount ended
+            // without one.
+            let report = self.write_state_unknown.get(vault.wire()).copied().unwrap_or(CloseReport::Clean);
+            return Ok(UnmountOutcome { report, mounted: Some(false), failed_writes });
         }
         let report = self.ctl.unmount_report();
-        if report == CloseReport::Clean {
+        let ends = report == CloseReport::Clean || self.ctl.unmount_ends_mount();
+        if ends {
             self.mounted.remove(vault.wire());
+            if report != CloseReport::Clean {
+                self.write_state_unknown.insert(vault.wire().to_string(), report);
+            }
         }
-        Ok(report)
+        Ok(UnmountOutcome { report, mounted: Some(!ends), failed_writes })
     }
 
     fn do_audit(&mut self, vault: &VaultHandle, cancel: &CancelToken) -> LwResult<VaultAudit> {
@@ -1278,7 +1319,7 @@ impl MockEngine {
         if !self.mounted.contains(vault.wire()) {
             return Err(LwError::new(ErrorCode::InvalidSelection, "handle isn't mounted"));
         }
-        Ok(self.ctl.mount_activity())
+        Ok(MountActivity { failed_writes: self.ctl.failed_writes(), ..self.ctl.mount_activity() })
     }
 
     fn do_close(&mut self, vault: VaultHandle) -> LwResult<()> {
@@ -1309,6 +1350,7 @@ impl MockEngine {
                 metadata: true,
                 mount_root: true,
                 audit_vault: true,
+                failed_writes: true,
                 mount_activity: true,
                 mount: fake_mount,
                 mount_providers: if fake_mount {
@@ -1477,6 +1519,10 @@ impl VaultEngine for MockEngine {
     }
 
     fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
+        self.unmount_outcome(vault).map(|outcome| outcome.report)
+    }
+
+    fn unmount_outcome(&mut self, vault: &VaultHandle) -> LwResult<UnmountOutcome> {
         self.ctl.enter("unmount")?;
         let r = self.do_unmount(vault);
         self.ctl.leave("unmount", r)
@@ -1500,8 +1546,14 @@ impl VaultEngine for MockEngine {
 
     fn shutdown(self: Box<Self>) -> LwResult<()> {
         self.ctl.enter("shutdown")?;
-        let r = if !self.mounted.is_empty() && self.ctl.unmount_report() != CloseReport::Clean {
+        let r = if self.ctl.exited() {
+            // Like the worker client when the process is gone: nothing answers any more.
+            Err(LwError::new(ErrorCode::WriteOutcomeUnknown, "mock: the worker process exited"))
+        } else if !self.mounted.is_empty() && self.ctl.unmount_report() != CloseReport::Clean {
             Err(LwError::new(ErrorCode::OpenHandles, "a mount couldn't be removed"))
+        } else if !self.write_state_unknown.is_empty() {
+            // Like the worker: everything is closed, but a mount ended without a clean answer.
+            Err(LwError::new(ErrorCode::WriteOutcomeUnknown, "a mount ended, but not every change could be confirmed"))
         } else {
             Ok(())
         };
@@ -2069,6 +2121,37 @@ mod tests {
             engine.mount(&h, &target, AccessMode::ReadWrite, "Personal").unwrap_err().code,
             ErrorCode::DependencyMissing
         );
+    }
+
+    /// Like the worker (protocol section 4.11): failed writes stay with the handle, and a mount
+    /// that ended without a clean answer never answers clean again.
+    #[test]
+    fn fake_mounts_report_failed_writes_and_ended_mounts() {
+        let fx = fixture();
+        let mut engine = MockEngine::new();
+        let ctl = engine.controller();
+        ctl.enable_fake_mount(true);
+        engine.initialize(&fx.vault_dir, &pw("pw")).unwrap();
+        let h = engine.authenticate(&fx.vault_dir, &pw("pw")).unwrap();
+        let target = MountTarget::Directory(fx.root.join("m"));
+        engine.mount(&h, &target, AccessMode::ReadWrite, "Personal").unwrap();
+        ctl.set_failed_writes(1);
+        assert_eq!(engine.mount_activity(&h).unwrap().failed_writes, 1);
+        let clean = UnmountOutcome { report: CloseReport::Clean, mounted: Some(false), failed_writes: 1 };
+        assert_eq!(engine.unmount_outcome(&h).unwrap(), clean);
+        assert_eq!(engine.unmount_outcome(&h).unwrap(), clean, "a repeated unmount keeps the count");
+
+        ctl.set_failed_writes(0);
+        engine.mount(&h, &target, AccessMode::ReadWrite, "Personal").unwrap();
+        ctl.set_unmount_report(CloseReport::Uncertain);
+        ctl.set_unmount_ends_mount(true);
+        let gone = engine.unmount_outcome(&h).unwrap();
+        assert!(gone.gone_uncertain());
+        ctl.set_unmount_report(CloseReport::Clean);
+        assert_eq!(engine.unmount(&h).unwrap(), CloseReport::Uncertain, "never clean again");
+        engine.close(h).unwrap();
+        let engine_box: Box<dyn VaultEngine> = Box::new(engine);
+        assert_eq!(engine_box.shutdown().unwrap_err().code, ErrorCode::WriteOutcomeUnknown);
     }
 
     #[test]

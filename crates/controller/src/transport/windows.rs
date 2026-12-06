@@ -1,7 +1,10 @@
-//! Named pipe transport (Windows).
+//! Named pipe transport (Windows). See the module docs of `transport` for how the pipe gets
+//! a fresh random name and how clients find it.
 
-use std::io;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Duration;
 
@@ -28,6 +31,77 @@ use super::{ConnectError, Connection, Endpoint, Inner};
 
 /// How long a client keeps retrying while every pipe instance is busy.
 const BUSY_RETRY_FOR: Duration = Duration::from_secs(2);
+/// The start of every controller pipe name. 32 random hex characters follow.
+const PIPE_PREFIX: &str = r"\\.\pipe\lockwell-";
+/// Hex characters of randomness in a pipe name (128 bits).
+const PIPE_RANDOM_CHARS: usize = 32;
+/// New names tried when the first one is taken, which in practice never happens.
+const NAME_TRIES: usize = 4;
+
+/// A new pipe name nobody can guess: [`PIPE_PREFIX`] and 128 random bits.
+fn random_pipe_name() -> String {
+    let random = lockwell_core::ClaimToken::new_random().to_hex();
+    format!("{PIPE_PREFIX}{}", &random[..PIPE_RANDOM_CHARS])
+}
+
+/// True for a name [`random_pipe_name`] makes, and nothing else.
+fn valid_pipe_name(name: &str) -> bool {
+    name.strip_prefix(PIPE_PREFIX).is_some_and(|random| {
+        random.len() == PIPE_RANDOM_CHARS && random.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Write `name` to `file` so that a reader sees the old content or the new one, never a
+/// mix: a sibling file is written and renamed over it. The folder is the private runtime
+/// folder, and the caller holds the endpoint lock, so nothing else writes there meanwhile.
+fn publish_name(file: &Path, name: &str) -> io::Result<()> {
+    let mut staged = file.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    let written = (|| {
+        let mut out = File::create(&staged)?;
+        out.write_all(name.as_bytes())?;
+        out.sync_all()
+    })();
+    match written.and_then(|()| std::fs::rename(&staged, file)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(error)
+        }
+    }
+}
+
+/// The pipe name in `file`. `None` when there's no file or it doesn't hold a valid name:
+/// then no controller has published one.
+fn published_name(file: &Path) -> io::Result<Option<String>> {
+    let mut text = String::new();
+    match File::open(file) {
+        Ok(opened) => {
+            // Longer than any valid name, so a longer file is refused, not cut.
+            let limit = (PIPE_PREFIX.len() + PIPE_RANDOM_CHARS + 1) as u64;
+            if opened.take(limit).read_to_string(&mut text).is_err() {
+                return Ok(None);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    Ok(valid_pipe_name(&text).then_some(text))
+}
+
+/// How long a starting controller keeps trying for the endpoint lock.
+const LOCK_RETRY_FOR: Duration = Duration::from_millis(500);
+
+/// True when a controller holds the endpoint lock, so it's running. When nobody does, this
+/// takes the lock for a moment: a controller that starts right then waits for it
+/// ([`LOCK_RETRY_FOR`]) instead of taking this for another controller.
+fn controller_holds_lock(endpoint: &Endpoint) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(super::lock_path(endpoint.name_file())) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
 
 /// A kernel handle closed on drop.
 struct Handle(HANDLE);
@@ -307,38 +381,75 @@ impl Drop for PipeSecurity {
 /// while the controller runs.
 pub struct Listener {
     name: String,
+    /// Where the name is published. Removed when the listener goes.
+    name_file: PathBuf,
     security: PipeSecurity,
     own_sid: OwnedSid,
     /// This controller's integrity level. Clients must run at it or higher.
     own_integrity: u32,
     pending: Option<NamedPipeServer>,
+    /// Held while the listener lives: only 1 controller per endpoint.
+    _endpoint_lock: File,
 }
 
 impl std::fmt::Debug for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Listener").field("name", &self.name).finish()
+        f.write_str("Listener")
     }
 }
 
 impl Listener {
-    /// Create the first pipe instance. Fails with `ITEM_BUSY` when the name already exists,
-    /// whether another controller or a squatter holds it.
+    /// Take the endpoint lock, create the first instance of a pipe with a new random name
+    /// and publish the name. `ITEM_BUSY` when another controller holds the endpoint.
+    /// Nothing another account does can stop this: it can't guess the name.
     pub fn bind(endpoint: &Endpoint) -> LwResult<Listener> {
+        lockwell_platform::ensure_private_dir(endpoint.dir())?;
+        let endpoint_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(super::lock_path(endpoint.name_file()))
+            .map_err(|error| LwError::from_io(ErrorCode::Internal, "opening the controller endpoint lock", &error))?;
+        // A client that looks whether a controller runs holds the lock for a moment
+        // ([`controller_holds_lock`]), so a start that meets it waits instead of failing.
+        super::lock_endpoint(&endpoint_lock, LOCK_RETRY_FOR)?;
         let sid = lockwell_platform::user_identity()?;
-        let security = PipeSecurity::for_user(&sid)?;
-        let own_sid = OwnedSid::current_user()?;
-        let own_integrity = current_integrity()?;
-        let mut listener =
-            Listener { name: endpoint.pipe_name().to_owned(), security, own_sid, own_integrity, pending: None };
-        let first = listener.create_instance(true).map_err(|e| match e.raw_os_error() {
-            Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32 => LwError::new(
-                ErrorCode::ItemBusy,
-                "the controller endpoint is already in use by another controller or another program",
-            ),
-            _ => LwError::from_io(ErrorCode::Internal, "creating the controller pipe", &e),
-        })?;
+        let mut listener = Listener {
+            name: String::new(),
+            name_file: endpoint.name_file().to_path_buf(),
+            security: PipeSecurity::for_user(&sid)?,
+            own_sid: OwnedSid::current_user()?,
+            own_integrity: current_integrity()?,
+            pending: None,
+            _endpoint_lock: endpoint_lock,
+        };
+        let mut tries = 0;
+        let first = loop {
+            listener.name = random_pipe_name();
+            match listener.create_instance(true) {
+                Ok(first) => break first,
+                // The name exists already. With 128 random bits that's never a guess, but a
+                // new name costs nothing.
+                Err(e)
+                    if tries + 1 < NAME_TRIES
+                        && matches!(e.raw_os_error(), Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32) =>
+                {
+                    tries += 1;
+                }
+                Err(e) => return Err(LwError::from_io(ErrorCode::Internal, "creating the controller pipe", &e)),
+            }
+        };
         listener.pending = Some(first);
+        publish_name(&listener.name_file, &listener.name)
+            .map_err(|e| LwError::from_io(ErrorCode::Internal, "publishing the controller pipe name", &e))?;
         Ok(listener)
+    }
+
+    /// The pipe's current name (tests).
+    #[cfg(test)]
+    fn pipe_name(&self) -> &str {
+        &self.name
     }
 
     fn create_instance(&self, first: bool) -> io::Result<NamedPipeServer> {
@@ -391,6 +502,13 @@ impl Listener {
     }
 }
 
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // The endpoint lock is still held here, so the file is still this listener's.
+        let _ = std::fs::remove_file(&self.name_file);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Side {
     Client,
@@ -415,39 +533,54 @@ fn peer_pid(handle: HANDLE, side: Side) -> LwResult<u32> {
 
 pub(super) async fn connect(endpoint: &Endpoint) -> Result<Connection, ConnectError> {
     let own = OwnedSid::current_user().map_err(ConnectError::Failed)?;
+    let own_integrity = current_integrity().map_err(ConnectError::Failed)?;
     let deadline = tokio::time::Instant::now() + BUSY_RETRY_FOR;
     loop {
-        // The default security QoS is SECURITY_IDENTIFICATION, so the server can't
-        // impersonate this client.
-        match ClientOptions::new().open(endpoint.pipe_name()) {
-            Ok(client) => {
-                // Never send anything (a password included) to a pipe held by another user.
-                peer_pid(client.as_raw_handle() as HANDLE, Side::Server)
-                    .and_then(|pid| process_user_matches(pid, &own))
-                    .map_err(|e| {
-                        ConnectError::Failed(LwError::new(
-                            ErrorCode::PermissionDenied,
-                            format!(
-                                "the controller endpoint is held by a process that failed the identity check: {}",
-                                e.message
-                            ),
-                        ))
-                    })?;
-                return Ok(Connection { inner: Inner::PipeClient(client) });
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Err(ConnectError::NotListening),
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(ConnectError::Busy);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                return Err(ConnectError::Failed(LwError::new(
+        let name = match published_name(endpoint.name_file()) {
+            Ok(Some(name)) => name,
+            Ok(None) => return Err(ConnectError::NotListening),
+            Err(e) => {
+                return Err(ConnectError::Failed(LwError::from_io(
                     ErrorCode::PermissionDenied,
-                    "the controller endpoint exists but doesn't allow this user",
+                    "reading the controller pipe name",
+                    &e,
                 )));
             }
+        };
+        // The default security QoS is SECURITY_IDENTIFICATION, so the server can't
+        // impersonate this client.
+        let refused = match ClientOptions::new().open(&name) {
+            Ok(client) => {
+                // Never send anything (a password included) to a pipe held by another user,
+                // or by a program of this user at a lower integrity level.
+                let checked = peer_pid(client.as_raw_handle() as HANDLE, Side::Server).and_then(|pid| {
+                    process_user_matches(pid, &own)?;
+                    process_integrity_at_least(pid, own_integrity)
+                });
+                match checked {
+                    Ok(()) => return Ok(Connection { inner: Inner::PipeClient(client) }),
+                    Err(e) => ConnectError::Failed(LwError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "the controller endpoint is held by a process that failed the identity check: {}",
+                            e.message
+                        ),
+                    )),
+                }
+            }
+            // A name left by a controller that's gone.
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Err(ConnectError::NotListening),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                ConnectError::Busy
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => ConnectError::Failed(LwError::new(
+                ErrorCode::PermissionDenied,
+                "the controller endpoint exists but doesn't allow this user",
+            )),
             Err(e) => {
                 return Err(ConnectError::Failed(LwError::from_io(
                     ErrorCode::Internal,
@@ -455,7 +588,15 @@ pub(super) async fn connect(endpoint: &Endpoint) -> Result<Connection, ConnectEr
                     &e,
                 )));
             }
-        }
+        };
+        // Only a running controller holds the endpoint lock. Without one, the name is left
+        // from a controller that's gone, and another program took it since: that's no
+        // controller running, so a new one starts and publishes a new name.
+        return Err(if controller_holds_lock(endpoint) {
+            refused
+        } else {
+            ConnectError::NotListening
+        });
     }
 }
 
@@ -571,8 +712,8 @@ mod tests {
         const GENERIC_ALL: u32 = 0x1000_0000;
         const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
         let (_tmp, endpoint) = test_endpoint();
-        let _listener = Listener::bind(&endpoint).unwrap();
-        let client = ClientOptions::new().open(endpoint.pipe_name()).unwrap();
+        let listener = Listener::bind(&endpoint).unwrap();
+        let client = ClientOptions::new().open(listener.pipe_name()).unwrap();
         let (protected, aces) = pipe_dacl(client.as_raw_handle() as HANDLE);
         assert!(protected, "the DACL must not inherit anything");
         assert_eq!(aces.len(), 1, "exactly 1 entry: the current user");
@@ -586,34 +727,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_squatter_or_a_second_controller_makes_bind_fail() {
+    async fn a_second_controller_is_refused_and_a_squatter_changes_nothing() {
         let (_tmp, endpoint) = test_endpoint();
-        // Something else creates the name first, with default security.
-        let squatter = ServerOptions::new().first_pipe_instance(true).create(endpoint.pipe_name()).unwrap();
-        assert_eq!(Listener::bind(&endpoint).unwrap_err().code, ErrorCode::ItemBusy);
-        drop(squatter);
+        // Another program holds the name a fixed scheme would have used, and the old style
+        // of name: neither stops the controller, whose name is new and random each time.
+        let hash = super::super::identity_hash(&lockwell_platform::user_identity().unwrap());
+        let _old_style =
+            ServerOptions::new().first_pipe_instance(true).create(format!(r"\\.\pipe\lockwell-{hash}")).unwrap();
         let listener = Listener::bind(&endpoint).unwrap();
-        assert_eq!(Listener::bind(&endpoint).unwrap_err().code, ErrorCode::ItemBusy);
+        assert!(valid_pipe_name(listener.pipe_name()), "{}", listener.pipe_name());
+        assert_eq!(published_name(endpoint.name_file()).unwrap().as_deref(), Some(listener.pipe_name()));
+        assert_eq!(Listener::bind(&endpoint).unwrap_err().code, ErrorCode::ItemBusy, "1 controller at a time");
+        let first = listener.pipe_name().to_owned();
         drop(listener);
-        Listener::bind(&endpoint).unwrap();
+        assert_eq!(published_name(endpoint.name_file()).unwrap(), None, "the name goes with the controller");
+        let listener = Listener::bind(&endpoint).unwrap();
+        assert_ne!(listener.pipe_name(), first, "every start gets a new name");
+    }
+
+    /// A client's look at the lock, just as the controller starts (a cold start), doesn't
+    /// make the start fail.
+    #[tokio::test]
+    async fn a_controller_starting_during_a_clients_look_at_the_lock_still_starts() {
+        let (_tmp, endpoint) = test_endpoint();
+        lockwell_platform::ensure_private_dir(endpoint.dir()).unwrap();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(super::super::lock_path(endpoint.name_file()))
+            .unwrap();
+        probe.try_lock().unwrap();
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        let listener = Listener::bind(&endpoint).unwrap();
+        released.join().unwrap();
+        assert!(controller_holds_lock(&endpoint));
+        // Many looks while it runs never take its lock away or stop it.
+        for _ in 0..50 {
+            assert!(controller_holds_lock(&endpoint));
+        }
+        drop(listener);
+        assert!(!controller_holds_lock(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn a_name_left_by_a_controller_thats_gone_means_none_is_running() {
+        let (_tmp, endpoint) = test_endpoint();
+        lockwell_platform::ensure_private_dir(endpoint.dir()).unwrap();
+        // A controller that crashed left its name, and nothing serves it.
+        publish_name(endpoint.name_file(), &random_pipe_name()).unwrap();
+        assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotListening)));
+        // Another program of this user serves that name now, but no controller runs.
+        let stale = random_pipe_name();
+        publish_name(endpoint.name_file(), &stale).unwrap();
+        let _squatter = ServerOptions::new().first_pipe_instance(true).create(&stale).unwrap();
+        assert!(!controller_holds_lock(&endpoint));
+        // Garbage, or a name that isn't one Lockwell makes, is no name at all.
+        for junk in ["", "not a pipe", r"\\.\pipe\other", r"\\server\pipe\lockwell-0123456789abcdef0123456789abcdef"] {
+            std::fs::write(endpoint.name_file(), junk).unwrap();
+            assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotListening)), "{junk}");
+        }
+        std::fs::write(endpoint.name_file(), format!("{stale}{}", "0".repeat(100))).unwrap();
+        assert_eq!(published_name(endpoint.name_file()).unwrap(), None, "too long");
+        // A new controller replaces the stale name and is reached.
+        let mut listener = Listener::bind(&endpoint).unwrap();
+        assert!(controller_holds_lock(&endpoint));
+        assert_ne!(listener.pipe_name(), stale);
+        let (accepted, connected) = tokio::join!(listener.accept(), connect(&endpoint));
+        accepted.unwrap();
+        connected.unwrap();
     }
 
     #[tokio::test]
     async fn clients_through_the_network_redirector_are_refused() {
         let (_tmp, endpoint) = test_endpoint();
-        let _listener = Listener::bind(&endpoint).unwrap();
+        let listener = Listener::bind(&endpoint).unwrap();
         let remote = |local: &str| local.replacen(r"\\.\pipe\", r"\\localhost\pipe\", 1);
         // A pipe without the flag shows whether loopback SMB works on this machine at all.
-        let control_name = format!("{}-control", endpoint.pipe_name());
+        let control_name = format!("{}-control", listener.pipe_name());
         let _control = ServerOptions::new().first_pipe_instance(true).create(&control_name).unwrap();
         let loopback_works = ClientOptions::new().open(remote(&control_name)).is_ok();
-        let refused = ClientOptions::new().open(remote(endpoint.pipe_name()));
+        let refused = ClientOptions::new().open(remote(listener.pipe_name()));
         assert!(refused.is_err(), "a remote client reached the controller pipe");
         if !loopback_works {
             eprintln!("loopback SMB isn't available here, so this only shows the pipe can't be reached remotely");
         }
         // The same pipe still takes local clients.
-        ClientOptions::new().open(endpoint.pipe_name()).unwrap();
+        ClientOptions::new().open(listener.pipe_name()).unwrap();
     }
 
     #[tokio::test]

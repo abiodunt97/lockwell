@@ -1,17 +1,25 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { advance, bytes, canCancel, counted, FIRST_WARNINGS, itemKind, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, originalChoice, recoveryPlan, warningsCut, type Kind, type OperationEvent, type ProgressState, type RecoveryDecision } from './model';
+import { advance, bytes, canCancel, counted, FIRST_WARNINGS, itemKind, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, lostChangesWarning, noticeFor, originalChoice, recoveryPlan, warningsCut, type Kind, type LockAllReply, type LockedReply, type LockNoticesReply, type OperationEvent, type ProgressState, type RecoveryDecision } from './model';
 import './style.css';
 
-type Route = { action: 'manage' | 'invalid' } | { action: 'open' | 'lock' | 'autoLock' | 'reminder' | 'protect' | 'protectFile' | 'changePassword' | 'restore'; path: string };
+type Route = { action: 'manage' | 'invalid' } | { action: 'open' | 'lock' | 'autoLock' | 'lockWarning' | 'reminder' | 'protect' | 'protectFile' | 'changePassword' | 'restore'; path: string };
+// fromUrl: a lockwell:// URL asked for this window, which any program or web page can send.
+type Boot = (Route | { action: 'recovery' }) & { fromUrl?: boolean };
 type SyncPolicy = 'readOnly' | 'ask' | 'allow';
 type Problem = { code: string; message: string; userAction?: string };
 type Item = { displayName: string; launcher: string; kind: string; packageId: string; unlockedSession?: string; claim?: { state: string; description?: string }; pendingOperation?: object; hasReminder?: boolean; sync?: { service: string; policy: SyncPolicy; readOnly: boolean } };
 type Session = { sessionId: string; displayName: string; launcher: string; packageId: string; kind?: string; mountPoint?: string; primaryFile?: string; notice?: string; needsAttention?: string; autoLockAtUnix?: number };
+// truncated: the controller cut the list to fit 1 message, so a session missing from it may still be unlocked.
+type Sessions = { sessions: Session[]; truncated?: boolean };
 type Opened = { needsPassword?: { item: Item }; unlocked?: { session: Session }; alreadyUnlocked?: { session: Session } };
 type Pending = { operationId: string; kind: string; phase: string; parent: string; description: string; needsPassword: boolean; lastError?: string };
 type Unreadable = { path: string; message: string; code: string };
 type Preflight = { name: string; source: string; kind: string; files: number; bytes: number; availableBytes: number; requiredBytes: number; warnings: string[]; warningsTotal: number };
-type Settings = { idleTimeoutSecs: number; lockOnSessionLock: boolean; idleDefinition: string; sessionEventsSupported: boolean; keepOriginal: boolean; syncFolders?: SyncPolicy };
+type Settings = { idleTimeoutSecs: number; lockOnSessionLock: boolean; idleDefinition: string; sessionEventsSupported: boolean; keepOriginal: boolean; syncFolders?: SyncPolicy; touchIdUnlock?: boolean };
+// Touch ID unlock (macOS): the app has it, the setting allows it, the item has a kept password.
+type TouchIdState = { available: boolean; allowed: boolean; enrolled: boolean };
+// macFUSE on a Mac: what the guided setup needs to know (only Macs answer).
+type MacFuse = { installed: boolean; version?: string | null; current: boolean; fskit: boolean; enabled?: boolean | null; offered: string };
 type Diagnostics = { engine?: string; java?: string; mountProviders: string[]; logFolder: string; issue?: Problem };
 
 const app = document.querySelector<HTMLElement>('#app')!;
@@ -42,12 +50,12 @@ const encoder = new TextEncoder();
 // buffer it wipes, without a JSON value in between. The WebView copies the bytes into its
 // request before invoke returns, so they're zeroed here at once. The progress channel goes
 // in a header.
-function request<T>(name: string, args: object = {}, onEvent?: (event: OperationEvent) => void): Promise<T> {
+function request<T>(name: string, args: object = {}, onEvent?: (event: OperationEvent) => void, headers: Record<string, string> = {}): Promise<T> {
   const events = new Channel<OperationEvent>();
   events.onmessage = event => onEvent?.(event);
   const body = encoder.encode(JSON.stringify({ [name]: args }));
   try {
-    return invoke<T>('controller', body, { headers: { 'Lockwell-Events': events.toJSON() } });
+    return invoke<T>('controller', body, { headers: { ...headers, 'Lockwell-Events': events.toJSON() } });
   } finally {
     body.fill(0);
   }
@@ -241,10 +249,10 @@ function form(title: string, path: string, submit: string, fields: Node[], task:
 
 // Only the short-lived invoke payload holds these strings. Clear it and the controls
 // synchronously after invoking Tauri, including if the invocation throws.
-function sendSecrets<T>(name: string, args: Record<string, unknown>, entries: Record<string, HTMLInputElement>, onEvent?: (event: OperationEvent) => void): Promise<T> {
+function sendSecrets<T>(name: string, args: Record<string, unknown>, entries: Record<string, HTMLInputElement>, onEvent?: (event: OperationEvent) => void, headers?: Record<string, string>): Promise<T> {
   try {
     for (const [key, input] of Object.entries(entries)) args[key] = input.value;
-    return request<T>(name, args, onEvent);
+    return request<T>(name, args, onEvent, headers);
   } finally {
     for (const [key, input] of Object.entries(entries)) {
       input.value = '';
@@ -265,7 +273,41 @@ function opened(reply: Opened, kind: Kind) {
   done(kindText(session.kind ? itemKind(session.kind) : kind).unlocked, session.notice, session.mountPoint);
 }
 
-async function open(path: string) {
+function touchIdState(packageId?: string): Promise<TouchIdState> {
+  return invoke<TouchIdState>('touch_id_state', { packageId: packageId ?? null }).catch(() => ({ available: false, allowed: false, enrolled: false }));
+}
+
+// Unlock with the password Touch ID keeps for the item. The password field stays as the
+// other way in: a cancel, or a kept password that stopped working, leaves the user there.
+function touchIdUnlock(path: string, packageId: string, kind: Kind, syncEdit: () => boolean | undefined) {
+  const section = el('section', undefined, 'touch-id');
+  const status = el('div');
+  status.setAttribute('aria-live', 'polite');
+  const trigger = button('Unlock with Touch ID', undefined, 'primary');
+  const attempt = async () => {
+    trigger.disabled = true;
+    closeWhileBusy = true;
+    status.replaceChildren(el('p', 'Waiting for Touch ID…', 'muted'));
+    try {
+      opened(await invoke<Opened>('unlock_with_touch_id', { path, syncEdit: syncEdit() ?? null }), kind);
+    } catch (error) {
+      if (problem(error).code === 'CANCELLED') status.replaceChildren(el('p', 'Touch ID was cancelled. Try again, or enter the password.', 'muted'));
+      else {
+        status.replaceChildren(alert(error));
+        if (!(await touchIdState(packageId)).enrolled) trigger.hidden = true;
+      }
+    } finally { trigger.disabled = false; closeWhileBusy = false; }
+  };
+  trigger.onclick = () => void attempt();
+  section.append(trigger, status, el('p', 'Or enter the password.', 'muted'));
+  return { section, attempt };
+}
+
+// autoTouchId: ask for the fingerprint as soon as the dialog shows. Not for a window a
+// lockwell:// URL opened: any program or web page can send one, so there 1 touch must never
+// be all it takes, and the user clicks Unlock with Touch ID first (threat model T23).
+async function open(path: string, autoTouchId = true) {
+  const again = () => void open(path, autoTouchId);
   let text = kindText(launcherKind(path));
   show(heading(text.checking, path), el('p', 'Checking storage and mount support…', 'muted'));
   try {
@@ -274,24 +316,99 @@ async function open(path: string) {
     const item = reply.needsPassword.item;
     const kind = itemKind(item.kind);
     text = kindText(kind);
+    const touch = await touchIdState(item.packageId);
     const password = passwordField('Password');
     // The desktop process waits longer after each wrong password for this launcher.
     const note = el('p', 'Wrong passwords make the next try wait longer. This delay doesn’t stop someone with a copy of the encrypted files from guessing offline.', 'muted');
     note.id = 'password-note';
     password.input.setAttribute('aria-describedby', note.id);
-    const fields: Node[] = [password.row];
+    const sync = item.sync ? syncChoice(item.sync) : undefined;
+    const useTouchId = touch.available && touch.allowed;
+    const quick = useTouchId && touch.enrolled ? touchIdUnlock(path, item.packageId, kind, () => sync?.edit?.checked) : undefined;
+    const fields: Node[] = quick ? [quick.section, password.row] : [password.row];
     if (item.hasReminder) fields.push(reminderButton(item.launcher));
     fields.push(note);
-    const sync = item.sync ? syncChoice(item.sync) : undefined;
+    // Offered only when the setting is on: it keeps the password on this Mac (ADR-005).
+    const remember = useTouchId && !touch.enrolled ? checked('Unlock this item with Touch ID next time') : undefined;
+    if (remember) {
+      const hint = el('p', 'Lockwell keeps the password on this Mac, sealed so that only a fingerprint enrolled on this Mac now opens it.', 'muted');
+      hint.id = 'touch-id-note';
+      remember.input.setAttribute('aria-describedby', hint.id);
+      fields.push(remember.row, hint);
+    }
     if (sync) fields.push(sync.group);
     form(`Unlock ${item.displayName}`, item.launcher, 'Unlock', fields, async () => {
       const args: Record<string, unknown> = { path };
       if (sync?.edit) args.syncEdit = sync.edit.checked;
-      const reply = await sendSecrets<Opened>('openProtectedItem', args, { password: password.input });
+      const headers = remember?.input.checked ? { 'Lockwell-Touch-Id': 'remember' } : undefined;
+      const reply = await sendSecrets<Opened>('openProtectedItem', args, { password: password.input }, undefined, headers);
       if (reply.needsPassword) throw { code: 'INTERNAL', message: 'The password didn’t reach the controller. Enter it again.' };
       opened(reply, kind);
     }, password.input, 'Checking the password…');
-  } catch (error) { errorPage(text.unlockFailed, path, error, () => void open(path)); }
+    // Ask for the fingerprint straight away, as Mac apps do. The password stays available.
+    if (quick && autoTouchId) void quick.attempt();
+  } catch (error) {
+    if (problem(error).code === 'DEPENDENCY_MISSING' && await macFuseSetup(path, again)) return;
+    errorPage(text.unlockFailed, path, error, again);
+  }
+}
+
+// On a Mac without a usable macFUSE: offer to install it, or to turn it on, then unlock.
+// Nothing is installed until the user clicks, and macOS asks for the password itself
+// (ADR-008). Answers false where it can't help, so the plain error shows instead.
+async function macFuseSetup(path: string, retry: () => void): Promise<boolean> {
+  let status: MacFuse;
+  try { status = await invoke<MacFuse>('macfuse_status'); } catch { return false; }
+  const ready = status.installed && status.current && !(status.fskit && status.enabled === false);
+  if (ready) return false;
+  const actions = el('div', undefined, 'actions');
+  const feedback = el('div', undefined, 'feedback');
+  feedback.setAttribute('aria-live', 'polite');
+  const body = el('section', undefined, 'setup');
+  if (!status.installed || !status.current) {
+    body.append(
+      el('p', status.installed
+        ? `Lockwell needs macFUSE 5 or later to show unlocked files. This Mac has macFUSE ${status.version ?? 'of an older version'}.`
+        : 'Lockwell needs macFUSE to show unlocked files. macFUSE is a free add-on that lets apps show files as a folder.'),
+      el('p', `Lockwell downloads macFUSE ${status.offered} (about 21 MB) from its official release, checks that Apple notarized it and that its author signed it, then installs it. macOS asks for your password. You can still lock items, change passwords and remove protection without it.`, 'muted'));
+    const install = button('Install macFUSE', undefined, 'primary');
+    install.onclick = async () => {
+      install.disabled = true;
+      closeWhileBusy = true;
+      const working = el('p', 'Downloading and checking macFUSE…', 'muted');
+      working.setAttribute('role', 'status');
+      feedback.replaceChildren(working);
+      try {
+        await invoke('install_macfuse');
+        closeWhileBusy = false;
+        if (!await macFuseSetup(path, retry)) retry();
+      } catch (error) {
+        if (problem(error).code === 'CANCELLED') feedback.replaceChildren(el('p', 'macFUSE wasn’t installed. Install it when you’re ready.', 'muted'));
+        else feedback.replaceChildren(alert(error));
+      } finally { install.disabled = false; closeWhileBusy = false; }
+    };
+    actions.append(button('Cancel', close), install);
+    show(heading('Install macFUSE', path), body, feedback, actions);
+    install.focus();
+    return true;
+  }
+  const steps = el('ol');
+  for (const step of ['Open System Settings, then General, then Login Items & Extensions.', 'Under Extensions, click the ⓘ button next to File System Extensions.', 'Turn on macFUSE, then click Done.']) steps.append(el('li', step));
+  body.append(el('p', 'macFUSE is installed. Turn it on once, so Lockwell can show unlocked files:'), steps);
+  const settings = button('Open System Settings', () => void invoke('open_macfuse_settings').catch(error => feedback.replaceChildren(alert(error))), 'primary');
+  actions.append(button('Cancel', close), settings);
+  const waiting = el('p', 'Lockwell continues as soon as macFUSE is on.', 'muted');
+  waiting.setAttribute('role', 'status');
+  feedback.append(waiting);
+  show(heading('Turn on macFUSE', path), body, feedback, actions);
+  settings.focus();
+  // Check every 2 seconds while this page is shown.
+  const timer = window.setInterval(async () => {
+    if (!body.isConnected) { window.clearInterval(timer); return; }
+    const now = await invoke<MacFuse>('macfuse_status').catch(() => undefined);
+    if (now && now.enabled !== false && body.isConnected) { window.clearInterval(timer); retry(); }
+  }, 2000);
+  return true;
 }
 
 const phases: Record<string, string> = {
@@ -415,7 +532,18 @@ async function lock(path: string) {
     const { item } = await request<{ item: Item }>('inspectItem', { path });
     if (item.kind) text = kindText(itemKind(item.kind));
     if (item.unlockedSession) {
-      await request('lock', { sessionId: item.unlockedSession });
+      const reply = await request<LockedReply>('lock', { sessionId: item.unlockedSession });
+      const lost = lostChangesWarning(item.displayName, reply.locked?.failedWrites);
+      if (lost) {
+        // The lock worked, but changes were lost: the warning stays until it's dismissed,
+        // instead of the plain confirmation.
+        const actions = el('div', undefined, 'actions');
+        const finish = button('OK', close, 'primary');
+        actions.append(finish);
+        show(heading(text.locked, path), el('p', lost, 'status attention'), actions);
+        finish.focus();
+        return;
+      }
       show(heading(text.locked, path), el('p', `${item.displayName} is locked.`, 'outcome'));
       // A native modal message box confirms the lock. The window closes after OK. The lock
       // already worked, so a message box that can't open doesn't turn it into an error.
@@ -431,21 +559,37 @@ async function lock(path: string) {
   } catch (error) { errorPage(text.lockFailed, path, error, () => void lock(path)); }
 }
 
+// The notice of a lock nobody asked for (inactivity, a lost claim, a shutdown): lost changes,
+// or a session that ended without a clean lock. The controller starts it and keeps the notice
+// until it's dismissed here or shown by `lockwell sessions`. Nothing to show closes the window.
+async function lockWarning(path: string) {
+  try {
+    const { lockNotices } = await request<LockNoticesReply>('listLockNotices');
+    const notice = noticeFor(lockNotices.notices, path);
+    if (!notice) { close(); return; }
+    const text = kindText(launcherKind(path));
+    const actions = el('div', undefined, 'actions');
+    const finish = button('OK', async () => {
+      finish.disabled = true;
+      await request('dismissLockNotice', { packageId: notice.packageId }).catch(() => undefined);
+      close();
+    }, 'primary');
+    actions.append(finish);
+    show(heading(text.locked, path), el('p', notice.message, 'status attention'), actions);
+    finish.focus();
+  } catch (error) { errorPage(kindText(launcherKind(path)).locked, path, error); }
+}
+
 // The warning before an automatic lock. The controller starts it when an unlocked item has
 // gone unused for its whole timeout, and locks the item about a minute later unless it's
 // used or kept unlocked first.
 async function autoLock(path: string) {
   const text = kindText(launcherKind(path));
   show(heading('Locking soon', path), el('p', 'Checking the item…', 'muted'));
-  const unlocked = async () => {
-    const [{ item }, { sessions }] = await Promise.all([
-      request<{ item: Item }>('inspectItem', { path }),
-      request<{ sessions: { sessions: Session[] } }>('listSessions'),
-    ]);
-    return { item, session: sessions.sessions.find(entry => entry.sessionId === item.unlockedSession) };
-  };
+  const listed = () => request<{ sessions: Sessions }>('listSessions').then(reply => reply.sessions);
   try {
-    const { item, session } = await unlocked();
+    const [{ item }, first] = await Promise.all([request<{ item: Item }>('inspectItem', { path }), listed()]);
+    const session = first.sessions.find(entry => entry.sessionId === item.unlockedSession);
     if (!session?.autoLockAtUnix) { close(); return; }
     const lockAt = session.autoLockAtUnix;
     // No live region: the countdown changes every 2 seconds, and a screen reader would read
@@ -460,10 +604,14 @@ async function autoLock(path: string) {
         return;
       }
       message.textContent = `Locking ${item.displayName}…`;
-      const now = await unlocked().catch(() => undefined);
+      const now = await listed().catch(() => undefined);
       if (!now) return;
-      if (!now.session) { stop(); done(text.locked, `${item.displayName} is locked.`, path); }
-      else if (!now.session.autoLockAtUnix) { stop(); close(); }
+      const current = now.sessions.find(entry => entry.sessionId === session.sessionId);
+      // Locked only once the controller's whole list no longer has the session. A session
+      // that's being checked or locked is still in the list, and a cut list proves nothing.
+      if (!current) { if (!now.truncated) { stop(); done(text.locked, `${item.displayName} is locked.`, path); } }
+      else if (!current.autoLockAtUnix) { stop(); close(); }
+      else if (current.needsAttention) message.textContent = `${item.displayName} is still unlocked. Lockwell tries again in a moment. Save your work and close its files.`;
     };
     void update();
     timer = window.setInterval(() => void update(), 2000);
@@ -507,6 +655,8 @@ function maintenance(path: string, restore: boolean) {
   const replacement = passwordField('New password');
   const confirm = passwordField('Confirm new password');
   const destination = field(text.restoredName);
+  // A file or folder name has at most 255 characters, and the request must fit 1 message.
+  destination.input.maxLength = 255;
   const acknowledgement = checked(text.plaintext, true);
   const choice = cleanupChoice('Encrypted package', 'Keep the encrypted package', 'Delete the package after verifying the restore');
   const reminder = reminderField('Password reminder for the new password (optional)');
@@ -632,7 +782,7 @@ async function folders(header: HTMLElement, content: HTMLElement) {
   header.append(picks);
   const [known, active] = await Promise.all([
     request<{ knownItems: { items: Item[]; truncated: boolean } }>('listKnownItems'),
-    request<{ sessions: { sessions: Session[] } }>('listSessions'),
+    request<{ sessions: Sessions }>('listSessions'),
   ]);
   const items = known.knownItems.items;
   const sessions = active.sessions.sessions;
@@ -642,9 +792,14 @@ async function folders(header: HTMLElement, content: HTMLElement) {
   toolbar.append(search.row, button('Refresh', () => void management()));
   if (sessions.length) toolbar.append(button('Lock all', async () => {
     try {
-      const { lockAll } = await request<{ lockAll: { stillUnlocked: Array<{ displayName: string; code: string; message: string }> } }>('lockAll');
-      if (lockAll.stillUnlocked.length) for (const entry of lockAll.stillUnlocked) content.prepend(alert({ code: entry.code, message: `Still unlocked: ${entry.displayName}. ${entry.message}` }));
-      else void management();
+      const { lockAll } = await request<LockAllReply>('lockAll');
+      const lost = (lockAll.failedWrites ?? []).map(entry => lostChangesWarning(entry.displayName, entry.failedWrites)).filter(text => text !== undefined);
+      const ended = lockAll.ended ?? [];
+      if (lockAll.stillUnlocked.length || lost.length || ended.length) {
+        for (const entry of lockAll.stillUnlocked) content.prepend(alert({ code: entry.code, message: `Still unlocked: ${entry.displayName}. ${entry.message}` }));
+        for (const entry of ended) content.prepend(alert({ code: entry.code, message: `No longer unlocked: ${entry.displayName}. ${entry.message}` }));
+        for (const text of lost) content.prepend(el('p', text, 'status attention'));
+      } else void management();
     } catch (error) { content.prepend(alert(error)); }
   }));
   const table = el('div', undefined, 'item-list');
@@ -681,6 +836,7 @@ async function folders(header: HTMLElement, content: HTMLElement) {
   filtered();
   content.replaceChildren(toolbar, table);
   if (known.knownItems.truncated) content.append(el('p', 'Some items are outside this view.', 'muted'));
+  if (active.sessions.truncated) content.append(el('p', 'More items are unlocked than this view can show, so an item shown without a session may still be unlocked.', 'muted'));
 }
 
 async function pending(content: HTMLElement) {
@@ -707,6 +863,7 @@ async function pending(content: HTMLElement) {
 
 async function settings(content: HTMLElement) {
   const { settings } = await request<{ settings: Settings }>('getSettings');
+  const touch = await touchIdState();
   const timeout = field('Idle timeout in seconds (0 turns the automatic lock off)', 'number');
   timeout.input.min = '0'; timeout.input.max = '86400'; timeout.input.required = true;
   timeout.input.value = String(settings.idleTimeoutSecs);
@@ -714,7 +871,7 @@ async function settings(content: HTMLElement) {
     const secs = timeout.input.valueAsNumber;
     timeout.input.setCustomValidity(secs > 0 && secs < 60 ? 'Use 0 to turn the automatic lock off, or at least 60 seconds.' : '');
   };
-  const sessionLock = checked('Lock when I lock my Windows session');
+  const sessionLock = checked('Lock when I lock my computer');
   sessionLock.input.checked = settings.lockOnSessionLock;
   sessionLock.input.disabled = !settings.sessionEventsSupported;
   const syncRow = el('label', undefined, 'field');
@@ -741,13 +898,26 @@ async function settings(content: HTMLElement) {
   const feedback = el('div');
   feedback.setAttribute('aria-live', 'polite');
   preferences.append(timeout.row, el('p', settings.idleDefinition, 'muted'), sessionLock.row);
-  if (!settings.sessionEventsSupported) preferences.append(el('p', 'Windows session lock detection is unavailable in this build.', 'muted'));
-  preferences.append(syncRow, syncNote, keepOriginal.row, disclaimer, save, feedback);
+  if (!settings.sessionEventsSupported) preferences.append(el('p', 'Detecting when you lock your computer isn’t available in this build.', 'muted'));
+  preferences.append(syncRow, syncNote, keepOriginal.row, disclaimer);
+  // Only where Touch ID works (a Mac with a fingerprint): an opt-in that weakens the rule that
+  // every unlock needs the password (ADR-005), so it says what it costs.
+  const touchId = touch.available ? checked('Allow unlocking with Touch ID on this Mac') : undefined;
+  if (touchId) {
+    touchId.input.checked = settings.touchIdUnlock ?? false;
+    const cost = el('p', 'When this is on, the unlock dialog can keep an item’s password on this Mac, sealed so that only a fingerprint enrolled now opens it. Anyone with a fingerprint on this Mac can then open those items without the password. Adding or removing a fingerprint, or turning this off, forgets every kept password.', 'muted');
+    cost.id = 'touch-id-cost';
+    touchId.input.setAttribute('aria-describedby', cost.id);
+    preferences.append(touchId.row, cost);
+  }
+  preferences.append(save, feedback);
   preferences.onsubmit = async event => {
     event.preventDefault();
     save.disabled = true;
     try {
-      await request('updateSettings', { idleTimeoutSecs: timeout.input.valueAsNumber, lockOnSessionLock: sessionLock.input.checked, keepOriginal: keepOriginal.input.checked, syncFolders: syncSelect.value });
+      const update: Record<string, unknown> = { idleTimeoutSecs: timeout.input.valueAsNumber, lockOnSessionLock: sessionLock.input.checked, keepOriginal: keepOriginal.input.checked, syncFolders: syncSelect.value };
+      if (touchId) update.touchIdUnlock = touchId.input.checked;
+      await request('updateSettings', update);
       feedback.replaceChildren(el('p', 'Settings saved.', 'status'));
     } catch (error) { feedback.replaceChildren(alert(error)); }
     finally { save.disabled = false; }
@@ -759,7 +929,16 @@ async function settings(content: HTMLElement) {
     const info = await invoke<Diagnostics>('diagnostics');
     const rows = el('dl');
     for (const [key, value] of [['Worker', info.engine ?? 'Unavailable'], ['Java', info.java ?? 'Unavailable'], ['Mount provider', info.mountProviders.join(', ') || 'No supported provider detected'], ['Log folder', info.logFolder]]) rows.append(el('dt', key), el('dd', value));
+    const fuse = await invoke<MacFuse>('macfuse_status').catch(() => undefined);
+    if (fuse) {
+      const state = !fuse.installed ? 'Not installed' : !fuse.current ? `${fuse.version ?? 'Old version'}, too old (5 or later is needed)`
+        : fuse.fskit && fuse.enabled === false ? `${fuse.version}, turned off in System Settings` : `${fuse.version}, ready`;
+      rows.append(el('dt', 'macFUSE'), el('dd', state));
+    }
     dependencies.replaceChildren(el('h2', 'Dependencies'), rows);
+    if (fuse && !(fuse.installed && fuse.current && !(fuse.fskit && fuse.enabled === false))) {
+      dependencies.append(el('p', 'Unlocking needs macFUSE. Lockwell offers to set it up the next time you unlock an item.', 'muted'));
+    }
     if (info.issue) dependencies.append(alert(info.issue));
   } catch (error) { dependencies.replaceChildren(el('h2', 'Dependencies'), alert(error)); }
 }
@@ -772,16 +951,17 @@ document.addEventListener('keydown', event => {
 });
 
 async function boot() {
-  const route = await invoke<Route | { action: 'recovery' }>('boot');
+  const route = await invoke<Boot>('boot');
   if (route.action === 'manage') return management();
   if (route.action === 'recovery') return management('recovery');
   if (route.action === 'invalid') return errorPage('Invalid Lockwell request', '', { code: 'INVALID_SELECTION', message: 'Select a folder, a file, or a .lwfolder or .lwfile document.' });
   if (!('path' in route)) return;
-  if (route.action === 'open') return open(route.path);
+  if (route.action === 'open') return open(route.path, !route.fromUrl);
   if (route.action === 'protect') return protect(route.path);
   if (route.action === 'protectFile') return protect(route.path, 'file');
   if (route.action === 'lock') return lock(route.path);
   if (route.action === 'autoLock') return autoLock(route.path);
+  if (route.action === 'lockWarning') return lockWarning(route.path);
   if (route.action === 'reminder') return reminderDialog(route.path);
   maintenance(route.path, route.action === 'restore');
 }

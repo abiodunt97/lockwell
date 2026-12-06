@@ -8,6 +8,12 @@
 //! handle that refuses rename and delete sharing, on Unix a directory descriptor used with
 //! the `*at` calls. Each file and directory is checked through the handle or descriptor
 //! that deletes it, right before deleting it.
+//!
+//! Neither function ever enters a separate file system mounted inside the tree. The scan
+//! refuses one before anything is deleted, and on Unix the walk refuses a directory on
+//! another device (or, on Linux, the root of another mount) when it opens it, so a mount
+//! made after the scan stops the walk too. On Windows a mounted volume is a reparse point,
+//! which the walk never opens.
 
 use std::collections::HashMap;
 use std::fs;
@@ -200,6 +206,42 @@ fn code_before_deletion(err: &io::Error) -> ErrorCode {
     }
 }
 
+/// A failed [`remove_tree_verified_detailed`] or [`remove_file_verified_detailed`]: the
+/// error, and when a step on an entry failed, which entry and why, so a caller can act on
+/// the cause without reading the message.
+#[derive(Debug)]
+pub struct RemoveFailure {
+    /// The same error the plain functions return.
+    pub error: LwError,
+    /// The entry the removal stopped at, relative to the root of a tree (`.` for the root
+    /// itself), or the file's name for a single file. `None` when it stopped before it got
+    /// to an entry (the rescan or the comparison).
+    pub rel: Option<String>,
+    /// The kind of the I/O error of that step. `PermissionDenied` (EPERM or EACCES on Unix,
+    /// access denied on Windows) means this account isn't allowed to delete the entry.
+    pub kind: Option<io::ErrorKind>,
+}
+
+impl RemoveFailure {
+    /// True when the file system refused to delete the entry for lack of permission.
+    pub fn is_refused(&self) -> bool {
+        self.kind == Some(io::ErrorKind::PermissionDenied)
+    }
+}
+
+impl From<LwError> for RemoveFailure {
+    fn from(error: LwError) -> Self {
+        Self { error, rel: None, kind: None }
+    }
+}
+
+/// [`verified_failure`] with the entry and the I/O error kind kept.
+fn detailed_failure(fail: StepFail, report: &RemoveReport) -> RemoveFailure {
+    let rel = Some(fail.rel.clone());
+    let kind = Some(fail.fail.err.kind());
+    RemoveFailure { error: verified_failure(fail, report), rel, kind }
+}
+
 fn verified_failure(fail: StepFail, report: &RemoveReport) -> LwError {
     let started = fail.fail.delete_issued || report.files_removed > 0 || report.dirs_removed > 0;
     if started {
@@ -240,6 +282,8 @@ fn verified_failure(fail: StepFail, report: &RemoveReport) -> LwError {
 ///   the file ID it had before the rescan. So a folder moved away and replaced by a new
 ///   one, or a file replaced by a different file of the same size, is never deleted.
 ///   (The modification time isn't compared on Unix systems other than Linux and macOS.)
+/// * A separate file system mounted inside the tree is never entered: the rescan refuses
+///   it (`PATH_UNSAFE`, nothing deleted), and the walk refuses one mounted after the rescan.
 /// * Read-only on Windows: the deletion ignores the attribute
 ///   (`FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`). File systems without that flag get
 ///   the attribute cleared on the open handle first. On Unix a directory without owner
@@ -260,6 +304,16 @@ pub fn remove_tree_verified(
     policy: &ScanPolicy,
     cancel: &CancelToken,
 ) -> LwResult<RemoveReport> {
+    remove_tree_verified_detailed(root, expected, policy, cancel).map_err(|failure| failure.error)
+}
+
+/// [`remove_tree_verified`], with the entry it stopped at and the cause on failure.
+pub fn remove_tree_verified_detailed(
+    root: &Path,
+    expected: &Inventory,
+    policy: &ScanPolicy,
+    cancel: &CancelToken,
+) -> Result<RemoveReport, RemoveFailure> {
     cancel.check()?;
     // Taken before the rescan: the root pinned for deletion must still be this folder.
     let root_id = fsx::real_dir_info(root)?.file_id;
@@ -275,12 +329,13 @@ pub fn remove_tree_verified(
         return Err(LwError::new(
             ErrorCode::SourceChanged,
             format!("the folder changed since it was verified, nothing was removed: {}{more}", shown.join(", ")),
-        ));
+        )
+        .into());
     }
     cancel.check()?;
     let plan = Plan::from_inventory(&current, true, root_id);
     let mut report = RemoveReport::default();
-    delete_plan(root, &plan, &mut report).map_err(|f| verified_failure(f, &report))?;
+    delete_plan(root, &plan, &mut report).map_err(|f| detailed_failure(f, &report))?;
     Ok(report)
 }
 
@@ -307,6 +362,16 @@ pub fn remove_file_verified(
     policy: &ScanPolicy,
     cancel: &CancelToken,
 ) -> LwResult<RemoveReport> {
+    remove_file_verified_detailed(path, expected, policy, cancel).map_err(|failure| failure.error)
+}
+
+/// [`remove_file_verified`], with the entry it stopped at and the cause on failure.
+pub fn remove_file_verified_detailed(
+    path: &Path,
+    expected: &Inventory,
+    policy: &ScanPolicy,
+    cancel: &CancelToken,
+) -> Result<RemoveReport, RemoveFailure> {
     cancel.check()?;
     let current = crate::scan::scan_file(path, policy, cancel)?.into_inventory()?;
     let single = |inv: &Inventory| {
@@ -316,14 +381,16 @@ pub fn remove_file_verified(
         return Err(LwError::new(
             ErrorCode::SourceChanged,
             "the file isn't the one that was verified, nothing was removed",
-        ));
+        )
+        .into());
     }
     let changes = diff_inventories(expected, &current);
     if let Some(change) = changes.first() {
         return Err(LwError::new(
             ErrorCode::SourceChanged,
             format!("the file changed since it was verified, nothing was removed: {change}"),
-        ));
+        )
+        .into());
     }
     cancel.check()?;
     let entry = &current.entries[0];
@@ -331,14 +398,15 @@ pub fn remove_file_verified(
     let check = FileCheck { size: entry.size, modified: entry.modified, id: entry.file_id };
     let mut report = RemoveReport::default();
     let parent = PinnedDir::open(&current.root)
-        .map_err(|e| verified_failure(step(&[], None)(RemoveFail::before(e)), &report))?;
-    parent.remove_child_file(name, Some(&check)).map_err(|f| verified_failure(step(&[], Some(name))(f), &report))?;
+        .map_err(|e| detailed_failure(step(&[], None)(RemoveFail::before(e)), &report))?;
+    parent.remove_child_file(name, Some(&check)).map_err(|f| detailed_failure(step(&[], Some(name))(f), &report))?;
     report.files_removed = 1;
     Ok(report)
 }
 
 /// Walk an app-owned tree without following anything. Any link, reparse point, special
-/// file or non-UTF-8 name gives `PATH_UNSAFE` before anything is deleted.
+/// file, non-UTF-8 name or separate file system (a folder on another device, or on Linux
+/// any mount, the root included) gives `PATH_UNSAFE` before anything is deleted.
 fn app_owned_plan(root: &Path) -> LwResult<Plan> {
     let root_id = fsx::real_dir_info(root)?.file_id;
     let io_root =
@@ -350,6 +418,17 @@ fn app_owned_plan(root: &Path) -> LwResult<Plan> {
             fsx::map_io_error(ErrorCode::Internal, ctx, e)
         }
     };
+    let mounted = |rel: &str| {
+        LwError::new(
+            ErrorCode::PathUnsafe,
+            format!("app-owned tree contains a separate file system at '{rel}', nothing was removed"),
+        )
+    };
+    let (_, root_facts) = sys::mount_facts(&io_root).map_err(|e| io_fail("inspecting an app-owned folder", &e))?;
+    let parent_facts = sys::parent_facts(&io_root).map_err(|e| io_fail("inspecting an app-owned folder", &e))?;
+    if parent_facts.crossed_by(&root_facts) {
+        return Err(mounted("."));
+    }
     let mut plan = Plan { root_id, ..Plan::default() };
     let mut pending: Vec<Vec<String>> = vec![Vec::new()];
     while let Some(dir_rel) = pending.pop() {
@@ -366,7 +445,17 @@ fn app_owned_plan(root: &Path) -> LwResult<Plan> {
             };
             let mut rel = dir_rel.clone();
             rel.push(name.to_string());
-            let info = fsx::lstat(&dir_path.join(name)).map_err(|e| io_fail("inspecting an app-owned entry", &e))?;
+            let (info, facts) =
+                sys::mount_facts(&dir_path.join(name)).map_err(|e| io_fail("inspecting an app-owned entry", &e))?;
+            // Every folder must be on the root's file system. Files are only checked for a
+            // mount (Linux), because overlayfs gives a file the device of its layer.
+            let crossed = match info.entry_type {
+                EntryType::Dir => root_facts.crossed_by(&facts),
+                _ => facts.mount_root,
+            };
+            if crossed {
+                return Err(mounted(&rel.join("/")));
+            }
             if info.cloud_placeholder {
                 return Err(LwError::new(
                     ErrorCode::PathUnsafe,
@@ -633,6 +722,42 @@ mod tests {
         assert_eq!(err.code, ErrorCode::SourceChanged, "{}", err.message);
         assert!(err.message.contains("nothing was removed"), "{}", err.message);
         assert_eq!(fs::read(root.join("d").join("new.txt")).unwrap(), b"added later");
+    }
+
+    /// A deletion the file system refuses after the rescan keeps the entry and I/O cause.
+    #[test]
+    fn a_refused_deletion_names_the_entry_and_the_cause() {
+        let denied = StepFail {
+            fail: RemoveFail::before(io::Error::from(io::ErrorKind::PermissionDenied)),
+            rel: "sub/b.txt".into(),
+        };
+        let failure = detailed_failure(denied, &RemoveReport::default());
+        assert!(failure.is_refused(), "{failure:?}");
+        assert_eq!(failure.rel.as_deref(), Some("sub/b.txt"), "{failure:?}");
+        assert_eq!(failure.kind, Some(io::ErrorKind::PermissionDenied));
+    }
+
+    /// A file system mounted after the plan was made (here even a plan without identity
+    /// checks, as for app-owned trees) is never entered: its files survive.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn stale_plan_never_enters_a_mounted_file_system() {
+        crate::test_mounts::with_mounts("remove::tests::stale_plan_never_enters_a_mounted_file_system", |mounter| {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("root");
+            fs::create_dir_all(root.join("nas")).unwrap();
+            fs::write(root.join("a.txt"), b"a").unwrap();
+            fs::write(root.join("nas").join("own.txt"), b"under the mount").unwrap();
+            let inv = scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+            let plan = Plan::from_inventory(&inv, false, None);
+            let _nas = mounter.new_fs(&root.join("nas"));
+            fs::write(root.join("nas").join("own.txt"), b"precious").unwrap();
+            let mut report = RemoveReport::default();
+            let fail = delete_plan(&root, &plan, &mut report).unwrap_err();
+            assert!(is_unsafe_path_error(&fail.fail.err), "{fail:?}");
+            assert_eq!(fail.rel, "nas");
+            assert_eq!(fs::read(root.join("nas").join("own.txt")).unwrap(), b"precious");
+        });
     }
 
     /// A file added to a directory after the plan was made keeps that directory alive.

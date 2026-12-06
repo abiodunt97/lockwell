@@ -16,7 +16,11 @@ pub mod remove;
 pub mod scan;
 pub mod space;
 mod sys;
+#[cfg(all(test, unix))]
+mod test_mounts;
 
 pub use fsx::{EntryInfo, EntryType};
 pub use hash::FileDigest;
-pub use scan::{Inventory, InventoryEntry, InventoryKind, RelPath, ScanIssue, ScanPolicy};
+pub use scan::{
+    DeleteBlocker, Inventory, InventoryEntry, InventoryKind, RelPath, ScanIssue, ScanPolicy, describe_warnings,
+};

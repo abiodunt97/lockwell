@@ -10,13 +10,16 @@
 //! * [`storage`]: whether a path is on local, network or removable storage.
 //! * [`assoc`]: file association data for all 3 platforms, as pure functions.
 //! * `registry` (Windows only): per-user registration of that data in `HKCU`.
+//! * `xdg` (Linux only): per-user registration of that data in the XDG data folder.
+//! * [`finder`]: registration of the macOS app bundle and its Finder extension.
 //! * [`session`]: OS session events. A stub that never fires until WP3.
 //!
-//! Windows is implemented and tested. The macOS and Linux code paths are written with `cfg`
-//! and compile-checked, but they haven't run on those systems yet.
+//! Windows, macOS and Linux are implemented, and the test suite runs on all 3, real mounts
+//! included: WinFsp on Windows, macFUSE (FSKit) on macOS and FUSE 3 on Linux.
 
 pub mod appdirs;
 pub mod assoc;
+pub mod finder;
 pub mod identity;
 pub mod locations;
 pub mod mount;
@@ -26,6 +29,8 @@ pub mod registry;
 pub mod session;
 pub mod storage;
 pub mod sync;
+#[cfg(any(target_os = "linux", test))]
+pub mod xdg;
 
 #[cfg(all(test, windows))]
 mod test_support;
@@ -37,8 +42,10 @@ mod win;
 pub use appdirs::{AppDirs, HOME_OVERRIDE_ENV, ensure_private_dir};
 pub use assoc::{DOCUMENT_TYPES, DocumentType, RegistryData, RegistryValue};
 pub use identity::{ADMINISTRATOR_REFUSAL, started_as_administrator, user_identity};
-pub use locations::{check_selectable, is_drive_root, is_system_location, is_system_location_with};
-pub use mount::{MountTargetSpec, allocate_mount_target, release_mount_target};
+pub use locations::{
+    check_selectable, is_drive_root, is_system_location, is_system_location_with, long_selection_path,
+};
+pub use mount::{MountTargetSpec, allocate_mount_target, detach_dead_mount, release_mount_target};
 pub use open::{check_openable_file, check_openable_folder, open_folder, open_with_default_app};
 pub use session::{NoSessionEvents, SessionEvent, SessionEventHandler, SessionEvents, platform_session_events};
 pub use storage::{StorageKind, storage_kind};

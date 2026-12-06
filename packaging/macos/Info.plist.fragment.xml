@@ -86,5 +86,16 @@
 			</dict>
 		</dict>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>app.lockwell.request</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>lockwell</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

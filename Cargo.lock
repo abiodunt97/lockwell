@@ -2341,18 +2341,22 @@ dependencies = [
 name = "lockwell-desktop"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "lockwell-controller",
  "lockwell-core",
  "lockwell-engine-api",
  "lockwell-platform",
  "rfd",
  "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
  "wry",
+ "zeroize",
 ]
 
 [[package]]
@@ -3080,6 +3084,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pollster"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3383,6 +3393,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-uniform-type-identifiers",
  "percent-encoding",
+ "pollster",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -59,7 +59,7 @@ try each package with your password.
 | A folder named like a UUID | 1 package | This is what you recover from |
 | `.staging-<operationId>` | An encrypted copy that a protect never finished | Section 4.1 |
 | `.deleting-<operationId>` | A package that `lockwell restore --delete-package` was deleting. It's still a full encrypted vault until the deletion finishes, and it may be the only copy | Section 5. Don't delete it until you've checked the restored folder |
-| `.conversion` | The claim that lets only 1 protect run at a time in this parent folder | Section 4 |
+| `.conversion` | The claim that lets only 1 protect run at a time in this parent folder | Sections 4 and 4.3 |
 
 Next to `.lockwell-data`, in the parent folder itself, you may also find:
 
@@ -75,8 +75,9 @@ Look in `.lockwell-data\<packageId>\coordination\`:
 | You see | Meaning | What to do |
 | --- | --- | --- |
 | Nothing, or an empty folder | Not in use | Go on |
-| A `claim` folder | A Lockwell device has (or had) the item open or was changing it | Close Lockwell on every device that may use the item, or make sure those devices are off. Open `claim\claim.json` in a text editor: `purpose` says whether it was an unlock (`session`) or a change (`maintenance`), and `createdAtUnix` says when, in seconds since 1970. This build never sets `deviceLabel`, so it won't tell you which device |
+| A `claim` folder | A Lockwell device has (or had) the item open or was changing it | Close Lockwell on every device that may use the item, or make sure those devices are off. Open `claim\claim.json` in a text editor: `purpose` says whether it was an unlock (`session`) or a change (`maintenance`), `createdAtUnix` says when, in seconds since 1970, and `deviceLabel` is the name of the computer that made it (claims made before 2026-12-05 have none) |
 | A `claim.released-<letters and digits>` folder | A claim that was being released when Lockwell stopped | Harmless. It can be deleted once no Lockwell device is using the item |
+| A `clock-probe-<letters and digits>` file | `recover-claim` writes it for a moment to read the share's clock (section 8), and stopped before it removed it | Harmless, it holds nothing. It can be deleted |
 | `txn.json` | An operation didn't finish | Open it in a text editor and note `kind` and `phase`, then read sections 4 to 6 for that kind before you go on |
 
 Don't delete the claim or the marker. You're only copying data, so you don't need to.
@@ -145,7 +146,9 @@ can't see that journal, so run these commands on that computer:
 
 While a protect is unfinished, its claim in `.lockwell-data\.conversion\` stops any
 Lockwell device from protecting another folder or file in the same parent. Recovery
-removes the claim.
+removes the claim when it's the operation's own. Recovery doesn't need the claim: one that
+was removed or damaged since doesn't stop it, and a damaged one is then cleared as section
+4.3 describes.
 
 If you can't run Lockwell on that computer, use the manual steps below.
 
@@ -187,19 +190,105 @@ conversion ([ADR-010](adr/ADR-010-original-cleanup-default.md)). In that case
 this copy.
 
 - **The launcher exists and the item opens and shows all your files:** the conversion
-  finished except the cleanup. Open it with `lockwell open` (Windows with WinFsp
-  installed), or check it with Cryptomator on a copy of the vault (section 3). Check the
-  encrypted copy carefully. Then delete the retired folder or file to finish protecting
-  the item. Until then the data isn't protected.
+  finished except the cleanup. On the computer that ran it, `lockwell recover
+  <operation-id> --with-password` does the rest: it reads the whole encrypted copy with
+  your password, checks the retired original against it and deletes the original (with
+  the keep-original setting it keeps it). By hand: check the item with Cryptomator on a
+  copy of the vault (section 3), or with `lockwell open` when `lockwell pending` lists
+  nothing for it (it refuses while the operation is unfinished). Check the encrypted copy
+  carefully. Then delete the retired folder or file to finish protecting the item. Until
+  then the data isn't protected. If `lockwell pending` still lists the operation
+  afterwards, run `lockwell recover <operation-id> --with-password`: it checks the
+  encrypted copy, deletes nothing, says the original was no longer there and clears the
+  operation's records. It does the same if you moved the retired original somewhere else,
+  where it stays unencrypted.
 - **There's no launcher, or the item doesn't open:** the conversion didn't finish. The
   retired folder is the good copy. Make sure nothing else is named `<name>` in that
   folder, then rename the retired folder back to `<name>`. Don't delete any staging or
-  package folder for that operation until your data is safe.
+  package folder for that operation until your data is safe. If the package was already
+  moved to `.lockwell-data\<packageId>\` (`pending` says phase `promoting`, `promoted` or
+  `published`), run `lockwell recover <operation-id>` afterwards. When recovery can identify
+  the original by its file ID, it keeps both copies and reports their locations. If the ID
+  differs or the journal has no ID, use `--with-password`. Recovery verifies the vault and
+  leaves whatever is at the original name in place. If the vault is still in staging and
+  already verified, rollback requires the original contents to match before discarding it.
+- **`pending` says phase `cleaning`:** Lockwell had started deleting the retired original,
+  so what's left of it is incomplete, and the encrypted copy is the complete one. Don't
+  rename it back. If you did, `lockwell recover <operation-id> --with-password` still
+  finishes: it checks the encrypted copy with your password, leaves whatever is at `<name>`
+  alone, and reports the protected item and the remaining plaintext separately. Check both
+  copies for any changes you made after the interruption.
 - **Both the retired folder and the original name exist:** don't merge or overwrite.
   Compare them by hand and keep both until you know which is complete.
 
+**Cleanup stopped at something Lockwell isn't allowed to delete.** `protect` or
+`recover` then says `PLAINTEXT_CLEANUP_INCOMPLETE`, that the encrypted copy is complete,
+and names what's in the way by its path inside the retired folder (or the retired file's
+name), for example `'Taxes/2024.pdf' is locked in Finder`. Lockwell checks for this before
+it deletes anything, so usually nothing is deleted yet. It can happen when something was
+locked after the protect checked the folder, or on an item from a Lockwell build before
+2026-12-06. Fix what it names:
+
+- macOS, locked in Finder: untick **Locked** in the file's Get Info window, or run
+  `chflags nouchg <file>`. Append-only: `chflags nouappnd <file>`. A system flag needs an
+  administrator (`sudo chflags noschg <file>`).
+- Linux, immutable or append-only: an administrator runs `chattr -i <file>` or
+  `chattr -a <file>`.
+- Windows: in the file's Properties, clear **Read-only**, and on the **Security** tab
+  check that your account may delete it.
+- A folder that belongs to another account: take ownership of it, or get write permission
+  for it.
+
+Then run `lockwell recover <operation-id> --with-password` again. It checks what's left
+against the encrypted copy and carries on deleting where the cleanup stopped. Rolling a
+conversion back never needs this: it renames the original back and deletes none of it.
+
 Deleting a folder doesn't securely erase it. NAS snapshots, recycle bins and backups may
 still hold the plaintext.
+
+### 4.3 A `.conversion\claim` folder that nothing clears
+
+`.lockwell-data\.conversion\claim\` exists while a protect runs in that parent folder.
+The protect removes it when it finishes, and `lockwell recover` removes it when it
+finishes or rolls back an interrupted protect. A protect that stopped while it was taking
+the claim (a full disk, a lost network connection, a crash) can leave the folder with a
+missing, empty or damaged `claim.json`. No protect can then prove the claim is its own, so
+none removes it. Every protect in that folder then says `ITEM_BUSY`, that another protect
+is running or one stopped while it was starting, and that `lockwell recover-claim` clears
+it. The same applies to a readable claim whose protect no computer lists any more.
+
+1. On every computer that may have protected something in this folder, run
+   `lockwell pending`, and finish every protect it lists for this folder (section 4).
+   That removes a claim that's readable and belongs to that protect.
+2. Make sure no Lockwell device is protecting anything in this folder right now.
+3. Run `lockwell recover-claim <folder>`, with the folder that holds `.lockwell-data`. It
+   shows the claim (for a readable one: when it was made, the device label, the operation
+   and the Lockwell version), then asks `Clear the claim? [y/N]`. Answer `y` only after
+   steps 1 and 2. In a script, `--yes` answers it.
+
+`recover-claim <folder>` refuses, and changes nothing, when:
+
+| It says | Why | What to do |
+| --- | --- | --- |
+| `RECOVERY_REQUIRED` (exit code 3): a protect operation in the folder didn't finish on this computer | This computer's journal has an unfinished protect in the folder, or the one the claim names | `lockwell pending`, then section 4. Its recovery removes the claim if it's its own |
+| `ITEM_BUSY`: another conversion or recovery is active | A protect, a recovery, a password change or a restore runs on this computer right now | Wait until it's done, then run it again |
+| `ITEM_BUSY`: the protect claim was written N seconds ago | Something in the claim folder was written less than 3 minutes ago, by the share's clock (`recover-claim` compares it with a small `clock-probe-` file it writes and removes), or the time inside the claim says so by this computer's clock. A protect may be starting or running on another device | Let it finish. If it stopped, wait 3 minutes and run it again |
+| `ITEM_BUSY`: the claim changed since it was inspected | Another device took or changed the claim meanwhile | Run `recover-claim` again and read what it shows now |
+| `INVALID_SELECTION`: make sure no device is protecting anything in the folder, then run `recover-claim` again with `--yes` | There's no terminal to ask in, and `--yes` wasn't given | Do steps 1 and 2, then run it in a terminal or with `--yes` |
+
+A folder without a protect claim has nothing to clear: `recover-claim` says so and exits
+with `0`. The clear is written to the controller log. It goes through the controller
+commands `inspectConversionClaim` and `clearConversionClaim`.
+
+Without Lockwell: do steps 1 and 2, then delete the folder
+`.lockwell-data\.conversion\claim`, with whatever is in it. Leave the rest of
+`.lockwell-data` alone. A `claim.released-<letters and digits>` folder next to it is
+harmless and can go too.
+
+The claim only stops 2 protects from running in the same folder at once. It holds no data.
+Clearing it while a protect still runs on another device loses nothing, because no step of
+a protect replaces anything: that protect stops when it finds its claim gone, and `lockwell
+recover` on that device then finishes or undoes it as usual.
 
 ## 5. Leftovers from an interrupted remove protection
 
@@ -227,6 +316,13 @@ started yet, it also reads the whole package with your password. If it had start
 (`pending` says phase `deleting`), part of the package may already be gone, so only the
 restored folder is checked before the rest of the package is deleted. If the restored folder
 no longer matches, nothing more is deleted.
+
+If the backing share disconnects, reconnect it before running recovery. Lockwell keeps the
+journal when the data directory is missing. Once neither the package nor `.deleting-<operationId>` is left (`pending` says phase
+`deleting` or `deleted`, or someone deleted the `.deleting-` folder), there's nothing left to
+delete or to check the restored folder for. `recover`, with or without `--finish`, then
+finishes the restore, removes the launcher if it still names the deleted package, and
+says whether the restored folder is still where it was and unchanged.
 
 **A `<name>.lockwell-restoring-<operationId>` folder** holds **unencrypted** files in
 `content\` that may be incomplete.
@@ -292,6 +388,12 @@ Run `lockwell pending` on the computer that ran the change. The line for it says
   `lockwell recover-password-change <operation-id>` and enter both the current and the
   new password at the prompts.
 
+When recovery finishes the change, it also puts in place the password reminder you chose
+for the new password, or removes the old reminder if you chose none, as the change itself
+would have. When it rolls the change back, the old reminder stays. A change started by a
+Lockwell build from before 2026-12-06 didn't record its reminder, so recovery leaves the
+reminder as it is: set it again from the item's Password reminder action.
+
 A password change rewraps the same master key. Your files aren't touched. The steps are:
 
 1. **Stage:** write the key wrapped with the new password to
@@ -346,9 +448,12 @@ A `coordination\claim` folder makes every Lockwell device treat the item as in u
 item was unlocked (or being changed) leaves it behind. Lockwell never clears a claim by
 itself: no timeout, heartbeat or process check ever takes one over (plan section 7.2).
 
-A device with an item unlocked writes `claim\heartbeat.json` every 30 seconds. It's only a
-hint for people and for the refusal below. A device that finds its claim gone or replaced
-locks the item (as soon as its files are closed) and leaves the new claim alone.
+A device with an item unlocked writes `claim\heartbeat.json` every 25 to 30 seconds. It's
+only a hint for people and for the refusal below. A device that finds its claim gone or
+replaced locks the item (as soon as its files are closed) and leaves the new claim alone. A
+share that went away isn't a lost claim: when the item's folders are gone too, or what's
+left of the path is on another disk (as when a share is disconnected on macOS or Linux), the
+device reports the storage as unreachable, keeps the item and its claim, and tries again.
 
 If Lockwell's engine stopped while the item was being locked, `lock` says so with
 `RECOVERY_REQUIRED`: the drive is gone, but whether every last write reached storage isn't
@@ -388,12 +493,12 @@ Guided recovery:
 | `ITEM_BUSY`: the item is unlocked on this computer | This controller has it unlocked, or is unlocking or locking it right now | `lockwell lock <launcher>` |
 | `ITEM_BUSY`: a Lockwell drive is still mounted on this computer (`V:\`, for example) | A Lockwell drive (on macOS and Linux a session folder under Lockwell's mount folder) that no session of this controller accounts for. Its worker may still write to a vault, and which one can't be told | Close the programs that use that drive and wait until it's gone, then run `recover-claim` again |
 | `ITEM_BUSY`: the claim changed since it was inspected | The claim on the share isn't the one you were shown. Another device may have just unlocked the item | Run `recover-claim` again and read what it shows now |
-| `ITEM_BUSY`: the device that has the item unlocked was running Lockwell N seconds ago | Its heartbeat is less than 3 minutes old (by that device's clock), so it's running with the item open | Lock the item on that device. If that device's clock is far off, wait and try again |
+| `ITEM_BUSY`: the device that has the item unlocked was running Lockwell N seconds ago | Its heartbeat is less than 3 minutes old, so it's running with the item open. The age is taken by the share's clock: `recover-claim` writes a small `clock-probe-` file next to the claim and compares the heartbeat file's time with that file's, then removes it. The time written inside the heartbeat counts too, by that device's clock against this one's | Lock the item on that device. If it's off, or its clock is far ahead, wait 3 minutes and try again |
 | `INVALID_SELECTION`: make sure no other device has the item open, then run `recover-claim` again with `--yes` | There's no terminal to ask in, and `--yes` wasn't given | Do steps 1 and 2, then run it in a terminal or with `--yes` |
 
 A free item has nothing to clear: `recover-claim` says so and exits with `0`.
 
-A damaged operation marker (`coordination	xn.json` that can't be read at all, after a sync
+A damaged operation marker (`coordination\txn.json` that can't be read at all, after a sync
 conflict or a disk error) blocks opening and every recovery, because no device can match
 it to its operation. `open` then says `RECOVERY_REQUIRED` and points here. `recover-claim`
 shows `Operation marker: damaged (...)`, and the same confirmed clear removes the marker

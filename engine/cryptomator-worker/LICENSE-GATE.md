@@ -19,7 +19,7 @@ The worker bundles these libraries into one shaded jar and runs them in one JVM:
 | org.cryptomator:cryptofs | 2.8.0 | GNU AGPL v3.0 |
 | org.cryptomator:cryptolib | 2.2.0 | GNU AGPL v3.0 |
 | org.cryptomator:integrations-api | 1.10.1 | GNU AGPL v3.0 |
-| org.cryptomator:fuse-nio-adapter | 7.0.1 | GNU AGPL v3.0 |
+| org.cryptomator:fuse-nio-adapter | 7.1.0 | GNU AGPL v3.0 |
 | org.cryptomator:jfuse (and its platform modules) | 0.8.1 | LGPL-3.0-or-later |
 
 The upstream project also offers a commercial license for cryptofs. Running the worker as a

@@ -52,8 +52,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// The only protocol version this build speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Longest list sent in one reply. Longer lists are cut and flagged, so a reply always fits
-/// in 1 frame.
+/// Longest list sent in one reply. Longer lists are cut and flagged. Lists are cut by size
+/// too ([`MAX_LIST_BYTES`]), so a reply always fits in 1 frame.
 pub const MAX_LIST_ENTRIES: usize = 100;
 
 /// Longest warning list sent in one reply.
@@ -62,6 +62,11 @@ pub const MAX_WARNINGS: usize = 50;
 /// Most unreadable journal records sent in one reply. Each carries a path and a message,
 /// so the list is kept short enough to fit in 1 frame next to the pending operations.
 pub const MAX_UNREADABLE_ENTRIES: usize = 20;
+
+/// Most bytes of JSON the lists in 1 reply may take together. Paths can be long, so a count
+/// alone doesn't keep a reply in 1 frame: lists are cut by size too
+/// ([`truncate_to_fit`]). The rest of the frame is left for the reply around them.
+pub const MAX_LIST_BYTES: usize = lockwell_core::layout::IPC_MAX_FRAME_BYTES - 4096;
 
 // ---------------------------------------------------------------------------------------
 // Requests
@@ -108,6 +113,12 @@ pub enum Command {
     KeepUnlocked(LockArgs),
     LockAll {},
     ListSessions {},
+    /// What locks nobody asked for (inactivity, a lost claim, a maintenance step, a
+    /// shutdown) have to tell the user: lost changes, or a session that ended without a clean
+    /// lock. Kept until dismissed.
+    ListLockNotices {},
+    /// The user saw the notice of 1 item.
+    DismissLockNotice(DismissLockNoticeArgs),
     /// Long operation.
     ChangePassword(ChangePasswordArgs),
     /// Long operation.
@@ -134,11 +145,19 @@ pub enum Command {
     ShowReminder(PathArgs),
     /// Set, change or remove the item's password reminder. Needs the item's password.
     SetReminder(SetReminderArgs),
+    /// Guided clear of the claim that lets only 1 protect run at a time in a folder, step 1:
+    /// read the claim of the folder at `path` (the one that holds `.lockwell-data`). Refuses
+    /// what `clearConversionClaim` would refuse, apart from a claim that's too recent.
+    /// Changes nothing.
+    InspectConversionClaim(PathArgs),
+    /// Step 2: clear the claim the user was shown, after they confirmed that no device is
+    /// protecting anything in the folder. `path` is the folder, `confirmed` that confirmation.
+    ClearConversionClaim(ClearStaleClaimArgs),
 }
 
 impl Command {
     /// Wire names of every command, in declaration order.
-    pub const NAMES: [&'static str; 25] = [
+    pub const NAMES: [&'static str; 29] = [
         "ping",
         "preflightProtect",
         "protectFolder",
@@ -150,6 +169,8 @@ impl Command {
         "keepUnlocked",
         "lockAll",
         "listSessions",
+        "listLockNotices",
+        "dismissLockNotice",
         "changePassword",
         "removeProtection",
         "listKnownItems",
@@ -164,6 +185,8 @@ impl Command {
         "clearStaleClaim",
         "showReminder",
         "setReminder",
+        "inspectConversionClaim",
+        "clearConversionClaim",
     ];
 
     /// Wire name of this command.
@@ -180,6 +203,8 @@ impl Command {
             Command::KeepUnlocked(_) => "keepUnlocked",
             Command::LockAll {} => "lockAll",
             Command::ListSessions {} => "listSessions",
+            Command::ListLockNotices {} => "listLockNotices",
+            Command::DismissLockNotice(_) => "dismissLockNotice",
             Command::ChangePassword(_) => "changePassword",
             Command::RemoveProtection(_) => "removeProtection",
             Command::ListKnownItems {} => "listKnownItems",
@@ -194,6 +219,8 @@ impl Command {
             Command::ClearStaleClaim(_) => "clearStaleClaim",
             Command::ShowReminder(_) => "showReminder",
             Command::SetReminder(_) => "setReminder",
+            Command::InspectConversionClaim(_) => "inspectConversionClaim",
+            Command::ClearConversionClaim(_) => "clearConversionClaim",
         }
     }
 
@@ -260,6 +287,12 @@ fn launch_by_default() -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LockArgs {
     pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DismissLockNoticeArgs {
+    pub package_id: PackageId,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -336,6 +369,9 @@ pub struct SettingsUpdate {
     pub keep_original: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_folders: Option<SyncFolderPolicy>,
+    /// Allow Touch ID unlock in the macOS desktop app (ADR-005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_id_unlock: Option<bool>,
 }
 
 /// How items in a folder that a sync service copies to other devices are unlocked.
@@ -574,6 +610,11 @@ pub enum Reply {
     },
     Locked {
         session_id: SessionId,
+        /// Files whose last changes didn't reach storage (a full disk, a share that went away
+        /// while they were saved). The item is locked and its vault is consistent, but those
+        /// changes are lost, so tell the user. Left out when 0. Names are never known here.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        failed_writes: u64,
     },
     /// The item stays unlocked, with its idle time started again.
     KeptUnlocked {
@@ -582,7 +623,19 @@ pub enum Reply {
     LockAll(LockAllView),
     Sessions {
         sessions: Vec<SessionView>,
+        /// The list was cut to fit in 1 frame ([`MAX_LIST_BYTES`]), so a session missing from
+        /// it may still be unlocked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
     },
+    /// The notices of locks nobody asked for, oldest first.
+    LockNotices {
+        notices: Vec<LockNotice>,
+        /// The list was cut to fit in 1 frame. The rest shows once these are dismissed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    LockNoticeDismissed {},
     PasswordChanged(PasswordChangedView),
     ProtectionRemoved(RemovedView),
     KnownItems {
@@ -621,6 +674,10 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reminder: Option<String>,
     },
+    /// Answer to `inspectConversionClaim`.
+    ConversionClaimInspected(ConversionClaimView),
+    /// Answer to `clearConversionClaim`.
+    ConversionClaimCleared(ConversionClaimClearedView),
 }
 
 /// Why a well-formed request was refused before it ran.
@@ -834,6 +891,26 @@ pub struct ClaimClearedView {
     pub cleared: bool,
 }
 
+/// The claim that lets only 1 protect run at a time in a folder, for its guided clear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversionClaimView {
+    /// The folder protects run in: the one that holds `.lockwell-data`.
+    pub folder: PathBuf,
+    /// Show it to the user, then send it back unchanged with `clearConversionClaim`.
+    pub claim: ObservedClaim,
+    /// Short description of the claim for people.
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversionClaimClearedView {
+    pub folder: PathBuf,
+    /// False when the claim was already gone, so there was nothing to clear.
+    pub cleared: bool,
+}
+
 /// An incomplete operation found in the package's shared marker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -926,6 +1003,64 @@ impl StillUnlocked {
 pub struct LockAllView {
     pub locked: Vec<SessionId>,
     pub still_unlocked: Vec<StillUnlocked>,
+    /// Locked items whose last changes to some files didn't reach storage (see
+    /// [`Reply::Locked`]). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_writes: Vec<FailedWrites>,
+    /// Sessions that ended without a clean lock: their drive is gone, but whether every
+    /// change reached storage isn't known, or their claim couldn't be released. They aren't
+    /// unlocked any more. The message says what to do. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<EndedSession>,
+}
+
+/// A session that ended without a clean lock ([`LockAllView::ended`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EndedSession {
+    pub session_id: SessionId,
+    pub display_name: String,
+    pub code: ErrorCode,
+    pub user_action: String,
+    pub message: String,
+}
+
+impl EndedSession {
+    pub fn new(session_id: SessionId, display_name: impl Into<String>, err: &LwError) -> Self {
+        Self {
+            session_id,
+            display_name: display_name.into(),
+            code: err.code,
+            user_action: err.code.user_action().to_owned(),
+            message: err.message.clone(),
+        }
+    }
+}
+
+/// What a lock nobody asked for has to tell the user about 1 item. Names from inside a
+/// vault never appear: the message says how many files, never which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LockNotice {
+    pub package_id: PackageId,
+    pub launcher: PathBuf,
+    pub display_name: String,
+    pub message: String,
+    /// When the latest of its locks happened, in seconds since the Unix epoch.
+    pub at_unix: u64,
+}
+
+/// A locked item whose last changes to `failed_writes` files didn't reach storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailedWrites {
+    pub session_id: SessionId,
+    pub display_name: String,
+    pub failed_writes: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,6 +1175,10 @@ pub struct SettingsView {
     /// How items in folders that a sync service copies to other devices are unlocked.
     #[serde(default)]
     pub sync_folders: SyncFolderPolicy,
+    /// The macOS desktop app may keep an item's password sealed for Touch ID, if the user
+    /// asks for it per item (ADR-005). Off by default, and off when a reply leaves it out.
+    #[serde(default)]
+    pub touch_id_unlock: bool,
 }
 
 impl Default for SettingsView {
@@ -1051,6 +1190,7 @@ impl Default for SettingsView {
             session_events_supported: false,
             keep_original: false,
             sync_folders: SyncFolderPolicy::ReadOnly,
+            touch_id_unlock: false,
         }
     }
 }
@@ -1191,6 +1331,45 @@ pub fn truncate_list<T>(mut items: Vec<T>, max: usize) -> (Vec<T>, bool) {
     (items, truncated)
 }
 
+/// Cut a list to at most `max` entries whose JSON takes at most `budget` bytes, separators
+/// included. Returns the list, whether anything was dropped, and the bytes the kept entries
+/// take, so several lists can share 1 budget.
+pub fn truncate_to_fit<T: Serialize>(mut items: Vec<T>, max: usize, budget: usize) -> (Vec<T>, bool, usize) {
+    let mut used = 0;
+    let mut keep = 0;
+    for item in items.iter().take(max) {
+        let size = json_size(item).saturating_add(1);
+        if used + size > budget {
+            break;
+        }
+        used += size;
+        keep += 1;
+    }
+    let truncated = items.len() > keep;
+    items.truncate(keep);
+    (items, truncated, used)
+}
+
+/// The length of `value` as JSON, counted without building it. A value that can't be
+/// encoded counts as too large for any budget.
+fn json_size<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(data.len());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,6 +1432,8 @@ mod tests {
             Command::KeepUnlocked(LockArgs { session_id: SessionId::new_random() }),
             Command::LockAll {},
             Command::ListSessions {},
+            Command::ListLockNotices {},
+            Command::DismissLockNotice(DismissLockNoticeArgs { package_id: PackageId::new_random() }),
             Command::ChangePassword(ChangePasswordArgs {
                 path: path(),
                 old: secret(PW),
@@ -1281,6 +1462,7 @@ mod tests {
                 lock_on_session_lock: Some(false),
                 keep_original: Some(true),
                 sync_folders: None,
+                touch_id_unlock: Some(true),
             }),
             Command::ClearCatalogue {},
             Command::Cancel(CancelArgs { operation_id: op }),
@@ -1297,7 +1479,21 @@ mod tests {
                 password: Secret::from_string(PW.into()),
                 reminder: Some("synthetic reminder".into()),
             }),
+            Command::InspectConversionClaim(PathArgs { path: folder() }),
+            Command::ClearConversionClaim(ClearStaleClaimArgs {
+                path: folder(),
+                observed: ObservedClaim::Unreadable { reason: "claim record isn't valid".into() },
+                confirmed: true,
+            }),
         ]
+    }
+
+    fn folder() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\data")
+        } else {
+            PathBuf::from("/data")
+        }
     }
 
     fn held_record() -> ClaimInfo {
@@ -1348,6 +1544,36 @@ mod tests {
         });
         let back: Reply = serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert_eq!(back, reply);
+        for reply in [
+            Reply::ConversionClaimInspected(ConversionClaimView {
+                folder: folder(),
+                claim: ObservedClaim::Held { record: held_record() },
+                description: "claimed for a conversion".into(),
+            }),
+            Reply::ConversionClaimCleared(ConversionClaimClearedView { folder: folder(), cleared: true }),
+            Reply::LockNotices {
+                notices: vec![LockNotice {
+                    package_id: PackageId::new_random(),
+                    launcher: path(),
+                    display_name: "Personal".into(),
+                    message: "Personal was locked, but the last changes to 2 files couldn't be saved.".into(),
+                    at_unix: 1_700_000_000,
+                }],
+                truncated: false,
+            },
+            Reply::LockNoticeDismissed {},
+            Reply::LockAll(LockAllView {
+                ended: vec![EndedSession::new(
+                    SessionId::new_random(),
+                    "Personal",
+                    &LwError::new(ErrorCode::RecoveryRequired, "check the files, then run lockwell recover-claim"),
+                )],
+                ..LockAllView::default()
+            }),
+        ] {
+            let back: Reply = serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
+            assert_eq!(back, reply);
+        }
     }
 
     #[test]
@@ -1567,6 +1793,18 @@ mod tests {
     }
 
     #[test]
+    fn lists_are_cut_by_size_as_well_as_count() {
+        // "aaa" is 5 bytes of JSON, 6 with its separator.
+        let words = || vec!["aaa".to_owned(), "bbb".to_owned(), "ccc".to_owned()];
+        assert_eq!(truncate_to_fit(words(), 10, 100), (words(), false, 18));
+        assert_eq!(truncate_to_fit(words(), 2, 100), (words()[..2].to_vec(), true, 12));
+        assert_eq!(truncate_to_fit(words(), 10, 17), (words()[..2].to_vec(), true, 12));
+        assert_eq!(truncate_to_fit(words(), 10, 5), (Vec::new(), true, 0));
+        assert_eq!(truncate_to_fit(Vec::<String>::new(), 10, 0), (Vec::new(), false, 0));
+        assert_eq!(json_size(&"aaa"), 5);
+    }
+
+    #[test]
     fn request_id_reads_only_the_id() {
         let frame = serde_json::to_vec(&Request::new(42, every_command().remove(2))).unwrap();
         assert_eq!(request_id(&frame), Some(42));
@@ -1641,6 +1879,46 @@ mod tests {
             "sessionEventsSupported": false,
         });
         assert!(serde_json::from_value::<SettingsView>(missing).is_err(), "a reply always says which policy applies");
+    }
+
+    /// Failed writes are left out of a lock reply when there are none, so a reply only carries
+    /// them when the user must be told.
+    #[test]
+    fn lock_replies_carry_failed_writes_only_when_there_are_some() {
+        let session_id = SessionId::new_random();
+        let clean = serde_json::to_value(Reply::Locked { session_id, failed_writes: 0 }).unwrap();
+        assert_eq!(clean, serde_json::json!({ "locked": { "sessionId": session_id } }));
+        let lost = serde_json::to_value(Reply::Locked { session_id, failed_writes: 2 }).unwrap();
+        assert_eq!(lost, serde_json::json!({ "locked": { "sessionId": session_id, "failedWrites": 2 } }));
+        assert_eq!(serde_json::from_value::<Reply>(lost).unwrap(), Reply::Locked { session_id, failed_writes: 2 });
+        assert_eq!(serde_json::from_value::<Reply>(clean).unwrap(), Reply::Locked { session_id, failed_writes: 0 });
+
+        let mut all = LockAllView { locked: vec![session_id], ..LockAllView::default() };
+        assert_eq!(
+            serde_json::to_value(Reply::LockAll(all.clone())).unwrap(),
+            serde_json::json!({ "lockAll": { "locked": [session_id], "stillUnlocked": [] } })
+        );
+        all.failed_writes.push(FailedWrites { session_id, display_name: "Personal".into(), failed_writes: 1 });
+        let value = serde_json::to_value(Reply::LockAll(all.clone())).unwrap();
+        assert_eq!(
+            value["lockAll"]["failedWrites"],
+            serde_json::json!([{ "sessionId": session_id, "displayName": "Personal", "failedWrites": 1 }])
+        );
+        assert_eq!(serde_json::from_value::<Reply>(value).unwrap(), Reply::LockAll(all));
+    }
+
+    #[test]
+    fn touch_id_unlock_is_off_unless_a_reply_says_otherwise() {
+        assert!(!SettingsView::default().touch_id_unlock);
+        let without: SettingsView = serde_json::from_value(serde_json::json!({
+            "idleTimeoutSecs": 900, "lockOnSessionLock": true, "idleDefinition": IDLE_DEFINITION,
+            "sessionEventsSupported": false, "keepOriginal": false,
+        }))
+        .unwrap();
+        assert!(!without.touch_id_unlock);
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({ "touchIdUnlock": true })).unwrap();
+        assert_eq!(update.touch_id_unlock, Some(true));
+        assert_eq!(serde_json::to_value(SettingsUpdate::default()).unwrap(), serde_json::json!({}));
     }
 
     #[test]

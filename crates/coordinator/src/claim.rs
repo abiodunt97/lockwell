@@ -23,14 +23,14 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lockwell_core::layout::{CLAIM_DIR, CLAIM_FILE, path_tag};
+use lockwell_core::layout::{CLAIM_DIR, CLAIM_FILE, RESERVED_DATA_DIR, path_tag};
 use lockwell_core::{APP_VERSION, ClaimToken, ErrorCode, LwError, LwResult, OperationId, SessionId};
 use lockwell_storage::fsx;
 use serde::{Deserialize, Serialize};
 
 use crate::fsio::{
     Bounded, MovedAside, ensure_coordination_dir, fingerprint, io_fail, move_aside, move_back, not_found, now_unix,
-    read_bounded, real_dir_exists, remove_tree_retrying, write_fail,
+    random_hex, read_bounded, real_dir_exists, remove_file_retrying, remove_tree_retrying, write_fail,
 };
 use crate::validate::{sanitize, validate_app_version, validate_device_label};
 
@@ -243,6 +243,10 @@ pub struct HeldClaim {
     info: ClaimInfo,
     /// Names the temp file of heartbeat writes. Local only, never written to the share.
     write_op: OperationId,
+    /// The volume (device on Unix) the coordination folder was on when the claim was taken,
+    /// when the system reports it. Tells a share that went away from a folder that was
+    /// removed ([`verify_held`]).
+    volume: Option<u64>,
 }
 
 impl HeldClaim {
@@ -356,6 +360,7 @@ where
     let info = ClaimInfo::fresh(purpose, ids, device_label);
     let bytes = info.to_json()?;
     ensure_coordination_dir(coordination_dir)?;
+    let volume = volume_of(coordination_dir);
 
     let claim_dir = coordination_dir.join(CLAIM_DIR);
     match fsx::create_dir_exclusive(&claim_dir) {
@@ -396,7 +401,17 @@ where
         });
         return Err(err);
     }
-    Ok(HeldClaim { coordination_dir: coordination_dir.to_path_buf(), info, write_op: OperationId::new_random() })
+    Ok(HeldClaim {
+        coordination_dir: coordination_dir.to_path_buf(),
+        info,
+        write_op: OperationId::new_random(),
+        volume,
+    })
+}
+
+/// The volume (device on Unix) that holds `path`, when the system reports it.
+fn volume_of(path: &Path) -> Option<u64> {
+    fsx::lstat(path).ok().and_then(|info| info.file_id).map(|(volume, _)| volume)
 }
 
 /// Undo of a failed acquisition: remove the claim folder only if it's still the folder
@@ -417,7 +432,9 @@ fn remove_if_empty_and_same(claim_dir: &Path, created_id: Option<(u64, u128)>) -
 /// * Claim gone, record missing or unreadable, a different token, or a link in its place:
 ///   `RECOVERY_REQUIRED`. Stop writing, the claim was cleared or taken over.
 /// * Storage unreachable: `NETWORK_UNAVAILABLE`. Nothing is known, so don't write until a
-///   later check succeeds.
+///   later check succeeds. That includes a share that went away on macOS and Linux, where
+///   every path under it reads as "not found" instead of a network error
+///   ([`missing_coordination`]).
 pub fn verify_held(claim: &HeldClaim) -> LwResult<()> {
     let lost = |why: &str| {
         LwError::new(
@@ -427,7 +444,10 @@ pub fn verify_held(claim: &HeldClaim) -> LwResult<()> {
     };
     let status = match real_dir_exists(&claim.coordination_dir, "coordination folder") {
         Ok(true) => status_at(&claim.claim_dir()),
-        Ok(false) => return Err(lost("the coordination folder is gone")),
+        Ok(false) => match missing_coordination(claim) {
+            Ok(why) => return Err(lost(why)),
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     };
     match status {
@@ -439,6 +459,77 @@ pub fn verify_held(claim: &HeldClaim) -> LwResult<()> {
         Err(e) if e.code == ErrorCode::PathUnsafe => Err(lost(&e.message)),
         Err(e) => Err(e),
     }
+}
+
+/// The coordination folder of `claim` isn't there. Tells a folder that was removed (the
+/// claim is lost: `Ok` with the reason) from storage that went away (`NETWORK_UNAVAILABLE`).
+/// On macOS and Linux an unmounted share makes every path under it "not found", the same as
+/// a removed folder.
+///
+/// * The package folder (the coordination folder's parent) is still there: the coordination
+///   folder was removed. Lost.
+/// * Otherwise the nearest folder above it that's still there decides. On the volume the
+///   claim was taken on: the item's folders were removed or moved on storage that's still
+///   there. Lost. The data root or a launcher folder still on network storage also shows
+///   that the storage is present after a remount changed its device number. An unmounted
+///   share leaves nothing, or an empty mount folder on the local disk.
+/// * When either volume isn't known: lost while the launcher's folder (the one that holds
+///   `.lockwell-data`) is still there, else the storage went away.
+fn missing_coordination(claim: &HeldClaim) -> LwResult<&'static str> {
+    let gone = || {
+        LwError::new(
+            ErrorCode::NetworkUnavailable,
+            format!(
+                "the storage that holds {} can't be reached: the folders above it are gone too, as when a share is \
+                 disconnected",
+                claim.coordination_dir.display()
+            ),
+        )
+    };
+    let Some(package) = claim.coordination_dir.parent() else {
+        return Ok("the coordination folder is gone");
+    };
+    if real_dir_exists(package, "package folder")? {
+        return Ok("the coordination folder is gone");
+    }
+    let mut nearest = None;
+    for ancestor in package.ancestors().skip(1).filter(|path| !path.as_os_str().is_empty()) {
+        match fsx::lstat(ancestor) {
+            Ok(info) if info.entry_type == fsx::EntryType::Dir => {
+                nearest = Some((ancestor, info.file_id.map(|(volume, _)| volume)));
+                break;
+            }
+            Ok(_) => return Err(gone()),
+            Err(e) if not_found(&e) => {}
+            Err(e) => return Err(io_fail(&format!("can't inspect {}", ancestor.display()), &e)),
+        }
+    }
+    let Some((nearest, volume)) = nearest else {
+        return Err(gone());
+    };
+    let launcher = launcher_folder(package);
+    let still_there = match (claim.volume, volume) {
+        (Some(taken_on), Some(now)) => taken_on == now,
+        _ => nearest.starts_with(launcher),
+    };
+    let still_there = still_there
+        || nearest.starts_with(launcher) && (nearest != launcher || fsx::is_network_path(nearest).unwrap_or(false));
+    if still_there {
+        Ok("the item's folder is gone")
+    } else {
+        Err(gone())
+    }
+}
+
+/// The folder that holds `.lockwell-data` above `package`, or the package folder's parent
+/// when the path doesn't go through one.
+fn launcher_folder(package: &Path) -> &Path {
+    package
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == RESERVED_DATA_DIR))
+        .and_then(Path::parent)
+        .or_else(|| package.parent())
+        .unwrap_or(package)
 }
 
 /// A failed [`try_release`].
@@ -654,6 +745,20 @@ pub fn touch_heartbeat(claim: &HeldClaim) -> LwResult<()> {
     fsx::replace_file_durable(&path, &bytes, claim.write_op).map_err(|e| io_fail("can't write the claim heartbeat", &e))
 }
 
+/// Remove `claim/heartbeat.json` of a claim this device keeps although it stopped using the
+/// item: its session ended without a clean lock, and the guided stale claim recovery decides.
+/// That recovery refuses while a heartbeat is recent, so a heartbeat left behind would point
+/// at a device that's still using the item. Checks the claim is still held ([`verify_held`])
+/// first. No heartbeat is fine. Never follows a link.
+pub fn remove_heartbeat(claim: &HeldClaim) -> LwResult<()> {
+    verify_held(claim)?;
+    match remove_file_retrying(&claim.claim_dir().join(HEARTBEAT_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if not_found(&e) => Ok(()),
+        Err(e) => Err(io_fail("can't remove the claim heartbeat", &e)),
+    }
+}
+
 /// Read `claim/heartbeat.json` for diagnostics. `Ok(None)` when there's no claim or no
 /// heartbeat. Malformed or oversized content gives `RECOVERY_REQUIRED`, a link
 /// `PATH_UNSAFE`.
@@ -683,6 +788,85 @@ pub fn read_heartbeat(coordination_dir: &Path) -> LwResult<Option<Heartbeat>> {
     }
 }
 
+/// Prefix of the probe file [`heartbeat_age_on_share`] and [`claim_age_on_share`] write to
+/// the coordination folder for a moment: `clock-probe-<32 hex>`. It holds nothing, and a
+/// leftover is safe to delete.
+pub const CLOCK_PROBE_PREFIX: &str = "clock-probe-";
+
+/// How long ago the share wrote the heartbeat of the claim with `token`, in seconds by the
+/// share's own clock. Negative when the heartbeat's time is after the probe's.
+///
+/// Compares the modification time of `claim/heartbeat.json` with that of a small probe file
+/// this call writes to the coordination folder and removes again ([`CLOCK_PROBE_PREFIX`]).
+/// Both times come from the same place, so neither this computer's clock nor the claim
+/// holder's counts, as long as the storage sets file times itself (local disks do, and so do
+/// SMB servers for an ordinary write). `Ok(None)` when there's no readable heartbeat of this
+/// claim, or the storage reports no file times. A probe that can't be written or read is an
+/// error. One that can't be removed again is logged and left: it holds nothing.
+pub fn heartbeat_age_on_share(coordination_dir: &Path, token: &ClaimToken) -> LwResult<Option<i64>> {
+    if !matches!(read_heartbeat(coordination_dir), Ok(Some(beat)) if beat.token.ct_eq(token)) {
+        return Ok(None);
+    }
+    let Some(beat_time) = modified(&coordination_dir.join(CLAIM_DIR).join(HEARTBEAT_FILE))? else {
+        return Ok(None);
+    };
+    age_on_share(coordination_dir, beat_time)
+}
+
+/// How long ago, in seconds by the share's own clock, anything in the claim folder was last
+/// written: the newest modification time of the folder itself, `claim.json` and
+/// `heartbeat.json`, whoever wrote them, compared with a probe file as in
+/// [`heartbeat_age_on_share`]. It tells a claim that was just taken (or is still being
+/// written) from one left behind long ago, also when its record can't be read. `Ok(None)`
+/// when there's no claim folder or the storage reports no file times.
+pub fn claim_age_on_share(coordination_dir: &Path) -> LwResult<Option<i64>> {
+    let claim_dir = coordination_dir.join(CLAIM_DIR);
+    let mut newest = None;
+    for path in [claim_dir.clone(), claim_dir.join(CLAIM_FILE), claim_dir.join(HEARTBEAT_FILE)] {
+        if let Some(time) = modified(&path)? {
+            newest = newest.max(Some(time));
+        }
+    }
+    match newest {
+        Some(newest) => age_on_share(coordination_dir, newest),
+        None => Ok(None),
+    }
+}
+
+/// The modification time of `path`, read without following a link. `None` when nothing is
+/// there or the storage reports no time.
+fn modified(path: &Path) -> LwResult<Option<std::time::SystemTime>> {
+    match fsx::lstat(path) {
+        Ok(info) => Ok(info.modified),
+        Err(e) if not_found(&e) => Ok(None),
+        Err(e) => Err(io_fail(&format!("can't read the time of {}", path.display()), &e)),
+    }
+}
+
+/// Seconds from `time` to the modification time of a probe file written to
+/// `coordination_dir` just now and removed again: both by the share's clock.
+fn age_on_share(coordination_dir: &Path, time: std::time::SystemTime) -> LwResult<Option<i64>> {
+    let probe = coordination_dir.join(format!("{CLOCK_PROBE_PREFIX}{}", random_hex()?));
+    fsx::write_new_file_durable(&probe, b"Lockwell clock probe. Safe to delete.\n")
+        .map_err(|e| write_fail("can't write a clock probe to the coordination folder", &e))?;
+    let probe_time = fsx::lstat(&probe);
+    if let Err(e) = remove_file_retrying(&probe) {
+        tracing::warn!(
+            dir = %path_tag(coordination_dir),
+            error = ?e.kind(),
+            "a clock probe couldn't be removed from the coordination folder"
+        );
+    }
+    let Some(probe_time) = probe_time.map_err(|e| io_fail("can't read the time of a clock probe", &e))?.modified else {
+        return Ok(None);
+    };
+    let seconds = |d: std::time::Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    Ok(Some(match probe_time.duration_since(time) {
+        Ok(age) => seconds(age),
+        Err(ahead) => -seconds(ahead.duration()),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -701,7 +885,23 @@ mod tests {
             coordination_dir: coordination_dir.to_path_buf(),
             info: ClaimInfo::fresh(ClaimPurpose::Session, ClaimIds::default(), None),
             write_op: OperationId::new_random(),
+            volume: None,
         }
+    }
+
+    #[test]
+    fn a_changed_volume_id_keeps_the_claim_uncertain_until_storage_is_visible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        let data_root = share.join(RESERVED_DATA_DIR);
+        fs::create_dir(&share).unwrap();
+        let mut claim = forged(&data_root.join("package/coordination"));
+        let local_volume = volume_of(&share).expect("temporary storage reports its volume");
+        claim.volume = Some(local_volume ^ 1);
+
+        assert_eq!(verify_held(&claim).unwrap_err().code, ErrorCode::NetworkUnavailable);
+        fs::create_dir(&data_root).unwrap();
+        assert_eq!(verify_held(&claim).unwrap_err().code, ErrorCode::RecoveryRequired);
     }
 
     #[test]
@@ -809,6 +1009,92 @@ mod tests {
         let failed = try_release(held).unwrap_err();
         assert_eq!(failed.error.code, ErrorCode::NetworkUnavailable);
         assert!(failed.claim.is_some(), "the claim must be handed back for a later retry");
+    }
+
+    /// `<share>/.lockwell-data/<package>/coordination` with a claim taken in it.
+    fn package_claim() -> (tempfile::TempDir, PathBuf, HeldClaim) {
+        let t = tempfile::tempdir().unwrap();
+        let share = t.path().join("share");
+        let c = share.join(RESERVED_DATA_DIR).join("8c3e7ab9-5f94-4b76-a0a5-786cba9888bd").join("coordination");
+        fs::create_dir_all(c.parent().unwrap()).unwrap();
+        let held = acquire(&c, ClaimPurpose::Session, ClaimIds::default(), None).unwrap();
+        (t, share, held)
+    }
+
+    /// On macOS and Linux a share that went away makes every path under it "not found", as
+    /// if its folders were removed. The holder must keep its claim (`NETWORK_UNAVAILABLE`)
+    /// and retry, not take it for lost.
+    #[test]
+    fn a_share_that_went_away_isnt_a_lost_claim() {
+        let (_t, share, mut held) = package_claim();
+        let coordination = held.coordination_dir().to_path_buf();
+        // The share's folders vanish, and what's left above them is on another volume (the
+        // local disk an unmounted share was mounted on).
+        fs::remove_dir_all(&share).unwrap();
+        held.volume = Some(held.volume.map_or(1, |volume| volume.wrapping_add(1)));
+        let error = verify_held(&held).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NetworkUnavailable, "{error}");
+        assert!(error.message.contains("can't be reached"), "{error}");
+        let failed = try_release(held).unwrap_err();
+        assert_eq!(failed.error.code, ErrorCode::NetworkUnavailable);
+        let mut held = failed.claim.expect("the claim is handed back for a later retry");
+
+        // The share is back: the claim is there and still this device's.
+        fs::create_dir_all(coordination.parent().unwrap()).unwrap();
+        let back = acquire(&coordination, ClaimPurpose::Session, ClaimIds::default(), None).unwrap();
+        assert_eq!(verify_held(&held).unwrap_err().code, ErrorCode::RecoveryRequired, "another token now");
+        release(back).unwrap();
+
+        // Without volumes, the launcher's folder decides.
+        held.volume = None;
+        fs::remove_dir_all(coordination.parent().unwrap()).unwrap();
+        let error = verify_held(&held).unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::RecoveryRequired,
+            "the package folder is gone, the launcher's isn't: {error}"
+        );
+        fs::remove_dir_all(&share).unwrap();
+        let error = verify_held(&held).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NetworkUnavailable, "the launcher's folder is gone too: {error}");
+    }
+
+    /// Folders removed on storage that's still there: the claim is lost.
+    #[test]
+    fn removed_folders_on_reachable_storage_are_a_lost_claim() {
+        let (_t, share, held) = package_claim();
+        let coordination = held.coordination_dir().to_path_buf();
+        fs::remove_dir_all(&coordination).unwrap();
+        let error = verify_held(&held).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains("coordination folder is gone"), "{error}");
+        // The whole item's folder, on the same volume.
+        fs::remove_dir_all(&share).unwrap();
+        let error = verify_held(&held).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains("item's folder is gone"), "{error}");
+        assert!(try_release(held).unwrap_err().claim.is_none());
+    }
+
+    /// The heartbeat's age by the share's clock: the heartbeat file's time against that of a
+    /// probe written just then, whatever time the holder wrote into the heartbeat.
+    #[test]
+    fn heartbeat_age_is_taken_by_the_shares_clock() {
+        let (_t, c) = coord();
+        let held = acquire(&c, ClaimPurpose::Session, ClaimIds::default(), None).unwrap();
+        assert_eq!(heartbeat_age_on_share(&c, held.token()).unwrap(), None, "no heartbeat yet");
+        touch_heartbeat(&held).unwrap();
+        let age = heartbeat_age_on_share(&c, held.token()).unwrap().unwrap();
+        assert!((-5..5).contains(&age), "{age}");
+        assert_eq!(heartbeat_age_on_share(&c, &ClaimToken::new_random()).unwrap(), None, "another claim's");
+
+        let path = c.join(CLAIM_DIR).join(HEARTBEAT_FILE);
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(an_hour_ago).unwrap();
+        let age = heartbeat_age_on_share(&c, held.token()).unwrap().unwrap();
+        assert!((3590..3700).contains(&age), "{age}");
+        assert_eq!(crate::tests_support::names(&c), vec!["claim".to_owned()], "the probe was removed");
+        release(held).unwrap();
     }
 
     #[test]

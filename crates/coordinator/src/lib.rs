@@ -31,16 +31,17 @@ pub mod txn;
 pub mod validate;
 
 pub use claim::{
-    CLAIM_MAX_BYTES, CLAIM_SCHEMA_VERSION, CLAIM_TOMBSTONE_PREFIX, ClaimIds, ClaimInfo, ClaimPurpose, ClaimStatus,
-    HEARTBEAT_FILE, Heartbeat, HeldClaim, ReleaseFailed, acquire, clear_stale, inspect, read_heartbeat, release,
-    touch_heartbeat, try_release, verify_held,
+    CLAIM_MAX_BYTES, CLAIM_SCHEMA_VERSION, CLAIM_TOMBSTONE_PREFIX, CLOCK_PROBE_PREFIX, ClaimIds, ClaimInfo,
+    ClaimPurpose, ClaimStatus, HEARTBEAT_FILE, Heartbeat, HeldClaim, ReleaseFailed, acquire, claim_age_on_share,
+    clear_stale, heartbeat_age_on_share, inspect, read_heartbeat, release, remove_heartbeat, touch_heartbeat,
+    try_release, verify_held,
 };
 pub use fsio::ensure_coordination_dir;
 pub use txn::{
     TXN_MARKER_MAX_BYTES, TXN_SCHEMA_VERSION, TXN_TOMBSTONE_PREFIX, TxnMarker, clear_txn_marker,
     clear_unreadable_txn_marker, read_txn_marker, write_txn_marker,
 };
-pub use validate::{validate_device_label, validate_phase};
+pub use validate::{is_disallowed_display_char, validate_device_label, validate_phase};
 
 #[cfg(test)]
 pub(crate) mod tests_support {

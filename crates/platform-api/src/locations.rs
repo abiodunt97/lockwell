@@ -26,7 +26,7 @@
 //! Drive roots are checked separately by [`is_drive_root`]: Windows drive roots, UNC share
 //! roots (`\\server\share`) and volume GUID roots, Unix `/` and mount points.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use lockwell_core::{ErrorCode, LwError, LwResult};
 
@@ -194,6 +194,69 @@ pub fn check_selectable(path: &Path) -> LwResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The path to use for a selection, with every Windows 8.3 short name (`PERSON~1.LWF`,
+/// `LOCKWE~1`) replaced by its long name, so the name checks see the real names: the
+/// launcher and reserved names, and the name a protected item is stored under.
+///
+/// * Windows: `GetLongPathNameW`, which needs to list each folder on the way. When it fails
+///   and no part of the path has a `~` (Windows only makes short names with one), the path
+///   is kept as it is: a share may not let this account list its top folder. Otherwise the
+///   failure gives `PATH_UNSAFE`, and so does a part that still has the shape of a short
+///   name after the expansion (rename it).
+/// * Elsewhere: the path unchanged.
+pub fn long_selection_path(path: &Path) -> LwResult<PathBuf> {
+    #[cfg(windows)]
+    {
+        let names = |p: &Path| -> Vec<String> {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let unsafe_path =
+            |message: &str| Err(LwError::new(ErrorCode::PathUnsafe, format!("{}: {message}", path.display())));
+        match crate::win::long_path_name(path) {
+            Some(long) => {
+                if names(&long).iter().any(|name| looks_like_short_name(name)) {
+                    return unsafe_path(
+                        "a folder or file on the way has a name shaped like a short (8.3) name. Rename it first",
+                    );
+                }
+                Ok(long)
+            }
+            None if names(path).iter().any(|name| name.contains('~')) => {
+                unsafe_path("the path uses a short (8.3) name that couldn't be expanded to its long name")
+            }
+            None => Ok(path.to_path_buf()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_path_buf())
+    }
+}
+
+/// True when `name` has the shape of a Windows 8.3 short name: up to 8 characters with a
+/// `~` and letters or digits after it (Windows uses digits, Samba's mangled names letters
+/// too), an extension of up to 3, and no lowercase letters.
+#[cfg(any(windows, test))]
+pub(crate) fn looks_like_short_name(name: &str) -> bool {
+    let (base, ext) = match name.rsplit_once('.') {
+        Some((base, ext)) => (base, Some(ext)),
+        None => (name, None),
+    };
+    let Some((stem, number)) = base.rsplit_once('~') else { return false };
+    let plain = |s: &str| !s.chars().any(|c| c.is_lowercase() || c == ' ' || c == '.');
+    base.chars().count() <= 8
+        && !stem.is_empty()
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_alphanumeric())
+        && plain(base)
+        && ext.is_none_or(|ext| !ext.is_empty() && ext.chars().count() <= 3 && plain(ext))
 }
 
 /// Linux rule table on folded parts. `home` is the home folder's parts.
@@ -545,6 +608,34 @@ mod tests {
     }
 
     #[test]
+    fn short_name_shapes() {
+        for name in ["PROGRA~1", "PERSON~1.LWF", "LOCKWE~1", "REPOR~12.PDF", "A~1", "LOCKW~AB.LWF"] {
+            assert!(looks_like_short_name(name), "{name}");
+        }
+        for name in [
+            "Report~1.pdf",
+            "Program Files",
+            "Personal.lwfile",
+            "BACKUP~.ZIP",
+            "~1",
+            "TOOLONGNA~1",
+            "REPORT~12.PDF",
+            "PERSON~1.LWFILE",
+            "notes.txt",
+            "A B~1",
+        ] {
+            assert!(!looks_like_short_name(name), "{name}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn long_selection_path_is_the_path_elsewhere() {
+        let p = Path::new("/home/someone/PERSON~1.LWF");
+        assert_eq!(long_selection_path(p).unwrap(), p);
+    }
+
+    #[test]
     fn temp_children_are_ordinary() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("Personal");
@@ -702,6 +793,32 @@ mod tests {
                     assert!(is_system_location_with(&root, None), "{var} root {} must be refused", root.display());
                 }
             }
+        }
+
+        /// The short alias of a launcher or reserved folder can't dodge the name checks:
+        /// the selection is expanded to its long name first.
+        #[test]
+        fn long_selection_path_expands_short_names() {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+            let tmp = tempfile::tempdir().unwrap();
+            let long = std::fs::canonicalize(tmp.path()).unwrap().join("Personal.lwfile");
+            std::fs::write(&long, b"x").unwrap();
+            let wide: Vec<u16> = long.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: `wide` is NUL-terminated and `buf` is writable for its full length.
+            let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            assert!(n > 0 && n < buf.len());
+            let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+            if short.file_name() == long.file_name() {
+                println!("SKIPPED: this volume makes no short names");
+                return;
+            }
+            let expanded = long_selection_path(&short).unwrap();
+            assert_eq!(expanded.file_name(), long.file_name(), "{}", short.display());
+            // A short-looking part that doesn't exist can't be expanded.
+            let missing = tmp.path().join("NOPE~1").join("x");
+            assert_eq!(long_selection_path(&missing).unwrap_err().code, ErrorCode::PathUnsafe);
         }
 
         #[test]

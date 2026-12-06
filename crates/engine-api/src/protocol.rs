@@ -479,6 +479,10 @@ pub struct WireCapabilities {
     /// `mountActivity` (protocol section 4.17).
     #[serde(default)]
     pub mount_activity: bool,
+    /// `unmount` and `mountActivity` report `failedWrites`, and `unmount` reports `mounted`
+    /// (protocol section 4.11).
+    #[serde(default)]
+    pub failed_writes: bool,
     #[serde(default)]
     pub mount: bool,
     #[serde(default)]
@@ -546,6 +550,10 @@ pub struct RewrapFinishResult {
 pub struct MountActivityResult {
     pub open_handles: u64,
     pub idle_millis: u64,
+    /// Files whose changes failed to reach storage through the handle's mounts. Workers before
+    /// the `failedWrites` capability leave it out.
+    #[serde(default)]
+    pub failed_writes: u64,
 }
 
 /// Result of `auditVault`.
@@ -577,6 +585,14 @@ pub enum UnmountStatus {
 #[serde(rename_all = "camelCase")]
 pub struct UnmountResult {
     pub status: UnmountStatus,
+    /// Whether the mount is still there. Workers before the `failedWrites` capability leave it
+    /// out.
+    #[serde(default)]
+    pub mounted: Option<bool>,
+    /// Files whose changes failed to reach storage through the handle's mounts (0 when left
+    /// out).
+    #[serde(default)]
+    pub failed_writes: u64,
 }
 
 /// Map a worker error code to a Lockwell code. `PROTOCOL` and unknown codes map to
@@ -1010,6 +1026,26 @@ mod tests {
             assert_eq!(r.status, status);
         }
         assert!(serde_json::from_value::<UnmountResult>(json!({"status":"forced"})).is_err());
+    }
+
+    /// `failedWrites` and `mounted` (protocol section 4.11): a worker from before them still
+    /// parses, with no failed writes and an unknown mount state.
+    #[test]
+    fn unmount_and_activity_results_carry_failed_writes() {
+        let old: UnmountResult = serde_json::from_value(json!({"status": "clean"})).unwrap();
+        assert_eq!(old, UnmountResult { status: UnmountStatus::Clean, mounted: None, failed_writes: 0 });
+        let new: UnmountResult =
+            serde_json::from_value(json!({"status": "uncertain", "mounted": false, "failedWrites": 3})).unwrap();
+        assert_eq!(new, UnmountResult { status: UnmountStatus::Uncertain, mounted: Some(false), failed_writes: 3 });
+        assert!(serde_json::from_value::<UnmountResult>(json!({"status": "clean", "failedWrites": -1})).is_err());
+        let old: MountActivityResult = serde_json::from_value(json!({"openHandles": 1, "idleMillis": 0})).unwrap();
+        assert_eq!(old.failed_writes, 0);
+        let new: MountActivityResult =
+            serde_json::from_value(json!({"openHandles": 0, "idleMillis": 5, "failedWrites": 2})).unwrap();
+        assert_eq!(new.failed_writes, 2);
+        let caps: WireCapabilities = serde_json::from_str(r#"{"failedWrites":true}"#).unwrap();
+        assert!(caps.failed_writes);
+        assert!(!serde_json::from_str::<WireCapabilities>("{}").unwrap().failed_writes);
     }
 
     #[test]

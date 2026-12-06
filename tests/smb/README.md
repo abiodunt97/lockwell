@@ -110,6 +110,18 @@ umount ~/mnt/lockwelltest
 The plan's baseline on macOS is a share under `/Volumes`. For that, use Finder, Go,
 Connect to Server, `smb://lockwelltest@127.0.0.1:1445/lockwelltest`.
 
+To run the writable mount test against a disposable share, set `LOCKWELL_SMB_DIR` to its
+mounted path. The test creates and removes a uniquely named folder on the share. It checks
+that the worker refuses to lock with an open file, reports a clean lock after the files
+close, and reads the expected contents back from the vault.
+
+```sh
+. scripts/dev-env.sh
+cd engine/cryptomator-worker
+LOCKWELL_SMB_DIR="$HOME/mnt/lockwelltest" LOCKWELL_EXPECT_MOUNT=1 \
+  mvn -Dit.test=MountIT#unmountRefusesWhileAFileIsOpenAndSucceedsOnceItIsClosed verify
+```
+
 ## Check the share with a fixture
 
 This works today and needs nothing from Lockwell. It checks that Unicode names (NFC

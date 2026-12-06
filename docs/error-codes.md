@@ -72,6 +72,13 @@ mapping is clear. Otherwise the caller picks a fallback code that fits its step.
 | `ResourceBusy`, `ExecutableFileBusy` | `ITEM_BUSY` |
 | Anything else, including `NotFound` and `Interrupted` | The caller's fallback code |
 
+On macOS and Linux a disconnected share isn't a network error: every path under it is
+just "not found" (`NotFound`). A device that holds a claim and can't find its
+coordination folder any more checks the folders above it. When they're gone too, or what's
+left is on another volume than the one the claim was taken on, the result is
+`NETWORK_UNAVAILABLE` and the claim is kept for a later retry, not reported as cleared
+([package-format-v1.md](package-format-v1.md) section 6.1).
+
 A step that may have partly completed on remote storage (a rename, write, flush or close)
 can't treat a network error as a clean failure. The caller maps it to
 `WRITE_OUTCOME_UNKNOWN` itself, then inspects the real filesystem after reconnecting
@@ -92,5 +99,8 @@ Some codes come with a state change in the per-item state machine
   the `RecoveryRequired` state. The item can't be unlocked until guided recovery has run.
 - `OPEN_HANDLES` during a lock leaves the item `Unlocked`. The UI shows it as still
   unlocked and needing attention.
+- A lock whose last changes to some files didn't reach storage isn't an error: the item is
+  `Locked` and its vault is consistent. The lock reply carries `failedWrites`, the UI warns,
+  and the CLI exits with 4 ([engine-worker-protocol.md](engine-worker-protocol.md) section 6).
 - `AUTH_FAILED_OR_KEY_METADATA_INVALID` and `CANCELLED` during unlock return the item to
   `Locked`. No mount exists.

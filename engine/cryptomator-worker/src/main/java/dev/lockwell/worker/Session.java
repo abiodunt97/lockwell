@@ -19,8 +19,22 @@ final class Session {
     Mount mount;
     String provider;
     Path mountPoint;
+    /** True while the mount is read-only. */
+    boolean mountReadOnly;
     /** What is open on the mount, while there is one (protocol section 4.11). */
     OpenHandles openHandles;
+    /**
+     * Files whose changes failed to reach storage through a mount of this handle (protocol
+     * section 4.11), each counted once. Kept until the handle closes, so every later
+     * {@code unmount} still reports it.
+     */
+    final FailedWrites failedWrites = new FailedWrites();
+    /**
+     * True once an unmount couldn't confirm that every change reached storage, although the
+     * mount is gone. Never cleared: a later {@code unmount} or {@code shutdown} of this handle
+     * never answers clean.
+     */
+    boolean writeStateUnknown;
 
     Session(String handle, CryptoFileSystem fs, Path vaultDir, String vaultId) {
         this.handle = handle;

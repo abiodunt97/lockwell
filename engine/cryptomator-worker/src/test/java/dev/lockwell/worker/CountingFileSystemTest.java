@@ -384,9 +384,148 @@ class CountingFileSystemTest {
         assertEquals(0, handles.count());
     }
 
+    @Test
+    void aChannelOpenedForWritingIsForcedEvenWithoutAWrite() throws IOException {
+        // cryptofs writes a new file's header and a truncation on open only when the file closes.
+        OpenHandles handles = new OpenHandles();
+        Recording created = new Recording();
+        new CountingChannels.File(created, handles.open(), true, failures(new FailedWrites())).close();
+        assertEquals(List.of("force", "close"), created.calls);
+
+        Recording read = new Recording();
+        new CountingChannels.File(read, handles.open(), false, failures(new FailedWrites())).close();
+        assertEquals(List.of("close"), read.calls);
+        assertEquals(0, handles.count());
+    }
+
+    @Test
+    void writableOpensThroughTheViewAreForcedAndCountedWhenTheyFail() throws IOException {
+        FailedWrites failed = new FailedWrites();
+        CountingFileSystem view = new CountingFileSystem(FileSystems.getDefault(), null, false, failed);
+        Path file = in(view, tmp.resolve("created.bin"));
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            assertInstanceOf(CountingChannels.File.class, channel);
+        }
+        assertTrue(Files.exists(file));
+        assertEquals(0, view.failedWrites(), "nothing failed");
+    }
+
+    @Test
+    void aFailedForceOrCloseOfAWritableChannelCountsOnce() throws IOException {
+        FailedWrites failed = new FailedWrites();
+        OpenHandles handles = new OpenHandles();
+
+        // cryptofs keeps the error of a chunk it couldn't write: every later force fails too.
+        Recording broken = new Recording();
+        broken.forceFails = true;
+        FileChannel channel = new CountingChannels.File(broken, handles.open(), true, failures(failed));
+        channel.write(ByteBuffer.wrap(DATA));
+        assertThrows(IOException.class, () -> channel.force(true));
+        assertEquals(1, failed.count());
+        assertThrows(IOException.class, channel::close);
+        assertEquals(1, failed.count(), "1 file, counted once");
+        assertEquals(List.of("write", "force", "force", "close"), broken.calls, "it's still closed");
+
+        Recording closeFails = new Recording();
+        closeFails.closeFails = true;
+        assertThrows(IOException.class, new CountingChannels.File(closeFails, handles.open(), true, failures(failed))::close);
+        assertEquals(2, failed.count());
+
+        // A channel that couldn't change the file loses nothing when its close fails.
+        Recording reader = new Recording();
+        reader.closeFails = true;
+        assertThrows(IOException.class, new CountingChannels.File(reader, handles.open(), false, failures(failed))::close);
+        assertEquals(2, failed.count());
+
+        OutputStream failing = new OutputStream() {
+            @Override
+            public void write(int b) {
+            }
+
+            @Override
+            public void close() throws IOException {
+                throw new IOException("close failed");
+            }
+        };
+        assertThrows(IOException.class, new CountingChannels.Output(failing, handles.open(), failures(failed))::close);
+        assertEquals(3, failed.count());
+        assertEquals(0, handles.count());
+    }
+
+    /** 2 handles of 1 file that both fail count as 1 file, and a second file as another. */
+    @Test
+    void eachFileCountsOnceHoweverManyOfItsHandlesFail() throws IOException {
+        FailedWrites failed = new FailedWrites();
+        OpenHandles handles = new OpenHandles();
+        for (String file : new String[] {"/folder/report.docx", "/folder/report.docx", "/folder/notes.txt"}) {
+            Recording broken = new Recording();
+            broken.forceFails = true;
+            assertThrows(IOException.class, new CountingChannels.File(broken, handles.open(), true, failures(failed, file))::close);
+        }
+        assertEquals(2, failed.count());
+        assertEquals("FailedWrites[2]", failed.toString(), "never the names");
+        assertEquals(0, handles.count());
+    }
+
+    /** A FUSE flush forces only a channel with changes no full force has reached yet. */
+    @Test
+    void aFlushForcesOnlyWhatChanged() throws IOException {
+        OpenHandles handles = new OpenHandles();
+        Recording reader = new Recording();
+        FileChannel read = new CountingChannels.File(reader, handles.open(), false, failures(new FailedWrites()));
+        assertEquals(0, flush(read));
+        assertEquals(List.of(), reader.calls, "a file that was only read isn't forced");
+        read.force(true);
+        assertEquals(List.of("force"), reader.calls, "a program's own fsync always goes through");
+
+        Recording writer = new Recording();
+        FileChannel written = new CountingChannels.File(writer, handles.open(), true, failures(new FailedWrites()));
+        assertEquals(0, flush(written));
+        assertEquals(List.of("force"), writer.calls, "opened for writing counts as changed");
+        assertEquals(0, flush(written));
+        assertEquals(List.of("force"), writer.calls, "nothing new since then");
+        written.write(ByteBuffer.wrap(DATA));
+        assertEquals(0, flush(written));
+        written.close();
+        assertEquals(List.of("force", "write", "force", "close"), writer.calls, "nothing left to force at close");
+
+        FailedWrites failed = new FailedWrites();
+        Recording broken = new Recording();
+        broken.forceFails = true;
+        FileChannel failing = new CountingChannels.File(broken, handles.open(), true, failures(failed));
+        assertEquals(-5, flush(failing), "the program gets an error from close");
+        assertEquals(1, failed.count());
+        assertThrows(IOException.class, failing::close);
+        assertEquals(1, failed.count());
+        read.close();
+        assertEquals(0, handles.count());
+    }
+
+    /** What a FUSE flush handler does: force the open file, 0 or -EIO (5). */
+    private static int flush(FileChannel channel) {
+        return CountingChannels.flushing(() -> {
+            try {
+                channel.force(true);
+                return 0;
+            } catch (IOException e) {
+                return -5;
+            }
+        });
+    }
+
+    private static CountingChannels.FailureCount failures(FailedWrites total) {
+        return failures(total, "a file " + total.count() + " " + System.nanoTime());
+    }
+
+    private static CountingChannels.FailureCount failures(FailedWrites total, String file) {
+        return new CountingChannels.FailureCount(total, file);
+    }
+
     /** A file channel that records writes, forces and the close. Nothing else is used. */
     private static final class Recording extends FileChannel {
         final List<String> calls = new java.util.ArrayList<>();
+        boolean forceFails;
+        boolean closeFails;
 
         @Override
         public int read(ByteBuffer dst) {
@@ -432,8 +571,11 @@ class CountingFileSystemTest {
         }
 
         @Override
-        public void force(boolean metaData) {
+        public void force(boolean metaData) throws IOException {
             calls.add("force");
+            if (forceFails) {
+                throw new IOException("a chunk couldn't be written");
+            }
         }
 
         @Override
@@ -472,8 +614,11 @@ class CountingFileSystemTest {
         }
 
         @Override
-        protected void implCloseChannel() {
+        protected void implCloseChannel() throws IOException {
             calls.add("close");
+            if (closeFails) {
+                throw new IOException("close failed");
+            }
         }
     }
 

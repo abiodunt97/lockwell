@@ -156,6 +156,43 @@ export function kindText(kind: Kind) {
   };
 }
 
+/** The controller's reply to `lock`. `failedWrites` is left out when it's 0. */
+export type LockedReply = { locked: { sessionId: string; failedWrites?: number } };
+
+/**
+ * A `lockAll` result. `failedWrites` is left out when no locked item lost changes, and
+ * `ended` when no session ended without a clean lock.
+ */
+export type LockAllReply = {
+  lockAll: {
+    locked: string[];
+    stillUnlocked: Array<{ displayName: string; code: string; message: string }>;
+    failedWrites?: Array<{ sessionId: string; displayName: string; failedWrites: number }>;
+    ended?: Array<{ sessionId: string; displayName: string; code: string; message: string }>;
+  };
+};
+
+/** What a lock nobody asked for has to tell the user about 1 item. */
+export type LockNotice = { packageId: string; launcher: string; displayName: string; message: string; atUnix: number };
+
+/** The controller's reply to `listLockNotices`. */
+export type LockNoticesReply = { lockNotices: { notices: LockNotice[]; truncated?: boolean } };
+
+/** The notice for the item with `launcher`, exactly as the controller started this window with it. */
+export function noticeFor(notices: LockNotice[], launcher: string): LockNotice | undefined {
+  return notices.find(notice => notice.launcher === launcher);
+}
+
+/**
+ * The warning after a lock whose last changes to `files` files didn't reach storage, or
+ * undefined when nothing was lost. It says how many files, never which: names from inside a
+ * vault never reach the app.
+ */
+export function lostChangesWarning(displayName: string, files: number | undefined): string | undefined {
+  if (!files) return undefined;
+  return `${displayName} is locked, but the last changes to ${counted(files, 'file')} didn’t reach storage. Saving them failed, for example because the disk was full or the share went away, and the apps that saved them may not have said so. Open the item and check the files you changed last.`;
+}
+
 /** Always shown under the keep-original setting (ADR-010). */
 export const KEEP_ORIGINAL_DISCLAIMER = "Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can read your files until you delete it yourself.";
 

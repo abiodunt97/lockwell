@@ -18,7 +18,7 @@ libraries ship no license file at all, so the jar alone isn't enough.
 | org.cryptomator:cryptolib | 2.2.0 | GNU AGPL v3.0 | direct, cryptofs |
 | org.cryptomator:siv-mode | 1.5.2 | MIT | cryptolib |
 | org.cryptomator:integrations-api | 1.10.1 | GNU AGPL v3.0 | direct, fuse-nio-adapter |
-| org.cryptomator:fuse-nio-adapter | 7.0.1 | GNU AGPL v3.0 | direct |
+| org.cryptomator:fuse-nio-adapter | 7.1.0 | GNU AGPL v3.0 | direct |
 | org.cryptomator:jfuse | 0.8.1 | LGPL-3.0-or-later | fuse-nio-adapter |
 | org.cryptomator:jfuse-api | 0.8.1 | LGPL-3.0-or-later | jfuse |
 | org.cryptomator:jfuse-win | 0.8.1 | LGPL-3.0-or-later | jfuse |

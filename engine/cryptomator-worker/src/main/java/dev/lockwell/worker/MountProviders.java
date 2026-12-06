@@ -179,19 +179,49 @@ final class MountProviders {
             }
         }
         result.sort(Comparator.comparingInt(s -> ALLOWED.indexOf(s.allowed())));
+        if (os == Os.MAC && macFuseUsesFskit(System.getProperty("os.version"))
+                && MacFuseMount.moduleEnabled().equals(Optional.of(false))) {
+            LOG.info("macFUSE's file system extension is turned off in System Settings");
+            result.removeIf(s -> s.allowed().protocolName().equals("macFUSE"));
+        }
         return result;
     }
 
-    /**
-     * Removes options that would let other users reach the mount. Flags are split the same way
-     * as upstream {@code AbstractMountBuilder.setMountFlags}. A {@code -o} flag with a comma
-     * separated list keeps its other options.
-     */
     /**
      * {@code flags} with any {@code umask} option replaced by {@code -oumask=<mask>}. WinFsp sets
      * the permissions of every item on the mount from it.
      */
     static String withUmask(String flags, String mask) {
+        return withOption(flags, "umask", mask);
+    }
+
+    /**
+     * {@code flags} with any {@code backend} option replaced by {@code -obackend=<backend>}.
+     * macFUSE 5 reads it: {@code fskit} mounts through Apple's FSKit, without a kernel extension.
+     */
+    static String withBackend(String flags, String backend) {
+        return withOption(flags, "backend", backend);
+    }
+
+    /**
+     * Whether macFUSE should mount through FSKit on this macOS release. FSKit file systems
+     * work from macOS 15.4. Its kernel extension needs reduced security on Apple Silicon, which
+     * Lockwell never asks for, so FSKit is used wherever it exists.
+     */
+    static boolean macFuseUsesFskit(String osVersion) {
+        String[] parts = osVersion == null ? new String[0] : osVersion.trim().split("\\.");
+        try {
+            int major = parts.length > 0 ? Integer.parseInt(parts[0]) : 0;
+            int minor = parts.length > 1 ? Integer.parseInt(parts[1]) : 0;
+            return major > 15 || (major == 15 && minor >= 4);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /** {@code flags}, sanitised, with any {@code key} option replaced by {@code -o<key>=<value>}. */
+    private static String withOption(String flags, String key, String value) {
+        String prefix = key + "=";
         List<String> kept = new ArrayList<>();
         for (String part : sanitizeFlags(flags).split(" ")) {
             if (part.isBlank()) {
@@ -200,7 +230,7 @@ final class MountProviders {
             if (part.startsWith("-o")) {
                 List<String> options = new ArrayList<>();
                 for (String option : part.substring(2).split(",")) {
-                    if (!option.trim().toLowerCase(Locale.ROOT).startsWith("umask=")) {
+                    if (!option.trim().toLowerCase(Locale.ROOT).startsWith(prefix)) {
                         options.add(option);
                     }
                 }
@@ -211,7 +241,7 @@ final class MountProviders {
                 kept.add(part);
             }
         }
-        kept.add("-oumask=" + mask);
+        kept.add("-o" + prefix + value);
         return String.join(" ", kept);
     }
 

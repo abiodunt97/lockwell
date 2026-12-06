@@ -36,7 +36,8 @@ import java.util.Map;
  *
  * <p>Any difference is reported as hidden items. A link in the storage counts as hidden too, as
  * cryptofs never makes one. Names without either suffix ({@code desktop.ini}, {@code .DS_Store})
- * aren't vault items and are ignored. Nothing is changed and no file content is read, so the
+ * and names that start with a dot (AppleDouble files such as {@code ._<name>.c9r}, which cryptofs
+ * never lists) aren't vault items and are ignored. Nothing is changed and no file content is read, so the
  * check is cheap next to a listing with hashes.
  */
 final class VaultAudit {
@@ -125,7 +126,10 @@ final class VaultAudit {
                 for (Path node : children(level2, vaultDir)) {
                     Path fileName = node.getFileName();
                     String name = fileName == null ? "" : fileName.toString();
-                    if (name.equals(DIR_ID_BACKUP)) {
+                    // cryptofs never lists a name that starts with a dot (C9rConflictResolver skips
+                    // it), so neither does the count: macOS writes ._<name>.c9r AppleDouble files
+                    // next to every item on exFAT, FAT and SMB shares without stream support.
+                    if (name.equals(DIR_ID_BACKUP) || name.startsWith(".")) {
                         continue;
                     }
                     if (name.endsWith(".c9r") || name.endsWith(".c9s")) {

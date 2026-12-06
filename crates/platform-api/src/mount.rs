@@ -80,6 +80,81 @@ impl AppDirs {
             MountTargetSpec::Directory { session_id, path } => release_directory(self, *session_id, path),
         }
     }
+
+    /// Detach the mount of a session whose engine process has exited, so the directory can
+    /// be released. Call it only then: it never asks the engine.
+    ///
+    /// A Windows drive ends with the process that served it, so a drive letter has nothing
+    /// to detach. A FUSE mount on macOS and Linux outlives its process: every access then
+    /// fails ("Transport endpoint is not connected" on Linux) and the directory can't be
+    /// removed until the mount is detached. Nothing can reach the vault through it any
+    /// more, so detaching loses nothing that isn't lost already.
+    ///
+    /// Only the session's own directory in [`AppDirs::mount_root`] is touched. A directory
+    /// that isn't a mount point, or is gone, is success. Linux runs `fusermount3 -u -z`
+    /// (`fusermount` for FUSE 2), macOS `umount`, with argument arrays. `ITEM_BUSY` when the
+    /// directory is still a mount point afterwards.
+    pub fn detach_dead_mount(&self, spec: &MountTargetSpec) -> LwResult<()> {
+        match spec {
+            MountTargetSpec::DriveLetter { .. } => Ok(()),
+            MountTargetSpec::Directory { session_id, path } => {
+                if *path != self.mount_root.join(session_id.to_canonical()) {
+                    return Err(LwError::internal(
+                        "mount directory isn't the session's directory inside the mount root",
+                    ));
+                }
+                detach_directory(path)
+            }
+        }
+    }
+}
+
+/// True when `path` is a mount point: it can't be inspected (a dead FUSE mount) or sits on
+/// another device than its parent. `None` when it doesn't exist.
+#[cfg(unix)]
+fn is_mount_point(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path.parent().and_then(|p| std::fs::symlink_metadata(p).ok());
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(true),
+        Ok(md) => Some(parent.is_none_or(|parent| parent.dev() != md.dev())),
+    }
+}
+
+#[cfg(unix)]
+fn detach_directory(path: &Path) -> LwResult<()> {
+    if is_mount_point(path) != Some(true) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let commands: [(&str, &[&str]); 1] = [("/sbin/umount", &[])];
+    #[cfg(not(target_os = "macos"))]
+    let commands: [(&str, &[&str]); 2] = [("fusermount3", &["-u", "-z"]), ("fusermount", &["-u", "-z"])];
+    for (program, args) in commands {
+        let status = std::process::Command::new(program)
+            .args(args)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match status {
+            Ok(_) if is_mount_point(path) != Some(true) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(LwError::from_io(ErrorCode::ItemBusy, "detaching the mount of a stopped engine", &e)),
+        }
+    }
+    Err(LwError::new(
+        ErrorCode::ItemBusy,
+        format!("the mount at {} outlived its engine and couldn't be detached", path.display()),
+    ))
+}
+
+#[cfg(windows)]
+fn detach_directory(_path: &Path) -> LwResult<()> {
+    Ok(())
 }
 
 /// [`AppDirs::allocate_mount_target`] with the directories from [`AppDirs::resolve`].
@@ -90,6 +165,11 @@ pub fn allocate_mount_target(session_id: SessionId) -> LwResult<MountTargetSpec>
 /// [`AppDirs::release_mount_target`] with the directories from [`AppDirs::resolve`].
 pub fn release_mount_target(spec: &MountTargetSpec) -> LwResult<()> {
     AppDirs::resolve()?.release_mount_target(spec)
+}
+
+/// [`AppDirs::detach_dead_mount`] with the directories from [`AppDirs::resolve`].
+pub fn detach_dead_mount(spec: &MountTargetSpec) -> LwResult<()> {
+    AppDirs::resolve()?.detach_dead_mount(spec)
 }
 
 #[cfg(windows)]
@@ -362,6 +442,30 @@ mod tests {
         let bad = MountTargetSpec::Directory { session_id: sid, path: outside.clone() };
         assert_eq!(dirs.release_mount_target(&bad).unwrap_err().code, ErrorCode::Internal);
         assert!(outside.exists());
+    }
+
+    /// Without a mount there's nothing to detach, and nothing outside the session's own
+    /// directory is ever touched. A real dead FUSE mount is covered by the Linux run with
+    /// FUSE (a killed worker, then `lockwell lock`).
+    #[test]
+    fn detaching_touches_only_the_sessions_own_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under_base(tmp.path()).unwrap();
+        dirs.ensure_all().unwrap();
+        let sid = SessionId::new_random();
+        let path = dirs.mount_root.join(sid.to_canonical());
+        let spec = MountTargetSpec::Directory { session_id: sid, path: path.clone() };
+        dirs.detach_dead_mount(&spec).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep.txt"), b"data").unwrap();
+        dirs.detach_dead_mount(&spec).unwrap();
+        assert!(path.join("keep.txt").exists(), "a plain directory isn't a mount");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let bad = MountTargetSpec::Directory { session_id: sid, path: outside };
+        assert_eq!(dirs.detach_dead_mount(&bad).unwrap_err().code, ErrorCode::Internal);
+        let letter = MountTargetSpec::DriveLetter { session_id: sid, letter: 'V' };
+        dirs.detach_dead_mount(&letter).unwrap();
     }
 
     #[cfg(windows)]

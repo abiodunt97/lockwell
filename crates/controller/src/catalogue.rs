@@ -12,14 +12,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lockwell_core::layout::DEFAULT_IDLE_TIMEOUT_SECS;
 use lockwell_core::{EngineVaultId, ErrorCode, ItemKind, LwError, LwResult, OperationId, PackageId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::protocol::{KnownItem, LongOperation, SettingsUpdate, SyncFolderPolicy};
+use crate::protocol::{KnownItem, LockNotice, LongOperation, SettingsUpdate, SyncFolderPolicy};
 
 /// Newest schema version this build knows.
 pub const CATALOGUE_SCHEMA_VERSION: u32 = 1;
@@ -31,16 +32,28 @@ pub const IDLE_TIMEOUT_OFF: u64 = 0;
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
 /// Operation rows kept. Older ones are pruned.
 pub const MAX_OPERATION_ROWS: i64 = 500;
+/// How long 1 look for known items whose launcher is gone may take
+/// ([`Catalogue::prune_gone_launchers`]). The list waits for it. Launchers not looked at by
+/// then are kept until the next look.
+pub const PRUNE_BUDGET: Duration = Duration::from_secs(3);
 
 const KEY_IDLE_TIMEOUT: &str = "idle_timeout_secs";
 const KEY_LOCK_ON_SESSION_LOCK: &str = "lock_on_session_lock";
 const KEY_KEEP_ORIGINAL: &str = "keep_original";
 const KEY_SYNC_FOLDERS: &str = "sync_folders";
+const KEY_TOUCH_ID_UNLOCK: &str = "touch_id_unlock";
 /// Prefix of the keys that remember an item's last read-only or editing choice in a sync
 /// folder ([`Catalogue::sync_choice`]), followed by the package ID.
 const KEY_SYNC_CHOICE_PREFIX: &str = "sync_edit.";
 /// Prefix of the keys that record a one-time notice as shown ([`Catalogue::first_time`]).
 const KEY_SHOWN_PREFIX: &str = "shown.";
+/// Prefix of the keys that keep the notice of a lock nobody asked for until the user
+/// dismisses it ([`Catalogue::record_lock_notice`]), followed by the package ID.
+const KEY_LOCK_NOTICE_PREFIX: &str = "lock_notice.";
+/// Longest message 1 lock notice keeps. Later messages for the same item are dropped past it.
+pub const MAX_LOCK_NOTICE_CHARS: usize = 2000;
+/// Most lock notices kept. The oldest goes first.
+pub const MAX_LOCK_NOTICES: usize = 50;
 
 /// Numbered migrations. Never edit one that shipped. Add a new one instead.
 const MIGRATIONS: &[(u32, &str)] = &[(
@@ -86,6 +99,9 @@ pub struct Settings {
     pub keep_original: bool,
     /// How items in sync folders are unlocked. Read-only by default.
     pub sync_folders: SyncFolderPolicy,
+    /// Let the macOS desktop app keep an item's password sealed for Touch ID, when the user
+    /// asks for it per item (ADR-005). Off by default.
+    pub touch_id_unlock: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +111,7 @@ impl Default for Settings {
             lock_on_session_lock: true,
             keep_original: false,
             sync_folders: SyncFolderPolicy::ReadOnly,
+            touch_id_unlock: false,
         }
     }
 }
@@ -145,6 +162,8 @@ pub struct Catalogue {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
     persistent: Mutex<bool>,
+    /// A look for gone launchers is running, perhaps stuck on a share that doesn't answer.
+    pruning: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Catalogue {
@@ -200,9 +219,7 @@ impl Catalogue {
             }
         };
         match conn {
-            Some(conn) => {
-                Catalogue { conn: Mutex::new(conn), path: Some(path.to_path_buf()), persistent: Mutex::new(true) }
-            }
+            Some(conn) => Self::with_connection(conn, Some(path.to_path_buf()), true),
             None => {
                 tracing::warn!("using a temporary in-memory catalogue until the controller restarts");
                 Self::memory_with_path(Some(path.to_path_buf()))
@@ -217,7 +234,16 @@ impl Catalogue {
 
     fn memory_with_path(path: Option<PathBuf>) -> Catalogue {
         let conn = open_memory().expect("an in-memory SQLite database can always be created");
-        Catalogue { conn: Mutex::new(conn), path, persistent: Mutex::new(false) }
+        Self::with_connection(conn, path, false)
+    }
+
+    fn with_connection(conn: Connection, path: Option<PathBuf>, persistent: bool) -> Catalogue {
+        Catalogue {
+            conn: Mutex::new(conn),
+            path,
+            persistent: Mutex::new(persistent),
+            pruning: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// True when the catalogue is stored on disk.
@@ -321,6 +347,88 @@ impl Catalogue {
             }
         }
         Ok(items)
+    }
+
+    /// Every launcher path in the known items, once each.
+    pub fn launcher_paths(&self) -> LwResult<Vec<PathBuf>> {
+        let rows: Vec<String> = self.with_conn("launcher list", |c| {
+            let mut stmt = c.prepare("SELECT DISTINCT launcher_path FROM known_items")?;
+            let mapped = stmt.query_map([], |r| r.get(0))?;
+            mapped.collect()
+        })?;
+        Ok(rows.into_iter().map(PathBuf::from).collect())
+    }
+
+    /// Remove every row with one of these launcher paths. Returns the row count.
+    pub fn forget_launchers(&self, launchers: &[PathBuf]) -> LwResult<usize> {
+        let texts: Vec<&str> = launchers.iter().filter_map(|launcher| launcher.to_str()).collect();
+        if texts.is_empty() {
+            return Ok(0);
+        }
+        self.with_conn("item delete", |c| {
+            let mut removed = 0;
+            for text in &texts {
+                removed += c.execute("DELETE FROM known_items WHERE launcher_path = ?1", params![text])?;
+            }
+            Ok(removed)
+        })
+    }
+
+    /// Remove the known items whose launcher is surely gone ([`launcher_gone`]), so the list
+    /// doesn't keep every launcher path ever used. Only for a request of the user (the list
+    /// of known items), never in the background: reading a folder can make macOS ask the
+    /// user for access (a removable volume, Documents, Desktop), which must never pop up at
+    /// a moment the user didn't choose. Waits at most [`PRUNE_BUDGET`] for the folders to
+    /// answer. Returns the row count.
+    pub fn prune_gone_launchers(&self) -> usize {
+        self.prune_with(launcher_gone, PRUNE_BUDGET)
+    }
+
+    /// Look at every launcher with `gone` on a thread of its own, for at most `budget`, and
+    /// remove the rows of those found gone. The thread starts no new look after the budget,
+    /// so only a look already waiting on a folder that doesn't answer outlives the request.
+    /// While one does, no new pruning starts, so such threads never pile up.
+    fn prune_with(&self, gone: fn(&Path) -> bool, budget: Duration) -> usize {
+        if self.pruning.swap(true, Ordering::AcqRel) {
+            return 0;
+        }
+        let launchers = match self.launcher_paths() {
+            Ok(launchers) if !launchers.is_empty() => launchers,
+            _ => {
+                self.pruning.store(false, Ordering::Release);
+                return 0;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let running = Arc::clone(&self.pruning);
+        let deadline = Instant::now() + budget;
+        let spawned = std::thread::Builder::new().name("lockwell-catalogue-prune".into()).spawn(move || {
+            for launcher in launchers {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if gone(&launcher) && tx.send(launcher).is_err() {
+                    break;
+                }
+            }
+            running.store(false, Ordering::Release);
+        });
+        if spawned.is_err() {
+            self.pruning.store(false, Ordering::Release);
+            return 0;
+        }
+        let mut found = Vec::new();
+        // Ends when the thread is done (disconnected) or the time is up.
+        while let Ok(launcher) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            found.push(launcher);
+        }
+        match self.forget_launchers(&found) {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "couldn't remove known items whose launcher is gone");
+                0
+            }
+        }
     }
 
     /// Remove every row of a package (after a verified delete). Returns the row count.
@@ -505,6 +613,8 @@ impl Catalogue {
                 KEY_KEEP_ORIGINAL => settings.keep_original = switch(&value).unwrap_or(settings.keep_original),
                 // An unknown value keeps the safe default, read-only.
                 KEY_SYNC_FOLDERS => settings.sync_folders = SyncFolderPolicy::parse(&value).unwrap_or_default(),
+                // Anything but "true" keeps it off.
+                KEY_TOUCH_ID_UNLOCK => settings.touch_id_unlock = switch(&value).unwrap_or(false),
                 _ => {}
             }
         }
@@ -535,6 +645,9 @@ impl Catalogue {
             }
             if let Some(policy) = update.sync_folders {
                 put(KEY_SYNC_FOLDERS, policy.as_str().to_string())?;
+            }
+            if let Some(touch_id) = update.touch_id_unlock {
+                put(KEY_TOUCH_ID_UNLOCK, touch_id.to_string())?;
             }
             Ok(())
         })?;
@@ -587,11 +700,73 @@ impl Catalogue {
         .is_ok_and(|inserted| inserted == 1)
     }
 
-    /// Delete the catalogue's location rows (known items and operations). Preferences stay.
+    /// Keep the notice of a lock nobody asked for until the user dismisses it. A notice for
+    /// an item that already has one is added to it, up to [`MAX_LOCK_NOTICE_CHARS`]. Best
+    /// effort: a notice that can't be stored is logged.
+    pub fn record_lock_notice(&self, notice: &LockNotice) {
+        let key = format!("{KEY_LOCK_NOTICE_PREFIX}{}", notice.package_id);
+        let mut merged = notice.clone();
+        if let Some(old) =
+            self.lock_notices().ok().and_then(|all| all.into_iter().find(|n| n.package_id == notice.package_id))
+        {
+            let joined = format!("{} {}", old.message, notice.message);
+            if joined.chars().count() <= MAX_LOCK_NOTICE_CHARS {
+                merged.message = joined;
+            } else {
+                merged.message = old.message;
+            }
+        }
+        merged.message = merged.message.chars().take(MAX_LOCK_NOTICE_CHARS).collect();
+        let Ok(value) = serde_json::to_string(&merged) else { return };
+        let stored = self.with_conn("lock notice write", |c| {
+            c.execute(
+                "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+        });
+        if let Err(error) = stored {
+            tracing::warn!(code = %error.code, "the notice of an automatic lock couldn't be kept");
+            return;
+        }
+        if let Ok(all) = self.lock_notices() {
+            for old in all.iter().take(all.len().saturating_sub(MAX_LOCK_NOTICES)) {
+                let _ = self.dismiss_lock_notice(old.package_id);
+            }
+        }
+    }
+
+    /// The kept lock notices, oldest first. A damaged one is skipped.
+    pub fn lock_notices(&self) -> LwResult<Vec<LockNotice>> {
+        let pattern = format!("{KEY_LOCK_NOTICE_PREFIX}%");
+        let values: Vec<String> = self.with_conn("lock notice list", |c| {
+            let mut stmt = c.prepare("SELECT value FROM preferences WHERE key LIKE ?1")?;
+            let rows = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        })?;
+        let mut notices: Vec<LockNotice> =
+            values.iter().filter_map(|value| serde_json::from_str::<LockNotice>(value).ok()).collect();
+        notices.sort_by_key(|notice| notice.at_unix);
+        Ok(notices)
+    }
+
+    /// Forget the lock notice of `package_id`. Nothing to forget is fine.
+    pub fn dismiss_lock_notice(&self, package_id: PackageId) -> LwResult<()> {
+        let key = format!("{KEY_LOCK_NOTICE_PREFIX}{package_id}");
+        self.with_conn("lock notice dismiss", |c| c.execute("DELETE FROM preferences WHERE key = ?1", params![key]))
+            .map(|_| ())
+    }
+
+    /// Delete the catalogue's location rows (known items, operations and lock notices). The
+    /// other preferences stay.
     /// Never touches protected packages, launchers or journals.
     pub fn clear(&self) -> LwResult<()> {
         self.with_conn("clear", |c| {
-            if let Err(e) = c.execute_batch("BEGIN; DELETE FROM known_items; DELETE FROM operations; COMMIT;") {
+            // Lock notices name a launcher, so they're location rows too.
+            if let Err(e) = c.execute_batch(
+                "BEGIN; DELETE FROM known_items; DELETE FROM operations;
+                 DELETE FROM preferences WHERE key LIKE 'lock_notice.%'; COMMIT;",
+            ) {
                 // A batch stops at the failing statement. Without this the transaction
                 // would stay open and swallow every later write on this connection.
                 if !c.is_autocommit() {
@@ -624,6 +799,23 @@ fn log_problem(problem: &OpenProblem) {
         }
         OpenProblem::Other(reason) => tracing::warn!(reason = %reason, "the catalogue can't be opened"),
     }
+}
+
+/// True when `launcher` is surely gone: its folder answers, isn't empty, and has no entry
+/// of that name. Anything else keeps the item: a share that's offline or doesn't answer, a
+/// folder that can't be read, or an empty folder, which may be a mount point with nothing
+/// mounted on it.
+pub fn launcher_gone(launcher: &Path) -> bool {
+    let Some(folder) = launcher.parent().filter(|folder| !folder.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Ok(mut entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    if entries.next().is_none() {
+        return false;
+    }
+    matches!(std::fs::symlink_metadata(launcher), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// `INTERNAL` for an out of range timeout: the UI must only offer valid values.
@@ -763,6 +955,37 @@ fn remove_db_files(path: &Path) {
 mod tests {
     use super::*;
 
+    /// Lock notices stay until dismissed, collect what later locks of the same item add, and
+    /// go with the catalogue's other location rows.
+    #[test]
+    fn lock_notices_are_kept_merged_and_dismissed() {
+        let catalogue = Catalogue::open_in_memory();
+        let package_id = PackageId::new_random();
+        let notice = |message: &str, at_unix: u64| LockNotice {
+            package_id,
+            launcher: PathBuf::from("/data/Personal.lwfolder"),
+            display_name: "Personal".into(),
+            message: message.into(),
+            at_unix,
+        };
+        assert!(catalogue.lock_notices().unwrap().is_empty());
+        catalogue.record_lock_notice(&notice("First.", 10));
+        catalogue.record_lock_notice(&notice("Second.", 20));
+        let other = LockNotice { package_id: PackageId::new_random(), at_unix: 5, ..notice("Other.", 5) };
+        catalogue.record_lock_notice(&other);
+        let notices = catalogue.lock_notices().unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0], other, "oldest first");
+        assert_eq!((notices[1].message.as_str(), notices[1].at_unix), ("First. Second.", 20));
+        catalogue.record_lock_notice(&notice(&"x".repeat(MAX_LOCK_NOTICE_CHARS), 30));
+        assert_eq!(catalogue.lock_notices().unwrap()[1].message, "First. Second.", "too long to add");
+        catalogue.dismiss_lock_notice(package_id).unwrap();
+        catalogue.dismiss_lock_notice(package_id).unwrap();
+        assert_eq!(catalogue.lock_notices().unwrap(), [other]);
+        catalogue.clear().unwrap();
+        assert!(catalogue.lock_notices().unwrap().is_empty(), "a notice names a launcher");
+    }
+
     fn temp() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("data").join("catalogue.sqlite3");
@@ -814,6 +1037,96 @@ mod tests {
         let rows: i64 =
             cat.with_conn("t", |c| c.query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))).unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn a_launcher_is_gone_only_when_its_folder_answers_without_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Share");
+        std::fs::create_dir(&folder).unwrap();
+        let launcher = folder.join("Personal.lwfolder");
+        assert!(!launcher_gone(&launcher), "an empty folder may be a mount point with nothing on it");
+        std::fs::write(folder.join("other.txt"), b"x").unwrap();
+        assert!(launcher_gone(&launcher));
+        std::fs::write(&launcher, b"{}").unwrap();
+        assert!(!launcher_gone(&launcher), "it's there");
+        assert!(!launcher_gone(&tmp.path().join("Offline share").join("Personal.lwfolder")), "no folder");
+        assert!(!launcher_gone(Path::new("Personal.lwfolder")), "no folder named");
+    }
+
+    #[test]
+    fn known_items_whose_launcher_is_gone_are_pruned_and_others_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Share");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"synthetic").unwrap();
+        let present = folder.join("Present.lwfolder");
+        std::fs::write(&present, b"{}").unwrap();
+        let gone = folder.join("Renamed away.lwfolder");
+        let offline = tmp.path().join("Offline").join("Elsewhere.lwfolder");
+        let cat = Catalogue::open_in_memory();
+        for launcher in [&present, &gone, &offline] {
+            cat.note_item(&item(launcher, PackageId::new_random())).unwrap();
+        }
+        // An alias of the same package at the gone path goes too.
+        cat.note_item(&item(&gone, PackageId::new_random())).unwrap();
+        assert_eq!(cat.prune_gone_launchers(), 2);
+        let mut left: Vec<PathBuf> = cat.list_items().unwrap().into_iter().map(|item| item.launcher).collect();
+        left.sort();
+        let mut expected = vec![present.clone(), offline.clone()];
+        expected.sort();
+        assert_eq!(left, expected);
+        // Every request looks again.
+        std::fs::remove_file(&present).unwrap();
+        assert_eq!(cat.prune_gone_launchers(), 1);
+        assert_eq!(cat.prune_gone_launchers(), 0);
+    }
+
+    /// No folder is read after the budget, so nothing reaches storage (or makes macOS ask for
+    /// access) once the request that asked for the list has its answer.
+    #[test]
+    fn no_folder_is_looked_at_after_the_budget() {
+        static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn slow(_: &Path) -> bool {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            false
+        }
+        let cat = Catalogue::open_in_memory();
+        for n in 0..20 {
+            cat.note_item(&item(&PathBuf::from(format!("/share/Item {n}.lwfolder")), PackageId::new_random())).unwrap();
+        }
+        assert_eq!(cat.prune_with(slow, Duration::from_millis(250)), 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cat.pruning.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the look never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let looks = LOOKS.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&looks), "{looks} folders looked at, only those started within the budget");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "nothing more is read afterwards");
+    }
+
+    #[test]
+    fn a_folder_that_doesnt_answer_holds_back_neither_pruning_nor_later_ones() {
+        fn stalled(_: &Path) -> bool {
+            std::thread::sleep(Duration::from_millis(600));
+            true
+        }
+        let cat = Catalogue::open_in_memory();
+        cat.note_item(&item(Path::new("/share/Stalled.lwfolder"), PackageId::new_random())).unwrap();
+        let started = Instant::now();
+        assert_eq!(cat.prune_with(stalled, Duration::from_millis(50)), 0, "nothing removed without an answer");
+        assert!(started.elapsed() < Duration::from_millis(500), "the budget bounds the wait");
+        // The stuck look still runs, so no second thread starts.
+        assert_eq!(cat.prune_with(stalled, Duration::from_millis(50)), 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cat.pruning.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the stuck look never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(cat.list_items().unwrap().len(), 1);
     }
 
     #[test]
@@ -910,6 +1223,21 @@ mod tests {
     }
 
     #[test]
+    fn touch_id_unlock_is_kept_and_anything_odd_reads_as_off() {
+        let (_tmp, path) = temp();
+        let cat = Catalogue::open(&path);
+        assert!(!cat.settings().touch_id_unlock);
+        let on = SettingsUpdate { touch_id_unlock: Some(true), ..Default::default() };
+        assert!(cat.update_settings(&on).unwrap().touch_id_unlock);
+        assert!(Catalogue::open(&path).settings().touch_id_unlock, "kept across restarts");
+        cat.with_conn("test", |c| {
+            c.execute("UPDATE preferences SET value = 'yes' WHERE key = ?1", [KEY_TOUCH_ID_UNLOCK])
+        })
+        .unwrap();
+        assert!(!cat.settings().touch_id_unlock, "a damaged value counts as off");
+    }
+
+    #[test]
     fn settings_update_and_bounds() {
         let (_tmp, path) = temp();
         let cat = Catalogue::open(&path);
@@ -919,6 +1247,7 @@ mod tests {
                 lock_on_session_lock: Some(false),
                 keep_original: None,
                 sync_folders: None,
+                touch_id_unlock: None,
             })
             .unwrap();
         assert_eq!(

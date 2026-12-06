@@ -5,13 +5,21 @@
 //! folder (`<package>/reminder.json`), so every device that opens the item can show it. It
 //! has to be readable before the password is typed, so it isn't encrypted: anyone who can
 //! see the item's folder can read it. The dialogs say so, and a reminder that holds the
-//! password is refused.
+//! password is refused. During a password change, so is one that holds the current
+//! password, which still opens older backups and snapshots of the item.
+//!
+//! Lockwell only changes a reminder for someone who knows the password, but anyone who can
+//! write to the item's folder can replace the file. So it's checked again each time it's
+//! read, with the same character rules as the device labels other devices show: no control
+//! characters, and no invisible or bidirectional formatting characters that could make it
+//! look like something else. It's a hint, never proof of anything.
 //!
 //! The unlock dialogs only show it when the user asks. Nothing in Lockwell depends on it: a
-//! missing, damaged or oversized file just means no reminder.
+//! missing, damaged, oversized or invalid file just means no reminder.
 
 use std::path::{Path, PathBuf};
 
+use lockwell_coordinator::is_disallowed_display_char;
 use lockwell_core::layout::REMINDER_FILE;
 use lockwell_core::{ErrorCode, LwError, LwResult, OperationId, Secret};
 use lockwell_storage::fsx;
@@ -41,9 +49,26 @@ pub fn reminder_path(package_dir: &Path) -> PathBuf {
 
 /// Check a reminder the user typed for `password` and return it as it's kept: trimmed. An
 /// empty reminder is `None`. `INVALID_SELECTION` when it's longer than
-/// [`REMINDER_MAX_CHARS`], has control characters, or holds the password (compared without
-/// case, after Unicode normalisation).
+/// [`REMINDER_MAX_CHARS`], has control characters or invisible formatting characters
+/// ([`is_disallowed_display_char`]), or holds the password (compared without case, after
+/// Unicode normalisation).
 pub fn check_reminder(reminder: Option<&str>, password: &Secret) -> LwResult<Option<String>> {
+    check_reminder_text(reminder, &[(password, HOLDS_PASSWORD)])
+}
+
+/// [`check_reminder`] for the reminder of a password change: it must hold neither the new
+/// password nor the current one. The current password still opens older backups and
+/// snapshots of the item, so a reminder that gives it away isn't harmless either.
+pub fn check_reminder_for_change(reminder: Option<&str>, new: &Secret, current: &Secret) -> LwResult<Option<String>> {
+    check_reminder_text(reminder, &[(new, HOLDS_PASSWORD), (current, HOLDS_CURRENT_PASSWORD)])
+}
+
+const HOLDS_PASSWORD: &str =
+    "the password reminder holds the password. Anyone who can see the item can read the reminder";
+const HOLDS_CURRENT_PASSWORD: &str = "the password reminder holds the current password. It still opens older backups of \
+     the item, and anyone who can see the item can read the reminder";
+
+fn check_reminder_text(reminder: Option<&str>, passwords: &[(&Secret, &str)]) -> LwResult<Option<String>> {
     let Some(text) = reminder.map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(None);
     };
@@ -51,21 +76,47 @@ pub fn check_reminder(reminder: Option<&str>, password: &Secret) -> LwResult<Opt
     if text.chars().count() > REMINDER_MAX_CHARS {
         return Err(invalid(&format!("the password reminder can have at most {REMINDER_MAX_CHARS} characters")));
     }
-    if text.chars().any(char::is_control) {
-        return Err(invalid("the password reminder can't have line breaks or other control characters"));
-    }
-    let fold = |s: &str| s.nfc().flat_map(char::to_lowercase).collect::<String>();
-    let password = zeroize::Zeroizing::new(fold(password.expose_str()));
-    if !password.trim().is_empty() && fold(text).contains(password.trim()) {
+    if text.chars().any(is_disallowed_display_char) {
         return Err(invalid(
-            "the password reminder holds the password. Anyone who can see the item can read the reminder",
+            "the password reminder can't have line breaks, other control characters or invisible formatting \
+             characters",
         ));
+    }
+    if let Some((_, why)) = passwords.iter().find(|(password, _)| holds_password(text, password)) {
+        return Err(invalid(why));
     }
     Ok(Some(text.to_string()))
 }
 
+/// True when `text` holds `password`, both compared in Unicode NFC and lowercase, the
+/// password without whitespace at its ends. The password is folded 1 character at a time,
+/// again for each place in `text` it's compared with, and never collected anywhere, so no
+/// normalised copy of it is left in memory (the normaliser keeps a few combining marks in a
+/// small buffer, as [`Secret::same_after_nfc`] does). `text` isn't secret.
+fn holds_password(text: &str, password: &Secret) -> bool {
+    let folded = || password.expose_str().nfc().flat_map(char::to_lowercase).skip_while(|c| c.is_whitespace());
+    // Up to and including the last character that isn't whitespace.
+    let len = folded().enumerate().filter(|(_, c)| !c.is_whitespace()).last().map_or(0, |(i, _)| i + 1);
+    if len == 0 {
+        return false;
+    }
+    let text: Vec<char> = text.nfc().flat_map(char::to_lowercase).collect();
+    text.windows(len).any(|window| folded().take(len).eq(window.iter().copied()))
+}
+
+/// True for a reminder as Lockwell writes it: 1 to [`REMINDER_MAX_CHARS`] characters, no
+/// whitespace at the ends, no control or invisible formatting characters.
+fn is_valid_reminder(text: &str) -> bool {
+    !text.is_empty()
+        && text.trim() == text
+        && text.chars().count() <= REMINDER_MAX_CHARS
+        && !text.chars().any(is_disallowed_display_char)
+}
+
 /// The reminder kept in `package_dir`, or `None`. Best effort: a file that is missing,
-/// unreadable, too large, a link or not a valid reminder counts as no reminder.
+/// unreadable, too large, a link or not a valid reminder counts as no reminder. The file
+/// may have been replaced by anyone who can write to the share, so the text is checked with
+/// the rules Lockwell writes it with.
 pub fn read_reminder(package_dir: &Path) -> Option<String> {
     let path = reminder_path(package_dir);
     let bytes = match fsx::read_file_bounded(&path, REMINDER_FILE_MAX_BYTES) {
@@ -77,11 +128,22 @@ pub fn read_reminder(package_dir: &Path) -> Option<String> {
         }
     };
     let file: ReminderFile = serde_json::from_slice(&bytes).ok()?;
-    let valid = file.schema_version == REMINDER_SCHEMA_VERSION
-        && !file.reminder.trim().is_empty()
-        && file.reminder.chars().count() <= REMINDER_MAX_CHARS
-        && !file.reminder.chars().any(char::is_control);
+    let valid = file.schema_version == REMINDER_SCHEMA_VERSION && is_valid_reminder(&file.reminder);
+    if !valid {
+        tracing::info!("a password reminder isn't valid, so it's not shown");
+    }
     valid.then_some(file.reminder)
+}
+
+/// A reminder recorded in the local journal for a password change that recovery finishes
+/// ([`crate::journal::JournalRecord::new_reminder`]), if it's still one Lockwell would write.
+pub(crate) fn journaled_reminder(text: Option<&str>) -> LwResult<Option<&str>> {
+    match text {
+        Some(text) if !is_valid_reminder(text) => {
+            Err(LwError::new(ErrorCode::RecoveryRequired, "the journal records an invalid password reminder"))
+        }
+        other => Ok(other),
+    }
 }
 
 /// Keep `reminder` in `package_dir` (an atomic durable replace), or remove the reminder when
@@ -113,9 +175,10 @@ pub fn item_reminder(launcher: &Path) -> LwResult<Option<String>> {
 }
 
 /// Set, change or remove the reminder of an existing item. The password must open the item
-/// (`AUTH_FAILED_OR_KEY_METADATA_INVALID` otherwise), so only someone who knows it can
-/// change what other devices show, and the reminder is checked against it. Refused while an
-/// operation on the item is unfinished (`RECOVERY_REQUIRED`).
+/// (`AUTH_FAILED_OR_KEY_METADATA_INVALID` otherwise), so Lockwell only does this for someone
+/// who knows it, and the reminder is checked against it. That doesn't protect the file:
+/// anyone who can write to the share can replace it, which is why [`read_reminder`] checks
+/// it again. Refused while an operation on the item is unfinished (`RECOVERY_REQUIRED`).
 pub fn set_reminder(
     ctx: &crate::OpContext,
     launcher: &Path,
@@ -159,6 +222,52 @@ mod tests {
         assert_eq!(code("line\nbreak"), ErrorCode::InvalidSelection);
         assert_eq!(code(&"x".repeat(REMINDER_MAX_CHARS + 1)), ErrorCode::InvalidSelection);
         assert!(check_reminder(Some(&"x".repeat(REMINDER_MAX_CHARS)), &password).is_ok());
+        // Text that could look like something else on another device, as in device labels.
+        assert_eq!(code("my pet\u{202E}god"), ErrorCode::InvalidSelection, "a bidirectional override");
+        assert_eq!(code("zero\u{200B}width"), ErrorCode::InvalidSelection);
+        assert_eq!(code("\u{FEFF}byte order mark"), ErrorCode::InvalidSelection);
+        assert_eq!(code("isolate \u{2066}x\u{2069}"), ErrorCode::InvalidSelection);
+        // Compared after NFC and without case, ignoring spaces around the password.
+        let accented = pw(" Caf\u{e9} au lait 1999 ");
+        assert!(check_reminder(Some("drink: CAFE\u{301} AU LAIT 1999"), &accented).is_err());
+        assert!(check_reminder(Some("drink: cafe au lait 1999"), &accented).is_ok());
+        // A password of spaces only can't be found in anything.
+        assert!(check_reminder(Some("anything"), &pw("   ")).is_ok());
+    }
+
+    #[test]
+    fn a_password_change_refuses_a_reminder_that_holds_either_password() {
+        let new = pw("the replacement password 2");
+        let current = pw("the current password 1");
+        let checked = |text: &str| check_reminder_for_change(Some(text), &new, &current);
+        assert_eq!(checked(" my second pet ").unwrap().as_deref(), Some("my second pet"));
+        let error = checked("was: The Current Password 1").unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSelection);
+        assert!(error.message.contains("current password"), "{error}");
+        assert!(error.message.contains("older backups"), "{error}");
+        let error = checked("is: the replacement password 2").unwrap_err();
+        assert!(!error.message.contains("current password"), "{error}");
+        assert_eq!(check_reminder_for_change(None, &new, &current).unwrap(), None);
+    }
+
+    #[test]
+    fn a_reminder_on_the_share_is_checked_when_its_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path();
+        let put = |text: &str| {
+            let file = serde_json::json!({ "schemaVersion": 1, "reminder": text });
+            std::fs::write(reminder_path(package), serde_json::to_vec(&file).unwrap()).unwrap();
+            read_reminder(package)
+        };
+        assert_eq!(put("first pet").as_deref(), Some("first pet"));
+        // Someone with write access to the share replaced it.
+        assert_eq!(put("evil\u{202E}gnp.exe"), None, "a bidirectional override");
+        assert_eq!(put("zero\u{200B}width"), None);
+        assert_eq!(put("line\nbreak"), None);
+        assert_eq!(put(" padded "), None, "Lockwell never writes one with spaces at its ends");
+        assert_eq!(put(""), None);
+        assert_eq!(put(&"x".repeat(REMINDER_MAX_CHARS + 1)), None);
+        assert_eq!(put(&"x".repeat(REMINDER_MAX_CHARS)).map(|text| text.len()), Some(REMINDER_MAX_CHARS));
     }
 
     mod workflows {
@@ -218,8 +327,13 @@ mod tests {
         #[test]
         fn a_reminder_is_kept_with_the_item_and_follows_the_password() {
             let tmp = tempfile::tempdir().unwrap();
-            let ctx = context(tmp.path());
-            let share = tmp.path().join("share");
+            // macOS temp folders sit under /var, a link Lockwell refuses above an item.
+            #[cfg(unix)]
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            #[cfg(not(unix))]
+            let root = tmp.path().to_path_buf();
+            let ctx = context(&root);
+            let share = root.join("share");
 
             // A reminder that holds the password is refused before anything happens.
             let error = protect(&ctx, &share.join("Refused"), Some("it is synthetic reminder password")).unwrap_err();
@@ -255,6 +369,10 @@ mod tests {
                     &CancelToken::new(),
                 )
             };
+            // The current password still opens older backups: a reminder can't give it away.
+            let error = change(Some("it was synthetic reminder password"), OLD, NEW).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidSelection, "{error}");
+            assert_eq!(item_reminder(&launcher).unwrap().as_deref(), Some("my first dog"), "nothing changed");
             let changed = change(Some("the new one"), OLD, NEW).unwrap();
             assert_eq!(changed.notice, None);
             assert_eq!(item_reminder(&launcher).unwrap().as_deref(), Some("the new one"));

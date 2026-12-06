@@ -1,12 +1,23 @@
 package dev.lockwell.worker;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.StructLayout;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileSystems;
@@ -67,6 +78,24 @@ class MountIT {
 
     @Test
     void unmountRefusesWhileAFileIsOpenAndSucceedsOnceItIsClosed() throws Exception {
+        String smbDir = System.getenv("LOCKWELL_SMB_DIR");
+        if (smbDir == null) {
+            exerciseReadWriteMount(tmp.resolve("vault"));
+            return;
+        }
+        Path fixture = Files.createTempDirectory(Path.of(smbDir), "lockwell-mount-it-");
+        try {
+            exerciseReadWriteMount(fixture.resolve("vault"));
+        } finally {
+            try (var tree = Files.walk(fixture)) {
+                for (Path entry : tree.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    Files.delete(entry);
+                }
+            }
+        }
+    }
+
+    private void exerciseReadWriteMount(Path vault) throws Exception {
         Random random = new Random(4242);
         byte[] first = bytes(random, 5000);
         byte[] second = bytes(random, 300 * 1024);
@@ -74,7 +103,6 @@ class MountIT {
         Files.createDirectories(source.resolve("dir"));
         Files.write(source.resolve("first.txt"), first);
         Files.write(source.resolve("dir").resolve("second.bin"), second);
-        Path vault = tmp.resolve("vault");
         Files.createDirectories(tmp.resolve("jvm-errors"));
 
         try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
@@ -149,7 +177,10 @@ class MountIT {
                     }
                 }, "brief-handle");
                 closer.start();
-                assertEquals("clean", unmountStatus(w, handle));
+                WorkerProcess.Response unmount = w.call("unmount", f("handle", handle));
+                mounted = !Boolean.FALSE.equals(unmount.result().get("mounted"));
+                assertTrue(unmount.ok(), () -> unmount.code() + " " + unmount.message());
+                assertEquals("clean", unmount.result().get("status"), w::stderr);
                 closer.join();
                 mounted = false;
                 assertGone(mountPoint);
@@ -296,6 +327,192 @@ class MountIT {
         }
     }
 
+    /**
+     * A save that can't reach storage (protocol section 4.11): the worker runs with a file size
+     * limit of a few MiB, so cryptofs can't write the ciphertext of a larger file and keeps the
+     * error until the file is forced. The mount's activity and every later unmount report the
+     * failed write, and the unmount is still clean, because the vault itself is consistent. On
+     * Linux the program gets the error from {@code close}. macFUSE's FSKit backend calls the
+     * flush but drops its error (measured with macFUSE 5.5 on macOS 26), so there only the lock
+     * can tell. Windows has no FUSE flush that could report it.
+     */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void aSaveThatCantReachStorageIsCounted() throws Exception {
+        Path vault = tmp.resolve("vault");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        List<String> limited = List.of("/bin/sh", "-c", "ulimit -f 4096 && exec \"$0\" \"$@\"");
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"), limited)) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> caps = (Map<String, Object>) w.call("hello").result().get("capabilities");
+            assertEquals(true, caps.get("failedWrites"));
+            if ("1".equals(System.getenv("LOCKWELL_EXPECT_MOUNT"))) {
+                assertEquals(true, caps.get("mount"), "LOCKWELL_EXPECT_MOUNT=1 but no mount provider was found");
+            } else {
+                assumeTrue(Boolean.TRUE.equals(caps.get("mount")), "no local mount provider is installed here");
+            }
+            assertTrue(w.call("initialize", f("vaultDir", vault.toString(), "password", PASSWORD)).ok());
+            WorkerProcess.Response auth = w.call("authenticate", f("vaultDir", vault.toString(), "password", PASSWORD));
+            assertTrue(auth.ok());
+            String handle = (String) auth.result().get("handle");
+            Path mountPoint = freeMountPoint();
+            WorkerProcess.Response mount = w.call("mount",
+                    f("handle", handle, "mountPoint", mountPoint.toString(), "readOnly", false, "volumeName", "Lockwell IT"));
+            assertTrue(mount.ok(), () -> "mount failed: " + mount.code() + " " + mount.message() + "\n" + w.stderr());
+            boolean mounted = true;
+            try {
+                Files.write(mountPoint.resolve("fits.txt"), bytes(new Random(1), 1000));
+                assertEquals(0L, ((Number) w.call("mountActivity", f("handle", handle)).result().get("failedWrites")).longValue());
+                IOException failure = null;
+                byte[] chunk = bytes(new Random(2), 256 * 1024);
+                OutputStream out = Files.newOutputStream(mountPoint.resolve("too big.bin"));
+                try {
+                    for (int i = 0; i < 48; i++) {
+                        out.write(chunk);
+                    }
+                } catch (IOException e) {
+                    failure = e;
+                } finally {
+                    try {
+                        out.close();
+                    } catch (IOException e) {
+                        failure = failure == null ? e : failure;
+                    }
+                }
+                if (MountProviders.Os.current() == MountProviders.Os.LINUX) {
+                    assertTrue(failure != null, "the program must hear that its save failed");
+                }
+                WorkerProcess.Response activity = w.call("mountActivity", f("handle", handle));
+                assertTrue(activity.ok());
+                assertEquals(1L, ((Number) activity.result().get("failedWrites")).longValue(), activity.result().toString());
+
+                WorkerProcess.Response first = w.call("unmount", f("handle", handle));
+                assertTrue(first.ok(), () -> first.code() + " " + first.message());
+                assertEquals(Map.of("status", "clean", "mounted", false, "failedWrites", 1L), first.result());
+                mounted = false;
+                assertGone(mountPoint);
+                WorkerProcess.Response again = w.call("unmount", f("handle", handle));
+                assertEquals(first.result(), again.result(), "the count stays with the handle");
+            } finally {
+                if (mounted) {
+                    unmountForCleanup(w, handle);
+                    assertGone(mountPoint);
+                }
+            }
+            // The vault is consistent: what fitted is there.
+            WorkerProcess.Response listed = w.call("listTree", f("handle", handle));
+            assertTrue(listed.ok());
+            assertTrue(w.call("close", f("handle", handle)).ok());
+            assertTrue(w.call("shutdown").ok());
+            assertEquals(0, w.waitForExit(60));
+        }
+    }
+
+    /**
+     * Linux: {@code renameat2} with {@code RENAME_EXCHANGE} gets EINVAL and changes nothing. fuse-nio-adapter
+     * alone would replace the target, so {@code mv --exchange a b} destroyed {@code b}.
+     */
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void renameFlagsAreRefusedOnLinux() throws Throwable {
+        Path vault = tmp.resolve("vault");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> caps = (Map<String, Object>) w.call("hello").result().get("capabilities");
+            if ("1".equals(System.getenv("LOCKWELL_EXPECT_MOUNT"))) {
+                assertEquals(true, caps.get("mount"), "LOCKWELL_EXPECT_MOUNT=1 but no mount provider was found");
+            } else {
+                assumeTrue(Boolean.TRUE.equals(caps.get("mount")), "no local mount provider is installed here");
+            }
+            assertTrue(w.call("initialize", f("vaultDir", vault.toString(), "password", PASSWORD)).ok());
+            String handle = (String) w.call("authenticate", f("vaultDir", vault.toString(), "password", PASSWORD)).result().get("handle");
+            Path mountPoint = freeMountPoint();
+            WorkerProcess.Response mount = w.call("mount", f("handle", handle, "mountPoint", mountPoint.toString()));
+            assertTrue(mount.ok(), () -> "mount failed: " + mount.code() + " " + mount.message() + "\n" + w.stderr());
+            try {
+                Path a = mountPoint.resolve("a.txt");
+                Path b = mountPoint.resolve("b.txt");
+                Files.writeString(a, "synthetic a");
+                Files.writeString(b, "synthetic b");
+                int renameExchange = 2;
+                assertEquals(22, renameat2(a, b, renameExchange), "EINVAL");
+                assertEquals("synthetic a", Files.readString(a));
+                assertEquals("synthetic b", Files.readString(b));
+                assertEquals(0, renameat2(a, b, 0), "a plain rename still works");
+                assertEquals("synthetic a", Files.readString(b));
+            } finally {
+                unmountForCleanup(w, handle);
+                assertGone(mountPoint);
+            }
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /**
+     * Linux: a read-only mount is mounted {@code ro}, so the kernel refuses a change with EROFS
+     * before it reaches the worker. The view alone would answer EACCES.
+     */
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void aReadOnlyLinuxMountIsReadOnlyInTheKernel() throws Exception {
+        Path vault = tmp.resolve("vault");
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("kept.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> caps = (Map<String, Object>) w.call("hello").result().get("capabilities");
+            if ("1".equals(System.getenv("LOCKWELL_EXPECT_MOUNT"))) {
+                assertEquals(true, caps.get("mount"), "LOCKWELL_EXPECT_MOUNT=1 but no mount provider was found");
+            } else {
+                assumeTrue(Boolean.TRUE.equals(caps.get("mount")), "no local mount provider is installed here");
+            }
+            assertTrue(w.call("initialize", f("vaultDir", vault.toString(), "password", PASSWORD)).ok());
+            String handle = (String) w.call("authenticate", f("vaultDir", vault.toString(), "password", PASSWORD)).result().get("handle");
+            assertTrue(w.call("importTree", f("handle", handle, "sourceRoot", source.toString())).ok());
+            Path mountPoint = freeMountPoint();
+            WorkerProcess.Response mount = w.call("mount", f("handle", handle, "mountPoint", mountPoint.toString(), "readOnly", true));
+            assertTrue(mount.ok(), () -> "mount failed: " + mount.code() + " " + mount.message() + "\n" + w.stderr());
+            try {
+                assertEquals("synthetic", Files.readString(mountPoint.resolve("kept.txt")));
+                java.nio.file.FileSystemException refused = org.junit.jupiter.api.Assertions.assertThrows(
+                        java.nio.file.FileSystemException.class, () -> Files.writeString(mountPoint.resolve("new.txt"), "x"));
+                assertTrue(String.valueOf(refused.getReason()).contains("Read-only file system"), refused.toString());
+                String options = Files.readAllLines(Path.of("/proc/self/mountinfo")).stream()
+                        .filter(line -> line.contains(" " + mountPoint + " "))
+                        .findFirst().orElseThrow();
+                assertTrue(options.contains(" ro,") || options.contains(" ro "), options);
+            } finally {
+                unmountForCleanup(w, handle);
+                assertGone(mountPoint);
+            }
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /** {@code renameat2(AT_FDCWD, from, AT_FDCWD, to, flags)}: 0, or the errno it failed with. */
+    @SuppressWarnings("restricted")
+    private static int renameat2(Path from, Path to, int flags) throws Throwable {
+        Linker linker = Linker.nativeLinker();
+        StructLayout state = Linker.Option.captureStateLayout();
+        MethodHandle call = linker.downcallHandle(linker.defaultLookup().findOrThrow("renameat2"),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT),
+                Linker.Option.captureCallState("errno"));
+        int atFdCwd = -100;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment captured = arena.allocate(state);
+            int result = (int) call.invokeExact(captured, atFdCwd, arena.allocateFrom(from.toString()), atFdCwd,
+                    arena.allocateFrom(to.toString()), flags);
+            if (result == 0) {
+                return 0;
+            }
+            return (int) state.varHandle(MemoryLayout.PathElement.groupElement("errno")).get(captured, 0L);
+        }
+    }
+
     private static List<String> names(Path dir) throws IOException {
         try (var entries = Files.list(dir)) {
             return entries.map(p -> p.getFileName().toString()).sorted().toList();
@@ -311,7 +528,8 @@ class MountIT {
     /** Retries a graceful unmount for up to 60 seconds. Never forces. */
     private static void unmountForCleanup(WorkerProcess w, String handle) throws Exception {
         for (int attempt = 0; attempt < 20; attempt++) {
-            if ("clean".equals(unmountStatus(w, handle))) {
+            WorkerProcess.Response response = w.call("unmount", f("handle", handle));
+            if (response.ok() && Boolean.FALSE.equals(response.result().get("mounted"))) {
                 return;
             }
         }

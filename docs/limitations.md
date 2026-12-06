@@ -6,11 +6,13 @@ section says which plan section it comes from.
 
 ## 1. Current stage of the project
 
-- Lockwell is an engineering build in progress (WP1 foundations, on Windows). Nothing
-  is released. Don't use it on real data.
-- Mounting is tested only with WinFsp on a local Windows disk. The Windows desktop app and
-  its Explorer verbs exist, but nothing has been tested in Explorer itself. macOS and
-  Linux runs and NAS validation aren't done yet.
+- Lockwell is an engineering build in progress. Nothing is released. Don't use it on real
+  data.
+- The test suite runs on Windows 11, macOS 26 (Apple Silicon) and Ubuntu 24.04. Mounting is
+  tested with WinFsp on a local Windows disk, with macFUSE 5.5 (FSKit) on macOS 26 and with
+  FUSE 3 on Linux (in a container). The Windows Explorer verbs haven't been tested in Explorer
+  itself, and the Nautilus script hasn't been tested in Nautilus itself. NAS validation
+  isn't done yet.
 - The independent recovery route (opening a Lockwell vault with upstream Cryptomator)
   is documented in [recovery-runbook.md](recovery-runbook.md) but hasn't been tested on a
   clean system yet.
@@ -101,8 +103,12 @@ unlocked client. See [threat-model.md](threat-model.md), section 7.
   vault still open with the old password. Upstream Cryptomator may also keep backup key
   files when it opens a vault. After a password leak, move the data into a new protected
   item instead of only changing the password.
-- Lockwell never remembers passwords by default. An optional keychain mode is a later
-  feature (P1) and will be labelled as weakening protection.
+- Lockwell never remembers passwords by default. On a Mac, Touch ID unlock can keep a sealed
+  copy of an item's password, if the user turns it on in Settings and then asks for it per
+  item. Anyone with a fingerprint enrolled on that Mac can then open the item without the
+  password ([ADR-005](adr/ADR-005-password-and-recovery-threat-model.md)). It works only on the
+  Mac that set it up, so items used from other devices still need their password there.
+  Adding or removing a fingerprint ends every seal. Windows Hello and Linux aren't supported.
 - Memory wiping is best effort. The JVM and the OS may keep transient copies of secrets.
 - In the desktop app, the password field's value and the request text built from it are
   JavaScript strings, which can't be wiped. The request goes to the desktop process as
@@ -158,10 +164,12 @@ kept. Arbitrary OS metadata isn't.
 | Cloud placeholders (OneDrive and similar) | Refused |
 | Special files (FIFOs, sockets, devices) | Refused |
 | Hard links | Refused, never silently flattened |
+| A separate drive, disk image or share mounted inside the folder (SMB, sshfs, rclone, a disk image, a Linux bind mount), or a folder that is itself the root of one | Refused before anything changes. When Linux reports mount IDs, a btrfs subvolume that shares its parent's mount is treated as a directory. The encrypted copy keeps ordinary files and directories |
+| Items Lockwell couldn't delete after protecting them: Finder's Locked box (`uchg`) and other macOS flags (`uappnd`, `schg`, `sappnd`, `sunlnk`, `restricted`), Linux immutable or append-only attributes, a folder another account owns that yours can't change, a sticky folder that protects another owner's entries, or delete restrictions in an ACL | **Delete the original** requires the cleanup checks. **Keep the original** requires Lockwell to be able to read the contents and rename the selection. On Windows, the early delete-access check covers directories and explicitly selected files. A restriction on an individual file within a folder can stop cleanup after verification, with the encrypted copy kept |
 | Alternate data streams | Refused, except `Zone.Identifier` (the "downloaded from the internet" mark), which is dropped with a warning |
-| Extended attributes, including macOS resource forks | Refused, except `com.apple.quarantine`, `com.apple.provenance`, `com.apple.lastuseddate#PS`, `com.apple.macl` and `security.selinux`, which are dropped with a warning. `Zone.Identifier` (how macOS shows that stream for a file on an SMB share) and `user.Zone.Identifier` (how Linux tools such as ntfs-3g show it) are the same warning as the Windows stream. The match is exact, so another spelling is refused |
+| Extended attributes, including macOS resource forks | Refused, except metadata that describes a file without being its content. These are dropped with a warning, grouped into 1 line per kind: the "downloaded from the internet" mark (`com.apple.quarantine`), Spotlight metadata (`com.apple.metadata:*`, which holds Finder tags, the address a file was downloaded from, Finder comments and screenshot details), Finder's flags (`com.apple.FinderInfo`: the colour label of older macOS, the hidden extension) and the text encoding an app noted (`com.apple.TextEncoding`). A vault has no place for extended attributes, so these are gone from the unlocked view and after remove protection: Finder tags have to be added again. `com.apple.provenance`, `com.apple.lastuseddate#PS`, `com.apple.macl` and `security.selinux` are dropped without a warning: the OS puts them on almost every file and they hold no user data. `Zone.Identifier` (how macOS shows that stream for a file on an SMB share) and `user.Zone.Identifier` (how Linux tools such as ntfs-3g show it) are the same warning as the Windows stream. On Linux the freedesktop.org descriptive attributes (`user.xdg.*`: the address Chrome downloaded a file from, KDE's tags and comments, the language) are the same kind of warning, and so are POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`), which only give other accounts access. Resource forks (`com.apple.ResourceFork`) and every other attribute are refused. Names match exactly, apart from the `com.apple.metadata:` and `user.xdg.` prefixes. NTFS extended attributes (EAs) on Windows are refused too, except the ones Windows keeps for itself (`$KERNEL.*`, `$CI.*`) and the Linux owner and mode WSL stores (`$LXUID`, `$LXGID`, `$LXMOD`, `$LXDEV`), which are dropped without a warning |
 | Read-only files (the Windows attribute, or no write permission on macOS and Linux) | Accepted with a warning for each file. The file comes back writable after restore and shows as writable in the unlocked view |
-| ACLs, owners, Unix permission bits, hidden and other attributes, sparse file layout | Not preserved |
+| ACLs, owners, Unix permission bits, hidden and other attributes, sparse file layout | Not preserved. Linux POSIX ACLs give a warning (see extended attributes). Windows and macOS ACLs are dropped without one |
 | Names invalid on any of Windows, macOS or Linux (`< > : " \| ? *`, control characters, trailing dot or space, `CON`, `NUL`, `COM1` and the other device names, longer than 255 UTF-16 units or 255 UTF-8 bytes) | Refused |
 | 2 names in 1 folder that differ only in case or Unicode normalisation | Refused |
 | Names that aren't valid UTF-8 | Refused |
@@ -188,7 +196,10 @@ kept. Arbitrary OS metadata isn't.
 - Generated temporary names are cut to 240 bytes, so a very long folder name may appear
   shortened while a conversion is in progress.
 - Drive roots, system folders, Lockwell's own mounts and data, and items that are
-  already protected can't be selected.
+  already protected can't be selected. On macOS that includes Desktop, Documents,
+  Downloads and the other folders macOS keeps in the home folder: macOS gives each an
+  access control list entry that stops it from being deleted, so it can't be renamed aside
+  or removed. Protect a folder inside it instead.
 - Nested protection (a protected item inside another) isn't supported in v1.
 - Symbolic links inside a vault made by another tool are treated as unsupported.
 
@@ -209,6 +220,11 @@ kept. Arbitrary OS metadata isn't.
   macOS if streams matter.
 - Lockwell doesn't ask for NAS or Tailscale credentials. The OS's SMB connection and
   the share's permissions decide who can read, replace or delete ciphertext.
+- Lockwell never works across a mount. On macOS and Linux a folder on another device
+  (and on Linux any mount, bind mounts of the same file system included) is refused when
+  an item is protected, and every cleanup Lockwell does (the original after protecting,
+  staging, removed packages) stops before it would enter one. On Windows a volume mounted
+  in a folder is a reparse point, which is refused anyway.
 
 ## 12. 1 device at a time (plan section 7.2)
 
@@ -247,6 +263,22 @@ kept. Arbitrary OS metadata isn't.
   before an unmount finishes, Lockwell reconciles on resume.
 - If the NAS or Tailscale drops during a session, Lockwell never reports writes as
   saved without confirmation. The item may need recovery.
+- A save can fail after the program closed the file, for example on a full disk or a share
+  that went away. On Linux the program gets an error when it closes the file. On macOS
+  (macFUSE's FSKit backend drops that error) and Windows (closing a file there can't report
+  one) the program thinks the save worked. Lockwell counts such files either way. Locking
+  then still works, because the vault is consistent, but it warns that the last changes to
+  some files didn't reach storage (the CLI exits with 4). It says how many files, never which:
+  check the files you changed last. After a lock nobody asked for (inactivity, a lost claim, a
+  shutdown), the desktop app shows that warning, or without it `lockwell sessions` shows it
+  the next time it runs.
+- If an unlocked item's drive goes away without Lockwell (ejected, or its file system stopped
+  responding), or Lockwell can't confirm the final flush, locking ends the session and keeps
+  the claim. Check the item's files, then clear the claim with `lockwell recover-claim`.
+- On macOS and Linux, locking writes out everything cached for the volume that holds the item
+  (1 call, about 0.1 seconds on a Mac's internal disk), so new folders and renames survive a
+  power cut right after the lock. On Windows a lock forces each changed file, but not the
+  folder changes.
 
 ## 14. Platforms and integration (plan sections 9, 14.2)
 
@@ -254,12 +286,72 @@ kept. Arbitrary OS metadata isn't.
   CPU types, and Linux distributions are supported only after they're tested.
 - Linux: the first target is GNOME and Nautilus on 1 Ubuntu LTS release. Dolphin, Thunar,
   Nemo and others need their own extensions. Other file managers get a fallback.
-- macOS Finder menus only work in folders registered with the Finder Sync extension. A
-  Quick Action or drag-and-drop fallback is planned.
+- macOS Finder menus come from a Finder Sync extension, turned on by `lockwell
+  register-shell` ([packaging/macos/README.md](../packaging/macos/README.md)). It monitors
+  every local folder, so its entries appear everywhere, but only while it's turned on in
+  System Settings. There's no Quick Action fallback for when it's off: lock items from the
+  app's **Lock folder** and **Lock file** buttons then. The extension shows no badges.
+- `lockwell://` URLs reach the macOS app from any program, and from web pages after the
+  browser asks. They can only open Lockwell's dialogs, or lock an item now (threat model T23).
+  An unlock dialog such a URL opened doesn't ask for Touch ID until the user clicks
+  **Unlock with Touch ID**.
+- The app's **Protected items** list forgets an item only while you open the list, and only
+  when the item's folder answers without its launcher (the launcher was renamed, moved or
+  deleted). An item on a share that's offline or doesn't answer, or in a folder that's empty
+  or can't be read, stays in the list. The list waits at most 3 seconds for folders to
+  answer. Lockwell never reads those folders in the background, so on a Mac a request for
+  access to a removable volume or a protected folder (Desktop, Documents) only comes while
+  you open the list.
+- Windows: a launcher given by its 8.3 short name (`PERSON~1.LWF`, as some programs pass
+  paths) is opened under its long name, so it has 1 entry in the list, 1 dialog per action
+  and 1 wait after wrong passwords. When the long name can't be read (a share that doesn't
+  let your account list a folder on the way), the short name is used as it was given.
+- Linux: `lockwell register-shell` adds a Nautilus script (right-click, **Scripts**, **Lock
+  with Lockwell**), not an entry in the main menu. The desktop app needs WebKitGTK 4.1.
+  Without `XDG_RUNTIME_DIR` (no desktop login session) Lockwell refuses to start.
+- macOS and Linux: the controller's socket path must fit in 103 bytes. The default
+  location (`~/Library/Application Support/Lockwell/run` on macOS, `$XDG_RUNTIME_DIR` on
+  Linux) fits for any usual home folder. A long `LOCKWELL_HOME` may not, and then Lockwell
+  stops with `PATH_UNSAFE` ("the runtime folder path is too long for a local socket").
+- macOS: everything under `/private` is a system location and can't be protected. That
+  includes `/tmp`, `/var` and the per-user temp folders, which are links into it. Keep
+  items to protect in your home folder or on another volume.
 - Multi-selection in the context menu is disabled at first.
-- Mounting needs a driver: WinFsp on Windows, macFUSE or FUSE-T on macOS, FUSE (libfuse3)
-  on Linux. On macOS this may need a system extension approval or a restart. Without it,
-  Lockwell shows a dependency error and never falls back to extracting plaintext.
+- Mounting needs a driver: WinFsp on Windows, macFUSE 5 on macOS (FUSE-T only behind an
+  opt-in that's off), FUSE (libfuse3) on Linux. Before macOS 15.4 Lockwell mounts through
+  macFUSE's kernel extension, the same way as through FSKit, but that path isn't tested yet. On macOS 15.4 and later Lockwell mounts
+  through macFUSE's FSKit backend, which the user turns on once in System Settings (File
+  System Extensions). It never uses the kernel extension there, which would need lowered
+  security. The desktop app offers to install macFUSE and walks the user through turning it on
+  ([packaging/macos/README.md](../packaging/macos/README.md)). The CLI only says it's missing.
+  Without a driver, Lockwell shows a dependency error and never falls back to extracting
+  plaintext.
+- In an unlocked item on macOS, `._*` (AppleDouble) and `.DS_Store` files are hidden and
+  can't be created, and extended attributes (Finder tags among them) can't be set: a vault
+  keeps neither ([packaging/macos/README.md](../packaging/macos/README.md)). Items protected
+  with such files in them keep them, but they don't show while unlocked. They come back with
+  remove protection. On exFAT, FAT and SMB shares without stream support, macOS also writes
+  `._` files next to the encrypted files in the item's storage. They aren't part of the vault
+  and Lockwell ignores them.
+- On Linux, a rename with flags (`renameat2` with `RENAME_EXCHANGE` or `RENAME_NOREPLACE`,
+  for example `mv --exchange`) fails with "Invalid argument" in an unlocked item. Programs
+  that use them fall back to a plain rename or to their own check.
+- macOS unlocked views are mounted with `noowners`, so permissions don't separate accounts
+  there. The private folders above the mount do: Lockwell gives them mode 0700 and removes
+  any access control list from them, because an inherited "allow" entry (from a folder above
+  `LOCKWELL_HOME`, for example) would override that mode. Not yet tested with a second
+  account.
+- Lockwell's private folders must belong to the signed-in user on every platform. If
+  another account made one first (possible when `LOCKWELL_HOME` points at a shared disk),
+  Lockwell refuses to use it (`PATH_UNSAFE`), because the owner of a folder can always give
+  itself access again. On Windows a folder owned by SYSTEM or the Administrators group is
+  accepted: they can change any folder anyway.
+- If the engine worker stops (a crash or a killed process) while an item is unlocked, its
+  FUSE mount on macOS and Linux stays behind, dead. Locking the item then detaches that
+  mount (`fusermount3 -u -z` or `umount`), ends the session and keeps the claim, as on
+  Windows, where the drive ends with the worker. A worker that stops while an item is being
+  unlocked is handled the same way. Changes still being saved when it stopped may be lost.
+  Clear the claim with `lockwell recover-claim` to open the item again.
 - Lockwell doesn't run as administrator: started from a window with administrator rights
   (or as root on macOS and Linux), it stops with a message. Run it as the normal signed-in
   user. Its controller also refuses requests from programs with fewer rights than itself.
@@ -273,7 +365,7 @@ kept. Arbitrary OS metadata isn't.
   Lock the other item, then clear the claim with `lockwell recover-claim`
   ([recovery-runbook.md](recovery-runbook.md) section 8). Unlock 1 item at a time when
   more than 1 controller runs.
-- On WinFsp drives, fuse-nio-adapter 7.0.1 (the mount layer the engine uses) reports file
+- On WinFsp drives, fuse-nio-adapter 7.1.0 (the mount layer the engine uses) reports file
   index 0 for every file. Java programs compare that index to tell files apart, so
   `Files.isSameFile` gives wrong answers there, and `Files.move` with `REPLACE_EXISTING`
   takes the temporary file and the target for the same file and returns without moving
@@ -291,11 +383,36 @@ kept. Arbitrary OS metadata isn't.
   before they sync can conflict. A read-only unlock can't conflict. The setting **Items in
   sync folders** can instead ask at each unlock (starting on the item's last choice,
   read-only the first time) or allow editing with a warning. Locking such an item shows a
-  warning too. Lockwell knows the common services by the folders and marker files they
-  keep. One it doesn't know is treated like any other folder.
+  warning too. Lockwell knows the common services by the folders, settings and marker files
+  they keep:
+  - Windows: every sync root registered with the system's Cloud Files API (each OneDrive
+    account, the SharePoint and Teams libraries synced through it, iCloud for Windows,
+    Dropbox, Box, Nextcloud), the OneDrive folders in `%OneDrive%` and its relatives,
+    Google Drive's drive (labelled `Google Drive`, `G:` by default, with `My Drive` and
+    `Shared drives`) and its mirrored `My Drive` folder in the profile. Paths compare in
+    their long, canonical form, so short (8.3) names and `\\?\` paths are found too.
+  - macOS: iCloud Drive, the services in `~/Library/CloudStorage` (Google Drive, OneDrive,
+    Dropbox and other File Provider services), and `~/Desktop` and `~/Documents` while
+    iCloud's **Desktop & Documents Folders** is on (Finder's setting for it, or iCloud
+    Drive's link to the folder). After it's turned off, the folders that stay in iCloud
+    Drive count, the new ones in the home folder don't.
+  - Everywhere: the marker files of Dropbox, Syncthing, Resilio Sync, Nextcloud, ownCloud
+    and a mirrored Google Drive.
+
+  One it doesn't know is treated like any other folder. A read-only unlock doesn't
+  change the item's files, with 1 exception: when it lists a folder that holds a conflict copy
+  a sync service made of an encrypted file (`<name> (1).c9r`, for example), the encryption
+  library (cryptofs 2.8.0) tidies it up on the share. It renames the copy so it shows as a
+  file of its own, moves it to the original's name when the original is missing, or deletes
+  it when it duplicates a folder or link record. The sync service then copies that change to
+  the other devices. cryptofs has no switch for this: its read-only mode doesn't
+  cover it, and it could only be chosen before the password is checked anyway.
 - A password reminder isn't encrypted: anyone who can see the item's folder can read it.
-  Lockwell refuses a reminder that holds the password, but can't tell whether one gives
-  too much away.
+  Lockwell refuses a reminder that holds the password, and during a password change one
+  that holds the current password, which still opens older backups. It can't tell whether
+  a reminder gives too much away. Anyone who can write to the item's folder can also
+  replace the reminder, so it's only a hint. Lockwell shows it only if it has no control,
+  invisible or direction-changing characters, the same rules as for device names.
 
 ## 15. Protected files (plan section 10)
 

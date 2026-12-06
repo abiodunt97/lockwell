@@ -46,7 +46,7 @@ pub fn lockwell_mounts(skip: &[PathBuf]) -> Vec<PathBuf> {
 /// volume has Lockwell's label and a FUSE file system, answered within [`ANSWER_WAIT`]. So a
 /// drive that took the letter after an item's drive went away (a USB stick, a network
 /// drive) is never opened as the item. Other platforms mount in private folders, where an
-/// existing folder is enough.
+/// existing folder that answers within [`ANSWER_WAIT`] is enough.
 pub fn is_lockwell_drive(mount_point: &Path) -> bool {
     platform::is_lockwell_drive(mount_point)
 }
@@ -193,8 +193,12 @@ mod platform {
 
     use super::answered;
 
+    /// The mount point is still a folder. The worker answers for a mounted one, so the
+    /// answer is waited for at most [`super::ANSWER_WAIT`], as on Windows: a worker that
+    /// stopped answering makes the drive unusable.
     pub(super) fn is_lockwell_drive(mount_point: &std::path::Path) -> bool {
-        std::fs::metadata(mount_point).is_ok_and(|meta| meta.is_dir())
+        let is_dir = |path: PathBuf| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+        answered(mount_point.to_path_buf(), is_dir).unwrap_or(false)
     }
 
     pub(super) fn scan(skip: &[PathBuf]) -> Vec<PathBuf> {

@@ -36,8 +36,8 @@ use lockwell_engine_api::protocol::{
 };
 use lockwell_engine_api::{
     ClientState, ClientTimings, CloseReport, FILE_CONTENT_DIR, ITEM_METADATA_PATH, MASTERKEY_FILE, MountTarget,
-    ProtocolClient, TreeEntry, TreeEntryKind, TreeSummary, VAULT_CONFIG_FILE, VaultEngine, VaultHandle, WorkerConfig,
-    WorkerEngine, rewrap_backup_name, rewrap_staged_name,
+    ProtocolClient, TreeEntry, TreeEntryKind, TreeSummary, UnmountOutcome, VAULT_CONFIG_FILE, VaultEngine, VaultHandle,
+    WorkerConfig, WorkerEngine, rewrap_backup_name, rewrap_staged_name,
 };
 use sha2::{Digest, Sha256};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
@@ -331,6 +331,16 @@ fn export(engine: &mut dyn VaultEngine, h: &VaultHandle, dest: &Path) -> LwResul
     engine.export_tree(h, dest, &mut |_| {}, &mut NoProgress, &CancelToken::new())
 }
 
+/// True when `dir` holds 2 entries. APFS treats 2 names that differ only in Unicode form as
+/// 1 name, so writing both leaves 1 file and there's no collision to refuse.
+fn holds_both_forms(dir: &Path) -> bool {
+    let both = fs::read_dir(dir).unwrap().count() == 2;
+    if !both {
+        println!("SKIPPED Unicode collision part: this file system stores both forms as 1 name");
+    }
+    both
+}
+
 /// The error code of a call that must fail.
 fn code<T>(result: LwResult<T>) -> ErrorCode {
     match result {
@@ -425,7 +435,11 @@ fn conformance(engine: &mut dyn VaultEngine, root: &Path) {
     fs::create_dir(&clash).unwrap();
     fs::write(clash.join("caf\u{e9}.txt"), b"nfc").unwrap();
     fs::write(clash.join("cafe\u{301}.txt"), b"nfd").unwrap();
-    for (name, bad_source) in [("v-link", &with_link), ("v-clash", &clash)] {
+    let mut bad_sources = vec![("v-link", &with_link)];
+    if holds_both_forms(&clash) {
+        bad_sources.push(("v-clash", &clash));
+    }
+    for (name, bad_source) in bad_sources {
         let v = root.join(name);
         engine.initialize(&v, &a).unwrap();
         let h = engine.authenticate(&v, &a).unwrap();
@@ -713,11 +727,13 @@ fn links_in_the_source_are_refused() {
     fs::create_dir(&clash).unwrap();
     fs::write(clash.join("caf\u{e9}.txt"), b"nfc").unwrap();
     fs::write(clash.join("cafe\u{301}.txt"), b"nfd").unwrap();
-    let vault3 = r.path("vault3");
-    engine.initialize(&vault3, &password).unwrap();
-    let h = engine.authenticate(&vault3, &password).unwrap();
-    assert_eq!(import(&mut engine, &h, &clash).0.unwrap_err().code, ErrorCode::PathUnsafe);
-    engine.close(h).unwrap();
+    if holds_both_forms(&clash) {
+        let vault3 = r.path("vault3");
+        engine.initialize(&vault3, &password).unwrap();
+        let h = engine.authenticate(&vault3, &password).unwrap();
+        assert_eq!(import(&mut engine, &h, &clash).0.unwrap_err().code, ErrorCode::PathUnsafe);
+        engine.close(h).unwrap();
+    }
     Box::new(engine).shutdown().unwrap();
 }
 
@@ -1293,6 +1309,8 @@ fn mount_reads_writes_and_refuses_unmount_while_a_file_is_open() {
         // a virus scanner may be reading it), so open handles may still be counted.
         let activity = engine.mount_activity(&h).unwrap();
         assert!(activity.idle < Duration::from_secs(10), "{activity:?}");
+        assert_eq!(activity.failed_writes, 0, "every save reached storage");
+        assert!(engine.info().capabilities.failed_writes);
         {
             let _held = fs::File::open(mount_point.join("first.txt")).unwrap();
             let activity = engine.mount_activity(&h).unwrap();
@@ -1322,7 +1340,10 @@ fn mount_reads_writes_and_refuses_unmount_while_a_file_is_open() {
         assert_eq!(engine.unmount(&h).unwrap(), CloseReport::OpenHandles);
         drop(reader);
 
-        assert_eq!(engine.unmount(&h).unwrap(), CloseReport::Clean);
+        assert_eq!(
+            engine.unmount_outcome(&h).unwrap(),
+            UnmountOutcome { report: CloseReport::Clean, mounted: Some(false), failed_writes: 0 }
+        );
         assert!(!engine.mount_possibly_active());
         assert_mount_gone(&mount_point);
     }));
