@@ -213,7 +213,7 @@ jobs:
           LOCKWELL_REQUIRE_WORKER: "1"
           LOCKWELL_EXPECT_MOUNT: ${{ steps.mount.outputs.expect }}
           LOCKWELL_EXPECT_STORAGE_MOUNT: ${{ runner.os == 'Linux' && '1' || steps.mount.outputs.expect }}
-        run: cargo test --workspace --all-features --locked
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
       - name: Test the fixture generator
         run: |

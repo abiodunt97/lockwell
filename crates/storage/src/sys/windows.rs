@@ -1150,12 +1150,15 @@ mod tests {
     /// itself, which cleanup gets past.
     #[test]
     fn delete_permission_comes_from_the_cleanup_open() {
+        // Use the well-known Everyone SID on the disposable fixture. The runner's
+        // environment variables don't identify the access token doing the open.
+        const EVERYONE: &str = "*S-1-1-0";
         /// Takes back the deny entries, also when the test fails, so the folder can go.
-        struct Undeny(Vec<(PathBuf, String)>);
+        struct Undeny([PathBuf; 2]);
         impl Drop for Undeny {
             fn drop(&mut self) {
-                for (path, account) in &self.0 {
-                    let _ = std::process::Command::new("icacls.exe").arg(path).args(["/remove:d", account]).output();
+                for path in &self.0 {
+                    let _ = std::process::Command::new("icacls.exe").arg(path).args(["/remove:d", EVERYONE]).output();
                 }
             }
         }
@@ -1171,24 +1174,21 @@ mod tests {
         assert_eq!(lstat_for_scan(&readonly, true).unwrap().1.denied, None);
         assert_eq!(lstat_for_scan(&denied, true).unwrap().1.denied, None);
 
-        let (Ok(domain), Ok(user)) = (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) else {
-            println!("SKIPPED: no USERDOMAIN or USERNAME");
-            return;
-        };
-        let account = format!("{domain}\\{user}");
-        let _undeny = Undeny(vec![(denied.clone(), account.clone()), (folder.clone(), account.clone())]);
+        let _undeny = Undeny([denied.clone(), folder.clone()]);
         let deny = |path: &Path, right: &str| {
-            std::process::Command::new("icacls.exe").arg(path).args(["/deny", &format!("{account}:({right})")]).output()
+            std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(["/deny", &format!("{EVERYONE}:({right})")])
+                .output()
         };
-        let (on_file, on_folder) = (deny(&denied, "D"), deny(&folder, "DC"));
+        let (on_file, on_folder) = (deny(&denied, "DE"), deny(&folder, "DC"));
         if ![&on_file, &on_folder].iter().all(|out| matches!(out, Ok(o) if o.status.success())) {
             println!("SKIPPED: can't add deny entries here ({on_file:?} {on_folder:?})");
             return;
         }
-        assert!(
-            open_handle(&denied, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS).is_err(),
-            "the test needs a denial"
-        );
+        let error = open_handle(&denied, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS)
+            .expect_err("the fixture must refuse delete access");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         let (info, facts) = lstat_for_scan(&denied, true).unwrap();
         assert_eq!(info.entry_type, EntryType::File, "the entry is still read");
         assert_eq!(facts.denied, Some(DeleteBlocker::DeleteDenied));
