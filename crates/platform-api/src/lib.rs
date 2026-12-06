@@ -29,7 +29,7 @@ pub mod registry;
 pub mod session;
 pub mod storage;
 pub mod sync;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub mod xdg;
 
 #[cfg(all(test, windows))]
