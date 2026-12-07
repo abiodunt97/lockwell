@@ -329,13 +329,13 @@ list of items, its settings and its logs in `~/.local/state/lockwell`.
 You need:
 
 - [Git](https://git-scm.com/)
-- [Rust](https://rustup.rs/). The installer also offers the Visual Studio C++ build tools,
-  which you need too. The right Rust version downloads itself the first time you build.
+- [Rust](https://rustup.rs/). On Windows, also install the Visual Studio build tools with
+  **Desktop development with C++**. Rustup uses the Rust version pinned in this repo.
 - [Node.js 22](https://nodejs.org/)
 - [JDK 25](https://adoptium.net/temurin/releases/) (Eclipse Temurin) and
-  [Maven 3.9.9](https://maven.apache.org/download.cgi), to build the encryption worker.
-  The build script looks for the JDK in `%USERPROFILE%\.jdks` first, then in `JAVA_HOME`.
-  Maven must be on your `PATH`.
+  [Maven 3.9.9](https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/), to build the
+  encryption worker. Put Maven on your `PATH`. The build script looks for a JDK 25 under
+  `%USERPROFILE%\.jdks` on Windows or `~/.jdks` on macOS and Linux, then checks `JAVA_HOME`.
 
 On Windows, open PowerShell and run:
 
@@ -365,8 +365,8 @@ The first build can take 10 minutes or more. When it's done, you have the 3 file
 Copy them into your Lockwell folder as shown in
 [step 3 of Install](#3-put-the-files-in-1-folder).
 
-`-SkipTests` skips the worker's own tests to save time. To build and run every test, see
-the [developer guide](docs/developers.md) and [developer setup](docs/dev-setup.md).
+`-SkipTests` skips the worker's own tests to save time. To run the tests, see
+[Test on your computer](#test-on-your-computer).
 
 On macOS and Linux you need the same tools, minus the Visual Studio build tools. On Linux
 you also need the build libraries from [developer setup](docs/dev-setup.md). The build
@@ -384,6 +384,121 @@ cargo build --release --locked -p lockwell-desktop -p lockwell-launcher
 The programs are `target/release/lockwell` and `target/release/lockwell-desktop`, and the
 worker is `engine/cryptomator-worker/target/lockwell-worker.jar`. On a Mac,
 `bash scripts/bundle-macos.sh` does all of this and makes the app.
+
+## Test on your computer
+
+Use a normal user account and disposable files on a local disk. Lockwell deletes the
+original by default after it verifies the encrypted copy. Install the tools in
+[Build from source](#build-from-source) and put Python 3.11 or later on your `PATH`
+as `python` on Windows or `python3` on macOS and Linux. Run the commands from the root
+of your Lockwell checkout.
+
+### Run the tests and build the apps
+
+Use **Git Bash** on Windows or a terminal on macOS and Linux. Run this with your OS's
+mount driver installed.
+
+```bash
+bash scripts/test-and-build.sh --require-mount
+```
+
+This builds and tests the Java worker and the desktop frontend, runs the Rust workspace
+tests with the real worker, tests the fixture generator, and builds the desktop app and
+launcher in `target/debug`. `--require-mount` makes the run fail if the mount tests
+can't run. Leave it off to let the script detect which mount tests your setup supports.
+
+### Windows 11 x64
+
+Install [WinFsp](#1-install-winfsp) to test real unlocks. You can also run the build and
+tests in PowerShell. Use a regular, non-administrator window.
+
+```powershell
+$env:LOCKWELL_EXPECT_MOUNT = '1'
+.\scripts\build-worker.ps1
+. .\scripts\dev-env.ps1 -RequireWorker
+npm.cmd --prefix apps/desktop ci
+npm.cmd --prefix apps/desktop run build
+npm.cmd --prefix apps/desktop test
+cargo test --workspace --all-features --locked --no-fail-fast
+python -B -m unittest discover -s tests/fixtures -v
+cargo build --locked -p lockwell-launcher -p lockwell-desktop
+```
+
+In PowerShell, load the worker paths and run a quick end-to-end test with synthetic
+folders and files. It checks wrong passwords, mounting, editing, relocking and restoring.
+
+```powershell
+. .\scripts\dev-env.ps1 -RequireWorker
+.\tests\e2e\run_e2e.ps1 -Only a,c,p1,p2
+```
+
+Run `.\tests\e2e\run_e2e.ps1` for the full CLI suite, including crash recovery. Allow
+about 22 minutes. The script writes a report to `tests/e2e/RESULTS.md`. See the
+[end-to-end test guide](tests/e2e/README.md).
+
+To try the desktop app, run this in the same PowerShell window.
+
+```powershell
+$testRoot = Join-Path $env:TEMP ("lockwell-test-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path "$testRoot\Sample" -Force | Out-Null
+Set-Content -LiteralPath "$testRoot\Sample\sample.txt" -Value 'Lockwell test'
+$env:LOCKWELL_HOME = "$testRoot\profile"
+Write-Host "Sample folder: $testRoot\Sample"
+.\target\debug\lockwell.exe doctor
+.\target\debug\lockwell-desktop.exe
+```
+
+`doctor` should list **WinFsp**. To test File Explorer after
+[registering Lockwell](#4-add-lockwell-to-file-explorer), look for **Lock folder…** and
+**Lock file…** under **Show more options** and double-click the locked item to unlock it.
+
+### macOS
+
+Install the Xcode command line tools (`xcode-select --install`) and
+[macFUSE](#install-on-macos). On macOS 26, enable macFUSE under **System Settings** >
+**General** > **Login Items & Extensions** > **File System Extensions** before running
+the mount tests. `doctor` should list **macFUSE**. To test Finder, use the app bundle and
+registration steps in [Install on macOS](#install-on-macos).
+
+### Linux
+
+On Ubuntu 24.04, install the desktop build libraries and FUSE 3.
+
+```bash
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+  librsvg2-dev libsoup-3.0-dev fuse3
+```
+
+Run as your own user with access to `/dev/fuse`. The storage tests also need permission
+to mount in a user namespace. If your system blocks that, run
+`LOCKWELL_EXPECT_STORAGE_MOUNT=0 bash scripts/test-and-build.sh --require-mount` to
+require vault mounts and let the separate storage mount tests skip when unavailable.
+See [developer setup](docs/dev-setup.md#7-mount-drivers) for container setup.
+`doctor` should list **FUSE**. To try the file manager menu, follow
+[Install on Linux](#install-on-linux) and look under **Scripts** in GNOME Files.
+
+### Try the desktop build on macOS or Linux
+
+After running the test-and-build script, load the worker paths and launch the app from
+the same terminal. The short temporary path also gives the controller room for its
+socket on macOS.
+
+```bash
+. scripts/dev-env.sh
+test_root=$(mktemp -d /tmp/lockwell-test.XXXXXX)
+mkdir "$test_root/Sample"
+printf 'Lockwell test\n' > "$test_root/Sample/sample.txt"
+export LOCKWELL_HOME="$test_root/profile"
+printf 'Sample folder: %s\n' "$test_root/Sample"
+target/debug/lockwell doctor
+target/debug/lockwell-desktop
+```
+
+On any OS, select **Lock folder** in the app and choose the sample folder. Try a wrong
+password and check that no unlocked view opens. Then use the right password, edit
+`sample.txt`, close it and click **Lock now**. Check that the unlocked view goes away
+and that the edit survives unlocking again. Use **Remove protection** and check the
+restored file. Repeat with **Lock file** on a disposable file to test `.lwfile` items.
 
 ## What works today
 
