@@ -53,6 +53,11 @@ final class Protocol {
     }
 
     void error(long id, ErrorCode code, String message) {
+        error(id, code, message, null);
+    }
+
+    /** An error that names the entry it's about with {@code path} (protocol section 2), unless that's null. */
+    void error(long id, ErrorCode code, String message, String path) {
         writeLine(g -> {
             g.writeNumberField("v", VERSION);
             g.writeNumberField("id", id);
@@ -60,6 +65,9 @@ final class Protocol {
             g.writeObjectFieldStart("error");
             g.writeStringField("code", code.name());
             g.writeStringField("message", message);
+            if (path != null) {
+                g.writeStringField("path", path);
+            }
             g.writeEndObject();
         });
     }

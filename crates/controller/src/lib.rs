@@ -3,12 +3,15 @@
 pub mod backend;
 pub mod catalogue;
 pub mod client;
+mod clocks;
 pub mod framing;
+pub mod hardening;
 mod local;
 pub mod logging;
 pub mod mounts;
 pub mod protocol;
 pub mod server;
+pub mod termination;
 pub mod transport;
 
 pub use local::LocalBackend;

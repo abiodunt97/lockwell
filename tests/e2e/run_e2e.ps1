@@ -437,14 +437,14 @@ function Get-Pending($Ctx) {
     $items = @()
     foreach ($line in ($run.Out -split "`r?`n")) {
         if (-not $line.Trim()) { continue }
-        if ($line -notmatch '^([0-9a-f-]{36})  (.+?)( \(may require the vault password\))?$') {
+        # "<id>  Protecting the folder X was interrupted (phase copying)", then the password note.
+        if ($line -notmatch '^([0-9a-f-]{36})  (.+?) \(phase (\S+)\)( \(may require the vault password\))?$') {
             throw "unexpected pending line: $line"
         }
         $id = $Matches[1]
         $description = $Matches[2]
-        $needsPassword = [bool]$Matches[3]
-        $phase = ''
-        if ($description -match 'stopped at phase (\S+)$') { $phase = $Matches[1] }
+        $phase = $Matches[3]
+        $needsPassword = [bool]$Matches[4]
         $items += [pscustomobject]@{ Id = $id; Description = $description; NeedsPassword = $needsPassword; Phase = $phase }
     }
     return , $items
@@ -718,6 +718,25 @@ function Assert-ClaimHeld($Ctx, [string]$Phrase = 'for an unlock session') {
     Assert-That ($run.Out -match [regex]::Escape("claimed $Phrase")) "inspect shows a claim $Phrase`: $($run.Out.Trim())"
 }
 
+# What the claim of a device that stopped long ago looks like: its record and heartbeat say
+# an hour ago, and so do their file times and their folder's (the share's clock). The guided
+# recovery refuses a claim written in the last 3 minutes.
+function Set-ClaimWrittenLongAgo($Ctx) {
+    $descriptor = Get-Descriptor $Ctx
+    $claim = Join-Path $Ctx.DataRoot "$($descriptor.packageId)\coordination\claim"
+    $past = (Get-Date).ToUniversalTime().AddHours(-1)
+    foreach ($pair in @(@('claim.json', 'createdAtUnix'), @('heartbeat.json', 'updatedAtUnix'))) {
+        $file = Join-Path $claim $pair[0]
+        if (Test-Path -LiteralPath $file) {
+            $record = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+            $record.($pair[1]) = [int64]$record.($pair[1]) - 3600
+            [System.IO.File]::WriteAllText($file, ($record | ConvertTo-Json -Compress), $Utf8)
+            [System.IO.File]::SetLastWriteTimeUtc($file, $past)
+        }
+    }
+    [System.IO.Directory]::SetLastWriteTimeUtc($claim, $past)
+}
+
 function Assert-NoSessions($Ctx) {
     $run = Invoke-Fl $Ctx @('sessions')
     Assert-Success $run
@@ -896,7 +915,7 @@ function Invoke-RunbookRecovery {
     $id = $Pending.Id
     $how = ''
     $run = $null
-    if ($Pending.Description -like 'Folder conversion stopped*' -or $Pending.Description -like 'File conversion stopped*') {
+    if ($Pending.Description -like 'Protecting *') {
         if ($Pending.NeedsPassword) {
             $how = "runbook 4: recover --with-password"
             $run = Invoke-Fl $Ctx @('recover', $id, '--with-password', '--password-stdin') @($Current)
@@ -904,7 +923,7 @@ function Invoke-RunbookRecovery {
             $how = "runbook 4: recover"
             $run = Invoke-Fl $Ctx @('recover', $id)
         }
-    } elseif ($Pending.Description -like 'Restore stopped*') {
+    } elseif ($Pending.Description -like 'Removing protection *') {
         $holdsAll = $false
         if ($DeletionWanted -and $Restored -and (Test-Path -LiteralPath $Restored)) {
             if ($Ctx.Launcher -like '*.lwfile') {
@@ -924,7 +943,7 @@ function Invoke-RunbookRecovery {
             $how = "runbook 5: recover"
             $run = Invoke-Fl $Ctx @('recover', $id)
         }
-    } elseif ($Pending.Description -like 'Password change stopped*') {
+    } elseif ($Pending.Description -like 'Changing the password *') {
         switch ($Pending.Phase) {
             { $_ -in 'validated', 'claimed' } {
                 $how = "runbook 6: recover"
@@ -1574,26 +1593,21 @@ function Invoke-AllScenarios {
         $retired = @(Get-ChildItem -LiteralPath $ctx.FixtureDir -Force -Directory | Where-Object Name -like "$($ctx.ItemName).lockwell-retired-*")
         Assert-That ($retired.Count -eq 1) 'the retired copy exists'
         $file = Join-Path $retired[0].FullName 'README-SYNTHETIC.txt'
-        $bytes = [System.IO.File]::ReadAllBytes($file)
-        $mtime = [System.IO.File]::GetLastWriteTimeUtc($file)
         [System.IO.File]::AppendAllText($file, "synthetic change after the crash`n", $Utf8)
         $pending = Get-SinglePending $ctx 'cleaning'
-        $refused = Invoke-Fl $ctx @('recover', $pending.Id, '--with-password', '--password-stdin') @($PwOne)
-        Assert-LwError $refused 'SOURCE_CHANGED'
+        # A changed original is never deleted, and it doesn't keep the protect from finishing.
+        $run = Invoke-RunbookRecovery $ctx $pending $PwOne
+        Assert-That ($run.Out -match "didn't delete it") "recovery says the changed copy was kept: $(Format-Run $run)"
         Assert-That ([System.IO.File]::ReadAllText($file).EndsWith("synthetic change after the crash`n")) 'the changed retired copy is kept'
         Assert-That (Test-Path -LiteralPath $ctx.Launcher) 'the launcher stays'
-        $still = Get-Pending $ctx
-        Assert-That ($still.Count -eq 1 -and $still[0].Id -eq $pending.Id -and $still[0].Phase -eq 'cleaning') 'the operation is still pending'
-        $again = $still[0]
-        # Undo the change, then the same runbook step finishes the conversion.
-        [System.IO.File]::WriteAllBytes($file, $bytes)
-        [System.IO.File]::SetLastWriteTimeUtc($file, $mtime)
-        Invoke-RunbookRecovery $ctx $again $PwOne | Out-Null
+        Assert-NoPending $ctx
+        # The user checks the kept copy and deletes it: it isn't encrypted.
+        Remove-Item -LiteralPath $retired[0].FullName -Recurse -Force
         Assert-Protected $ctx
         Restore-AndVerify $ctx $PwOne | Out-Null
         Stop-Controller $ctx
         Assert-NoWorkers
-        Add-Note "First recovery: SOURCE_CHANGED, retired copy and package kept, operation still pending. After undoing the change the recovery finished and the restore verified."
+        Add-Note "Recovery finished the protect, kept the changed retired copy and said so. After it was deleted by hand the restore verified."
     }
 
     Invoke-Scenario 'g' 'password isolation: same password gives independent keys, different passwords fail on each other' 'AC-06' {
@@ -1734,7 +1748,7 @@ function Invoke-AllScenarios {
         Assert-Success $run
         $lines = @($run.Out -split "`r?`n" | Where-Object { $_.Trim() })
         Assert-That ($lines.Count -eq 2) "pending lists 2 lines, got: $($lines -join ' / ')"
-        Assert-That ($lines[0] -match '^[0-9a-f-]{36}  Folder conversion stopped at phase copying$') "the readable operation is listed first: $($lines[0])"
+        Assert-That ($lines[0] -match '^[0-9a-f-]{36}  Protecting .+ was interrupted \(phase copying\)$') "the readable operation is listed first: $($lines[0])"
         $expected = 'Unreadable journal record ' + [regex]::Escape($corrupt) + ' \(RECOVERY_REQUIRED\): journal record unreadable'
         Assert-That ($lines[1] -match "^$expected") "the unreadable record is listed with its path and error: $($lines[1])"
         $id = ($lines[0] -split '  ')[0]
@@ -1788,6 +1802,11 @@ function Invoke-AllScenarios {
                 $busy = Invoke-Fl $ctx @('open', $ctx.Launcher, '--no-launch', '--password-stdin') @($PwOne)
                 Assert-LwError $busy 'ITEM_BUSY'
                 Assert-SameDrives $drives 'a busy open mounts nothing'
+                # Written moments ago: the device may still be using it.
+                $recent = Invoke-Fl $ctx @('recover-claim', '--yes', $ctx.Launcher)
+                Assert-LwError $recent 'ITEM_BUSY'
+                Assert-That ($recent.Err -match 'seconds ago') "recover-claim refuses a recent claim: $(Format-Run $recent)"
+                Set-ClaimWrittenLongAgo $ctx
                 $cleared = Invoke-Fl $ctx @('recover-claim', '--yes', $ctx.Launcher)
                 Assert-Success $cleared
                 Assert-That ($cleared.Out -match [regex]::Escape("Cleared the claim on $($ctx.ItemName).")) "recover-claim reports the clear: $(Format-Run $cleared)"
@@ -1835,7 +1854,8 @@ function Invoke-AllScenarios {
                     Assert-That ($ask.Out -match $shown) "recover-claim shows $shown`: $($ask.Out.Trim())"
                 }
                 Assert-ClaimHeld $ctx
-                # Guided recovery with the confirmation.
+                # Guided recovery with the confirmation, once the claim is old.
+                Set-ClaimWrittenLongAgo $ctx
                 $cleared = Invoke-Fl $ctx @('recover-claim', '--yes', $ctx.Launcher)
                 Assert-Success $cleared
                 Assert-That ($cleared.Out -match [regex]::Escape("Cleared the claim on $($ctx.ItemName).")) "recover-claim reports the clear: $(Format-Run $cleared)"
@@ -2217,7 +2237,7 @@ function Invoke-AllScenarios {
                 Add-Note 'open before recovery: RECOVERY_REQUIRED.'
             }
             $pending = Get-SinglePending $ctx $case.Phase
-            Assert-That ($pending.Description -like 'File conversion stopped*') "pending names a file conversion: $($pending.Description)"
+            Assert-That ($pending.Description -like 'Protecting the file *') "pending names a file conversion: $($pending.Description)"
             Invoke-RunbookRecovery $ctx $pending $PwOne | Out-Null
             Assert-NoPending $ctx
             if ($case.End -eq 'unprotected') {

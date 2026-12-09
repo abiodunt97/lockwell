@@ -14,8 +14,10 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeBody, JavaScriptChannelId};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+#[cfg(any(target_os = "macos", windows))]
+use crate::single_instance;
 #[cfg(target_os = "macos")]
-use crate::{macfuse, single_instance, touch_id};
+use crate::{macfuse, touch_id};
 
 /// Header of a `controller` request that names the channel for its progress events. The
 /// request itself is the command as raw JSON bytes (see `request` in `src/main.ts`).
@@ -105,6 +107,14 @@ impl Route {
         };
         format!("{action}:{}", item_key(path))
     }
+
+    /// A dialog for 1 item, whose page shows what's true at the time it runs (Lock now finds
+    /// the item locked, the notice of a lock was dismissed). A repeated request runs it again
+    /// when it's idle ([`Placement::Again`]). The main window and recovery have their own
+    /// Refresh, and keep the tab the user is on.
+    fn runs_again(&self) -> bool {
+        !matches!(self, Self::Manage | Self::Recovery | Self::Invalid)
+    }
 }
 
 /// The same text for every spelling of 1 path, so 1 item never gets 2 prompts for the same
@@ -141,9 +151,18 @@ fn item_key(path: &Path) -> String {
 enum Placement {
     /// A window already shows the same action for the same item. It's focused.
     Existing(String),
+    /// A window already shows the same action for the same item, and no operation of it is
+    /// running. It's focused, and its page runs afresh if it's idle: no field to type in, no
+    /// request or message box waiting ([`AGAIN_SCRIPT`]). So a request never just focuses a
+    /// page that's out of date, and never interrupts one that's in use.
+    Again(String),
     /// A new window with this label.
     New(String),
 }
+
+/// What a window runs when the same request comes again ([`Placement::Again`]). The page
+/// reloads itself only when it's idle (`lockwellAgain` in `src/main.ts`).
+const AGAIN_SCRIPT: &str = "window.lockwellAgain && window.lockwellAgain()";
 
 /// Where a request came from. A `lockwell://` URL can come from any program or web page
 /// (after the browser asks), so a window it opens never starts Touch ID by itself.
@@ -169,13 +188,22 @@ struct Windows {
 
 impl Windows {
     /// Forget windows that are gone (`alive` says which still exist), then find the window
-    /// for `route` or reserve a label for a new one. A request for a window that's already
-    /// there only focuses it, whatever its origin.
+    /// for `route` or reserve a label for a new one. A request for an item's dialog that's
+    /// already there runs its page again unless an operation of it is running
+    /// ([`Placement::Again`]). Once a `lockwell://` URL asked for a window, it counts as
+    /// opened by a URL until it closes, so a page that runs again never asks for Touch ID by
+    /// itself because of a later request (threat model T23).
     fn place(&mut self, route: &Route, origin: Origin, alive: impl Fn(&str) -> bool) -> Placement {
         let Self { by_label, opening, from_url, .. } = self;
         by_label.retain(|label, _| opening.contains(label) || alive(label));
         from_url.retain(|label| by_label.contains_key(label));
         if let Some(label) = self.window_for(route) {
+            if origin == Origin::Url {
+                self.from_url.insert(label.clone());
+            }
+            if route.runs_again() && !self.opening.contains(&label) && !self.busy.contains(&label) {
+                return Placement::Again(label);
+            }
             return Placement::Existing(label);
         }
         self.sequence += 1;
@@ -374,6 +402,14 @@ fn show_from(app: &AppHandle, route: Route, origin: Origin) -> tauri::Result<()>
             if let Some(existing) = app.get_webview_window(&label) {
                 existing.unminimize()?;
                 existing.set_focus()?;
+            }
+            return Ok(());
+        }
+        Placement::Again(label) => {
+            if let Some(existing) = app.get_webview_window(&label) {
+                existing.unminimize()?;
+                existing.set_focus()?;
+                existing.eval(AGAIN_SCRIPT)?;
             }
             return Ok(());
         }
@@ -587,9 +623,11 @@ struct TouchIdState {
     enrolled: bool,
 }
 
-/// Touch ID for the item with `package_id`, or for no item (the settings page).
+/// Touch ID for the item with `package_id` and launcher `path`, or for no item (the settings
+/// page). A seal made before the item's password changed is forgotten here, so the dialog
+/// offers to set Touch ID up again instead.
 #[tauri::command]
-async fn touch_id_state(package_id: Option<String>) -> TouchIdState {
+async fn touch_id_state(package_id: Option<String>, path: Option<PathBuf>) -> TouchIdState {
     #[cfg(target_os = "macos")]
     {
         let Some(helper) = touch_id::Helper::beside_this_program() else { return TouchIdState::default() };
@@ -598,18 +636,29 @@ async fn touch_id_state(package_id: Option<String>) -> TouchIdState {
             Ok(client) => touch_id_setting(&client).await,
             Err(_) => TouchIdSetting::Unknown,
         };
-        let store = AppDirs::resolve().ok().map(|dirs| touch_id::Store::for_dirs(&dirs));
-        let allowed = match &store {
-            Some(store) => follow_touch_id_setting(store, setting),
-            None => setting == TouchIdSetting::On,
+        let Ok(dirs) = AppDirs::resolve() else {
+            return TouchIdState { available, allowed: setting == TouchIdSetting::On, enrolled: false };
         };
+        let store = touch_id::Store::for_dirs(&dirs);
+        let allowed = follow_touch_id_setting(&store, setting);
         let package = package_id.and_then(|id| lockwell_core::PackageId::parse(&id).ok());
-        let enrolled = matches!((&store, &package), (Some(store), Some(package)) if store.enrolled(package));
+        let enrolled = match package {
+            Some(package) if store.enrolled(&package) => {
+                // Reads the key file on the item's share, so not on the async runtime.
+                tauri::async_runtime::spawn_blocking(move || {
+                    let key_file = path.and_then(|path| touch_id::key_file_digest(&path, &package));
+                    store.current(&package, key_file.as_deref())
+                })
+                .await
+                .unwrap_or(false)
+            }
+            _ => false,
+        };
         TouchIdState { available, allowed, enrolled }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = package_id;
+        let _ = (package_id, path);
         TouchIdState::default()
     }
 }
@@ -646,9 +695,13 @@ async fn unlock_with_touch_id(
         let store = touch_id::Store::for_dirs(&AppDirs::resolve()?);
         let package = item.package_id;
         let reason = touch_id_reason(&item.display_name);
-        let recall = tauri::async_runtime::spawn_blocking(move || helper.recall(&store, &package, &reason))
-            .await
-            .map_err(|_| ErrorReply::from(LwError::internal("Touch ID stopped")))??;
+        let launcher = item.launcher;
+        let (recall, key_file) = tauri::async_runtime::spawn_blocking(move || {
+            let key_file = touch_id::key_file_digest(&launcher, &package);
+            helper.recall(&store, &package, &reason, key_file.as_deref()).map(|recall| (recall, key_file))
+        })
+        .await
+        .map_err(|_| ErrorReply::from(LwError::internal("Touch ID stopped")))??;
         let password = match recall {
             Recall::Password(password) => password,
             Recall::Cancelled => return Err(touch_id_error(ErrorCode::Cancelled, "Touch ID was cancelled")),
@@ -661,6 +714,12 @@ async fn unlock_with_touch_id(
                     "Touch ID was reset for this item, because the fingerprints on this Mac changed",
                 ));
             }
+            Recall::Changed => {
+                return Err(touch_id_error(
+                    ErrorCode::AuthFailedOrKeyMetadataInvalid,
+                    "Touch ID was reset for this item, because its password changed",
+                ));
+            }
         };
         let command = Command::OpenProtectedItem(OpenArgs {
             path,
@@ -670,12 +729,24 @@ async fn unlock_with_touch_id(
             launch: true,
         });
         let result = send(&window, command, false, &mut |_| {}).await;
-        if let Err(error) = &result
-            && error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid
-        {
-            // Changed on another device, for example. The seal is no use any more.
-            let _ = touch_id::Store::for_dirs(&AppDirs::resolve()?).forget(&package);
-            return Err(touch_id_error(error.code, "The password Touch ID kept for this item doesn't work any more"));
+        let store = AppDirs::resolve().ok().map(|dirs| touch_id::Store::for_dirs(&dirs));
+        match (&result, store) {
+            (Err(error), store) if error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid => {
+                // Changed on another device, for example. The seal is no use any more.
+                if let Some(store) = store {
+                    let _ = store.forget(&package);
+                }
+                return Err(touch_id_error(
+                    error.code,
+                    "The password Touch ID kept for this item doesn't work any more",
+                ));
+            }
+            // The password opened the item (an item that was unlocked already checks none), so
+            // a seal without a key file digest gets this one.
+            (Ok(Reply::Unlocked { .. }), Some(store)) => {
+                let _ = store.add_key_file(&package, key_file);
+            }
+            _ => {}
         }
         result
     }
@@ -718,14 +789,27 @@ enum TouchIdSetting {
     Unknown,
 }
 
-/// The setting in the controller's answer to `getSettings`.
+/// The setting in the controller's answer to `getSettings`. Settings the controller lost
+/// (its catalogue was made again, or can't be opened: `settings_notice`) don't say what the
+/// user chose, so "off" counts as unknown there: Touch ID isn't used and no seal is
+/// forgotten. "On" is never a default, so with the notice it means the user saved it on
+/// since, and it counts. The notice can stay until the controller restarts.
 #[cfg(any(target_os = "macos", test))]
 fn touch_id_setting_in(answer: &Result<Reply, ErrorReply>) -> TouchIdSetting {
     match answer {
+        Ok(Reply::Settings(view)) if view.settings_notice.is_some() && !view.touch_id_unlock => TouchIdSetting::Unknown,
         Ok(Reply::Settings(view)) if view.touch_id_unlock => TouchIdSetting::On,
         Ok(Reply::Settings(_)) => TouchIdSetting::Off,
         _ => TouchIdSetting::Unknown,
     }
+}
+
+/// Whether the controller's answer to `getSettings` shows a catalogue it didn't lose, so its
+/// list of known items is every item it has seen. Only then may seals of items missing from
+/// that list be forgotten.
+#[cfg(any(target_os = "macos", test))]
+fn catalogue_intact_in(answer: &Result<Reply, ErrorReply>) -> bool {
+    matches!(answer, Ok(Reply::Settings(view)) if view.settings_notice.is_none())
 }
 
 #[cfg(target_os = "macos")]
@@ -757,23 +841,31 @@ enum TouchIdFollowUp {
     None,
     /// Seal this password once the unlock works.
     Remember(lockwell_core::Secret),
-    /// Seal the new password of a sealed item once the change works.
-    Reseal(lockwell_core::PackageId, lockwell_core::Secret),
+    /// Seal the new password of a sealed item (with this launcher) once the change works.
+    Reseal(lockwell_core::PackageId, PathBuf, lockwell_core::Secret),
     /// Forget a sealed item's seal once its package is gone.
     Forget(lockwell_core::PackageId),
     /// Forget every seal once the setting is off.
     ForgetAll,
+    /// Forget the seals of packages missing from a complete list of known items: deleted from
+    /// the CLI or by recovery, or with a launcher that's gone.
+    ForgetUnknown,
 }
 
 #[cfg(target_os = "macos")]
 impl TouchIdFollowUp {
     async fn before(client: &Client, command: &Command, remember: bool) -> Self {
         let store = AppDirs::resolve().ok().map(|dirs| touch_id::Store::for_dirs(&dirs));
-        let sealed_package = |path: PathBuf| async move {
+        // A catalogue that was lost lists no items, though the items still exist. Its
+        // settings say so (`settings_notice`), and then nothing is swept.
+        let sweep = matches!(command, Command::ListKnownItems {})
+            && store.as_ref().is_some_and(touch_id::Store::any)
+            && catalogue_intact_in(&forward(client, Command::GetSettings {}, &mut |_| {}).await);
+        let sealed_item = |path: PathBuf| async move {
             use lockwell_controller::protocol::PathArgs;
             let store = store.as_ref().filter(|store| store.any())?;
             match forward(client, Command::InspectItem(PathArgs { path }), &mut |_| {}).await {
-                Ok(Reply::Item(item)) if store.enrolled(&item.package_id) => Some(item.package_id),
+                Ok(Reply::Item(item)) if store.enrolled(&item.package_id) => Some((item.package_id, item.launcher)),
                 _ => None,
             }
         };
@@ -785,14 +877,15 @@ impl TouchIdFollowUp {
                     Self::None
                 }
             }
-            Command::ChangePassword(args) => match sealed_package(args.path.clone()).await {
-                Some(package) => Self::Reseal(package, args.new.duplicate()),
+            Command::ChangePassword(args) => match sealed_item(args.path.clone()).await {
+                Some((package, launcher)) => Self::Reseal(package, launcher, args.new.duplicate()),
                 None => Self::None,
             },
             Command::RemoveProtection(args) if args.delete_package => {
-                sealed_package(args.path.clone()).await.map_or(Self::None, Self::Forget)
+                sealed_item(args.path.clone()).await.map_or(Self::None, |(package, _)| Self::Forget(package))
             }
             Command::UpdateSettings(update) if update.touch_id_unlock == Some(false) => Self::ForgetAll,
+            Command::ListKnownItems {} if sweep => Self::ForgetUnknown,
             _ => Self::None,
         }
     }
@@ -802,10 +895,14 @@ impl TouchIdFollowUp {
         match (self, result) {
             (Self::Remember(password), Ok(Reply::Unlocked { session })) => {
                 let package = session.package_id;
+                let launcher = session.launcher.clone();
                 let name = session.display_name.clone();
                 let sealed =
                     tauri::async_runtime::spawn_blocking(move || match touch_id::Helper::beside_this_program() {
-                        Some(helper) => helper.remember(&store, &package, &password),
+                        Some(helper) => {
+                            let key_file = touch_id::key_file_digest(&launcher, &package);
+                            helper.remember(&store, &package, &password, key_file)
+                        }
                         None => Err(LwError::new(
                             ErrorCode::DependencyMissing,
                             "Lockwell's Touch ID helper isn't installed",
@@ -831,10 +928,13 @@ impl TouchIdFollowUp {
                     .await;
                 }
             }
-            (Self::Reseal(package, password), Ok(Reply::PasswordChanged(_))) => {
+            (Self::Reseal(package, launcher, password), Ok(Reply::PasswordChanged(_))) => {
                 let resealed = tauri::async_runtime::spawn_blocking(move || {
                     let outcome = match touch_id::Helper::beside_this_program() {
-                        Some(helper) => helper.remember(&store, &package, &password),
+                        Some(helper) => {
+                            let key_file = touch_id::key_file_digest(&launcher, &package);
+                            helper.remember(&store, &package, &password, key_file)
+                        }
                         None => Err(LwError::internal("no Touch ID helper")),
                     };
                     // A seal of the old password is no use: forget it if the new one can't be sealed.
@@ -850,6 +950,10 @@ impl TouchIdFollowUp {
             }
             (Self::ForgetAll, Ok(_)) => {
                 let _ = store.forget_all();
+            }
+            // Only a list that wasn't cut says which packages are known.
+            (Self::ForgetUnknown, Ok(Reply::KnownItems { items, truncated: false })) => {
+                let _ = store.forget_except(&items.iter().map(|item| item.package_id).collect());
             }
             _ => {}
         }
@@ -908,9 +1012,11 @@ fn locked_message(display_name: &str) -> String {
 
 /// After a lock started from this app succeeded: a native modal message box over the window
 /// with 1 OK button. Returns once it's closed. Idle auto-lock has no window, so it never
-/// shows this.
+/// shows this. The window counts as busy meanwhile, so a repeated request doesn't run its
+/// page again under the message box.
 #[tauri::command]
 async fn show_locked(window: WebviewWindow, display_name: String) -> Result<(), ErrorReply> {
+    let _busy = BusyWindow::start(window.app_handle(), window.label()).ok();
     let message = rfd::MessageDialog::new()
         .set_title(LOCKED_TITLE)
         .set_description(locked_message(&display_name))
@@ -1067,7 +1173,7 @@ fn documents_opened(app: &AppHandle, urls: &[tauri::Url]) {
 }
 
 /// The window a later launch asks for, handed over by [`single_instance`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn launch_route(launch: &single_instance::Launch) -> Route {
     match &launch.args {
         Some(args) => Route::from_args(args, &launch.cwd),
@@ -1075,9 +1181,9 @@ fn launch_route(launch: &single_instance::Launch) -> Route {
     }
 }
 
-/// macOS: become the app's first launch, or hand this launch to the running app. `None`
-/// when it was handed over, so this process ends.
-#[cfg(target_os = "macos")]
+/// macOS and Windows: become the app's first launch, or hand this launch to the running app.
+/// `None` when it was handed over, so this process ends.
+#[cfg(any(target_os = "macos", windows))]
 fn single_instance_start() -> Option<Option<lockwell_controller::transport::Listener>> {
     let endpoint = match AppDirs::resolve().and_then(|dirs| single_instance::endpoint(&dirs)) {
         Ok(endpoint) => endpoint,
@@ -1106,8 +1212,8 @@ pub fn run() {
             .show();
         return;
     }
-    // macOS: a later launch hands its request to the first one and ends here.
-    #[cfg(target_os = "macos")]
+    // macOS and Windows: a later launch hands its request to the first one and ends here.
+    #[cfg(any(target_os = "macos", windows))]
     let Some(first_launch) = single_instance_start() else {
         return;
     };
@@ -1115,7 +1221,8 @@ pub fn run() {
         tauri::Builder::default().manage(Mutex::new(Windows::default())).manage(Mutex::new(PasswordDelays::default()));
     #[cfg(target_os = "macos")]
     let builder = builder.manage(Mutex::new(OpenedDocuments::default()));
-    #[cfg(not(target_os = "macos"))]
+    // Linux: the plugin talks over the user's own D-Bus session bus.
+    #[cfg(not(any(target_os = "macos", windows)))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
         let app = app.clone();
         // The route reads the folders on the way (long names), so not on the caller's thread.
@@ -1126,14 +1233,15 @@ pub fn run() {
     }));
     let result = builder
         .setup(move |app| {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if let Some(listener) = first_launch {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(single_instance::serve(listener, move |launch| {
-                    let route = launch_route(&launch);
                     let app = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = show(&app, route);
+                    // The route reads the folders on the way (Windows long names), so not on
+                    // the async runtime.
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = show(&app, launch_route(&launch));
                     });
                 }));
             }
@@ -1420,7 +1528,7 @@ mod tests {
         };
         windows.opened(&lock, true);
         assert_ne!(change, lock);
-        // A repeated request for the same action focuses its window, in any spelling the
+        // A repeated request for the same action reuses its window, in any spelling the
         // platform treats as the same name.
         let respelled = if NAMES_IGNORE_CASE {
             fixture("FINANCE.lwfolder")
@@ -1429,7 +1537,7 @@ mod tests {
         };
         assert_eq!(
             windows.place(&Route::Lock(PathBuf::from(respelled)), Origin::App, alive),
-            Placement::Existing(lock.clone())
+            Placement::Again(lock.clone())
         );
         assert_eq!(windows.window_for(&Route::ChangePassword(item.clone())), Some(change.clone()));
         // A closed window is forgotten, so the next request opens a new one.
@@ -1465,8 +1573,9 @@ mod tests {
         };
         windows.opened(&by_url, true);
         assert_eq!(windows.boot(&by_url), Boot { route: Route::Open(item.clone()), from_url: true });
-        // The same request from Finder only focuses that window, which still waits for a click.
-        assert_eq!(windows.place(&Route::Open(item.clone()), Origin::App, alive), Placement::Existing(by_url.clone()));
+        // The same request from Finder reuses that window, which still waits for a click,
+        // also when its page runs again.
+        assert_eq!(windows.place(&Route::Open(item.clone()), Origin::App, alive), Placement::Again(by_url.clone()));
         assert!(windows.boot(&by_url).from_url);
         let Placement::New(by_app) = windows.place(&Route::Lock(item.clone()), Origin::App, alive) else {
             panic!("a new window")
@@ -1512,6 +1621,63 @@ mod tests {
         );
         assert_eq!(launch_route(&launch(Some(&[]))), Route::Manage);
         assert_eq!(launch_route(&launch(None)), Route::Invalid, "arguments that weren't text");
+    }
+
+    /// Lock now asked for again when the first request found the item locked, the warning
+    /// before an automatic lock after an earlier one ended, a newer lock notice: the
+    /// dialog's page runs again, unless an operation of it is running (then it's only
+    /// focused, and the page itself also waits while the user types or a request is under
+    /// way). The main window and recovery are only focused.
+    #[test]
+    fn a_repeated_request_runs_an_idle_dialog_again_and_never_a_busy_one() {
+        let mut windows = Windows::default();
+        let item = fixtures().join("Finance.lwfolder");
+        let alive = |_: &str| true;
+        for route in [
+            Route::Lock(item.clone()),
+            Route::AutoLock(item.clone()),
+            Route::LockWarning(item.clone()),
+            Route::Open(item.clone()),
+            Route::ChangePassword(item.clone()),
+        ] {
+            let Placement::New(label) = windows.place(&route, Origin::App, alive) else { panic!("{route:?}") };
+            assert_eq!(windows.place(&route, Origin::App, alive), Placement::Existing(label.clone()), "still opening");
+            windows.opened(&label, true);
+            assert_eq!(windows.place(&route, Origin::App, alive), Placement::Again(label.clone()), "{route:?}");
+            assert!(windows.start_busy(&label));
+            assert_eq!(windows.place(&route, Origin::App, alive), Placement::Existing(label.clone()), "busy");
+            windows.end_busy(&label);
+            assert_eq!(windows.place(&route, Origin::App, alive), Placement::Again(label), "{route:?}");
+        }
+        for route in [Route::Manage, Route::Recovery, Route::Invalid] {
+            let Placement::New(label) = windows.place(&route, Origin::App, alive) else { panic!("{route:?}") };
+            windows.opened(&label, true);
+            assert_eq!(windows.place(&route, Origin::App, alive), Placement::Existing(label), "{route:?}");
+        }
+        assert!(AGAIN_SCRIPT.contains("lockwellAgain"));
+        assert!(include_str!("../../src/main.ts").contains("Reflect.set(window, 'lockwellAgain'"));
+    }
+
+    /// Once a `lockwell://` URL asked for a window, its page waits for a click before Touch
+    /// ID or before reopening an unlocked item, however often it runs again.
+    #[test]
+    fn a_window_a_url_asked_for_counts_as_opened_by_a_url_until_it_closes() {
+        let mut windows = Windows::default();
+        let item = fixtures().join("Finance.lwfolder");
+        let alive = |_: &str| true;
+        let Placement::New(label) = windows.place(&Route::Open(item.clone()), Origin::App, alive) else {
+            panic!("a new window")
+        };
+        windows.opened(&label, true);
+        assert!(!windows.boot(&label).from_url);
+        assert_eq!(windows.place(&Route::Open(item.clone()), Origin::Url, alive), Placement::Again(label.clone()));
+        assert!(windows.boot(&label).from_url, "the page runs again as a URL's");
+        assert_eq!(windows.place(&Route::Open(item.clone()), Origin::App, alive), Placement::Again(label.clone()));
+        assert!(windows.boot(&label).from_url, "a later request from Finder doesn't undo that");
+        let Placement::New(again) = windows.place(&Route::Open(item), Origin::App, |other| other != label) else {
+            panic!("the closed window is replaced")
+        };
+        assert!(!windows.boot(&again).from_url);
     }
 
     #[test]
@@ -1580,6 +1746,7 @@ mod tests {
             Command::ListLockNotices {},
             Command::DismissLockNotice(lockwell_controller::protocol::DismissLockNoticeArgs {
                 package_id: lockwell_core::PackageId::new_random(),
+                at_unix: 1_700_000_000,
             }),
             open_with_password(r"C:\Fixtures\Finance.lwfolder"),
             open_with_password(r"C:\Fixtures\Tax return.pdf.lwfile"),
@@ -1634,7 +1801,11 @@ mod tests {
         delays.record(&launcher, &Err(ErrorReply::new(ErrorCode::NetworkUnavailable, "share gone")), start);
         assert_eq!(delays.wait_before(&launcher, start), Duration::from_secs(4));
         // A success resets it.
-        delays.record(&launcher, &Ok(Reply::Locked { session_id: SessionId::new_random(), failed_writes: 0 }), start);
+        delays.record(
+            &launcher,
+            &Ok(Reply::Locked { session_id: SessionId::new_random(), failed_writes: 0, claim_taken_over: false }),
+            start,
+        );
         assert_eq!(delays.wait_before(&launcher, start), Duration::ZERO);
     }
 
@@ -1722,6 +1893,24 @@ mod tests {
         let settings = |on| Ok(Reply::Settings(SettingsView { touch_id_unlock: on, ..SettingsView::default() }));
         assert_eq!(touch_id_setting_in(&settings(true)), TouchIdSetting::On);
         assert_eq!(touch_id_setting_in(&settings(false)), TouchIdSetting::Off);
+        let lost = Ok(Reply::Settings(SettingsView {
+            touch_id_unlock: false,
+            settings_notice: Some("Lockwell's settings were lost".into()),
+            ..SettingsView::default()
+        }));
+        assert_eq!(touch_id_setting_in(&lost), TouchIdSetting::Unknown, "lost settings forget no seal");
+        // Saved on since the loss: the notice can stay until the controller restarts.
+        let saved_on = Ok(Reply::Settings(SettingsView {
+            touch_id_unlock: true,
+            settings_notice: Some("Lockwell's settings were lost".into()),
+            ..SettingsView::default()
+        }));
+        assert_eq!(touch_id_setting_in(&saved_on), TouchIdSetting::On);
+        // But a lost catalogue's item list is never used to forget seals, whatever the setting.
+        assert!(!catalogue_intact_in(&lost));
+        assert!(!catalogue_intact_in(&saved_on));
+        assert!(catalogue_intact_in(&settings(true)));
+        assert!(!catalogue_intact_in(&Err(ErrorReply::new(ErrorCode::ItemBusy, "the controller is busy"))));
         for unknown in [
             Err(ErrorReply::new(ErrorCode::ItemBusy, "the controller is busy")),
             Err(ErrorReply::new(ErrorCode::DependencyMissing, "the Lockwell controller isn't running")),

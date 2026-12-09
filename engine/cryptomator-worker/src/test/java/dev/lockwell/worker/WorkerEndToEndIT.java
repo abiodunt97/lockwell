@@ -90,7 +90,7 @@ class WorkerEndToEndIT {
             @SuppressWarnings("unchecked")
             Map<String, Object> caps = (Map<String, Object>) r.result().get("capabilities");
             for (String cap : List.of("initialize", "authenticate", "importTree", "listTree", "exportTree", "rewrap", "auditVault",
-                    "mountActivity", "failedWrites")) {
+                    "mountActivity", "failedWrites", "readOnlySwitch")) {
                 assertEquals(true, caps.get(cap), cap);
             }
             List<?> providers = (List<?>) caps.get("mountProviders");

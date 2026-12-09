@@ -1,6 +1,7 @@
 # Package format, version 1
 
-Status: draft for WP1. This page describes the on-disk layout that the code in
+Status: draft. Lockwell writes this format on Windows, macOS and Linux. This page
+describes the on-disk layout that the code in
 `crates/core/src/layout.rs`, `crates/core/src/ids.rs`, `crates/core/src/kind.rs` and
 `crates/core/src/secret.rs` defines, plus the engine vault that the worker creates
 ([engine-worker-protocol.md](engine-worker-protocol.md)). The constants below are copied
@@ -39,7 +40,7 @@ computes the payload path from the launcher's parent directory and the package I
       coordination/                          non-secret coordination state
         claim/                               exists only while a claim is held
           claim.json
-          heartbeat.json                     written every 25 to 30 seconds while the item is unlocked
+          heartbeat.json                     written every 30 seconds while the item is unlocked
         txn.json                             exists only while an operation is incomplete
         clock-probe-<32 hex>                 for a moment during a guided claim clear (7)
     .staging-<operationId>/                  package being built, same inner layout
@@ -215,9 +216,12 @@ any file. While it runs, the vault directory can hold these extra files:
 
 `rewrapFinish` deletes both after checking that the live key file accepts the new
 password and rejects the old one, and any such file an earlier interrupted change left.
-`rewrapAbort` deletes the staged file and a backup that equals the live key file. Each key
-file is written to `<name>.lockwell-tmp` first and then renamed, so a stop never leaves a
-partly written key file under its real name. Leftover files after an interruption are covered in
+`rewrapAbort` deletes the staged file and a backup that equals the live key file. Whether a
+change was committed is read from these 2 files compared with the live one
+(`rewrapStatus`). When a replace that isn't crash-safe left no live key file, a copy of the
+backup (or, without a backup, of the staged file) is written in its place before anything
+is deleted. Each key file is written to `<name>.lockwell-tmp` first and then renamed, so a
+stop never leaves a partly written key file under its real name. Leftover files after an interruption are covered in
 [recovery-runbook.md](recovery-runbook.md), section 6.
 
 Each of these files unlocks the whole vault with its password. Treat them as key files.
@@ -274,9 +278,11 @@ next to `vault/` so it moves, and is deleted, with the package.
 ```
 
 - `reminder` is 1 to 200 characters, without whitespace at its ends, and without the
-  characters a device label can't have either: control characters, and invisible or
-  bidirectional formatting characters (zero width characters, direction marks, embeddings,
-  overrides and isolates, the byte order mark). It never holds the password (compared
+  characters a device label can't have either: control characters, line and paragraph
+  separators, every format character (Unicode category Cf: zero width characters, direction
+  marks, embeddings, overrides and isolates, the byte order mark, the Arabic letter mark,
+  the deprecated formatting characters U+206A to U+206F, tag characters and the like), and
+  the Hangul fillers, which show as nothing. It never holds the password (compared
   without case after Unicode NFC normalisation). Lockwell refuses one that does. A
   password change also refuses one that holds the current password, which still opens
   older backups of the item.
@@ -333,10 +339,16 @@ section 7.2).
   disconnected on macOS or Linux, which makes every path under it "not found"), and the
   holder keeps its claim and tries again. Without volume IDs, the folder that holds the
   launcher decides.
-- The guided clear refuses while the claim's heartbeat is less than 3 minutes old. The age
-  is taken by the share's clock: the heartbeat file's modification time is compared with
-  that of a `clock-probe-<32 hex>` file written to `coordination/` just then and removed
-  again. The time inside the heartbeat counts too, compared with the local clock.
+- A client writes `claim/heartbeat.json` as it takes a session claim, and then every 25 to
+  30 seconds.
+- The guided clear refuses while anything in the claim was written less than 3 minutes
+  ago, whatever state the claim is in (a missing or unreadable `claim.json` too). The age is
+  taken by the share's clock: the modification time of each of `claim/`, `claim.json` and
+  `heartbeat.json` is compared, on its own, with that of a `clock-probe-<32 hex>` file
+  written to `coordination/` just then and removed again. One far in the future never hides
+  another that's recent. The times inside `claim.json` and the heartbeat count too, compared
+  with the local clock. A heartbeat that can't be read at all makes it refuse too, until it
+  can.
 
 `claim.json` fields:
 
@@ -437,7 +449,7 @@ belongs to the user once a restore created it.
 
 | Rule | Value |
 | --- | --- |
-| Minimum for a new password | 12 characters (Unicode scalar values) |
+| Minimum for a new password | 12 characters (Unicode scalar values after NFC normalisation) |
 | Maximum | 1024 UTF-8 bytes, as typed |
 | Empty password | Refused |
 | NUL character | Refused |

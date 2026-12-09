@@ -6,6 +6,9 @@
 //!   (`HKCU\Network\<letter>`), or when this process already handed it out and it hasn't
 //!   been released yet.
 //! * macOS and Linux: `<mount_root>/<session-id>`, created as a new private empty directory.
+//!   The mount root is refused when a sync service copies a folder above it (the service
+//!   would upload every unlocked file), and carries a `CACHEDIR.TAG`, so backup tools that
+//!   honour cache tags skip the unlocked views (see [`crate::appdirs`]).
 //!
 //! Another program can still take a free drive letter between allocation and mount. The
 //! engine then reports `MOUNT_FAILED` and the controller allocates again.
@@ -275,6 +278,8 @@ fn allocate_platform(dirs: &AppDirs, session_id: SessionId) -> LwResult<MountTar
         ensure_private_dir(parent)?;
     }
     ensure_private_dir(&dirs.mount_root)?;
+    refuse_synced_mount_root(&dirs.mount_root)?;
+    tag_for_backup_tools(&dirs.mount_root);
     let path = dirs.mount_root.join(session_id.to_canonical());
     std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -291,6 +296,51 @@ fn allocate_platform(dirs: &AppDirs, session_id: SessionId) -> LwResult<MountTar
         return Err(LwError::new(ErrorCode::MountFailed, "new mount directory isn't empty"));
     }
     Ok(MountTargetSpec::Directory { session_id, path })
+}
+
+/// `MOUNT_FAILED` when a sync service copies `root` or a folder above it to other devices
+/// ([`crate::sync::sync_service`]). It would upload the decrypted files of every unlocked
+/// item, and its copies would outlive the lock. On Linux this can only happen with the state
+/// folder fallback in the home folder, or with `LOCKWELL_HOME`. On macOS the root is in
+/// `~/Library/Application Support`, which only a service that syncs the whole home folder
+/// copies.
+#[cfg(unix)]
+fn refuse_synced_mount_root(root: &Path) -> LwResult<()> {
+    match crate::sync::sync_service(root) {
+        None => Ok(()),
+        Some(service) => Err(LwError::new(
+            ErrorCode::MountFailed,
+            format!(
+                "Lockwell opens unlocked items in {}, inside a folder that {service} syncs to other devices. It would \
+                 copy the unlocked files there, so nothing was unlocked. Stop syncing that folder, then try again.",
+                root.display()
+            ),
+        )),
+    }
+}
+
+/// The cache directory tag (<https://bford.info/cachedir/>) for the mount root. borg, restic
+/// and GNU tar skip a tagged folder with `--exclude-caches`.
+#[cfg(unix)]
+pub(crate) const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by Lockwell.\n\
+# Lockwell mounts unlocked items in this folder. Backup tools that honour this tag skip it.\n\
+# For information about cache directory tags, see https://bford.info/cachedir/\n";
+
+/// Put [`CACHEDIR_TAG`] in the mount root once. Best effort: a backup tool that skips the
+/// folder is a bonus, so a failure here doesn't stop an unlock. The root is private, and
+/// `create_new` never follows a link at the name.
+#[cfg(unix)]
+fn tag_for_backup_tools(root: &Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tag = root.join("CACHEDIR.TAG");
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tag)
+        && file.write_all(CACHEDIR_TAG.as_bytes()).is_err()
+    {
+        // A partial tag doesn't count for backup tools. Try again next time.
+        let _ = std::fs::remove_file(&tag);
+    }
 }
 
 fn release_directory(dirs: &AppDirs, session_id: SessionId, path: &Path) -> LwResult<()> {
@@ -500,5 +550,43 @@ mod tests {
         assert_eq!(dirs.allocate_mount_target(sid).unwrap_err().code, ErrorCode::DestinationExists);
         dirs.release_mount_target(&spec).unwrap();
         assert!(!path.exists());
+        // Backup tools that honour cache tags skip the unlocked views.
+        let tag = std::fs::read_to_string(dirs.mount_root.join("CACHEDIR.TAG")).unwrap();
+        assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"), "{tag}");
+        assert_eq!(tag, CACHEDIR_TAG);
+    }
+
+    /// A mount root inside a folder a sync service copies is refused before any session
+    /// folder is made: the service would upload the decrypted files.
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_root_in_a_synced_folder_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let synced = tmp.path().join("Sync");
+        std::fs::create_dir_all(synced.join(".stfolder")).unwrap();
+        let dirs = AppDirs::under_base(&synced.join("lockwell")).unwrap();
+        let sid = SessionId::new_random();
+        let err = dirs.allocate_mount_target(sid).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MountFailed);
+        assert!(err.message.contains("Syncthing"), "{}", err.message);
+        assert!(!dirs.mount_root.join(sid.to_canonical()).exists());
+        // Elsewhere the same layout is fine.
+        let plain = AppDirs::under_base(&tmp.path().join("plain").join("lockwell")).unwrap();
+        let spec = plain.allocate_mount_target(sid).unwrap();
+        plain.release_mount_target(&spec).unwrap();
+    }
+
+    /// A link at the tag's name is left alone, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn the_backup_tag_never_follows_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under_base(&tmp.path().join("lw")).unwrap();
+        dirs.ensure_all().unwrap();
+        let elsewhere = tmp.path().join("elsewhere.txt");
+        std::os::unix::fs::symlink(&elsewhere, dirs.mount_root.join("CACHEDIR.TAG")).unwrap();
+        let spec = dirs.allocate_mount_target(SessionId::new_random()).unwrap();
+        assert!(!elsewhere.exists(), "nothing was written through the link");
+        dirs.release_mount_target(&spec).unwrap();
     }
 }

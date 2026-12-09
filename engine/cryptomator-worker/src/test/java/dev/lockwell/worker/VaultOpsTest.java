@@ -196,6 +196,86 @@ class VaultOpsTest {
         assertFalse(Files.exists(temp), "a partly written backup is gone too");
     }
 
+    private java.util.Map<String, Object> status(String op) throws WorkerException {
+        return vaults.rewrapStatus(vault, op);
+    }
+
+    @Test
+    void statusReportsTheKeyFilesOfTheChange() throws Exception {
+        String op = UUID.randomUUID().toString();
+        assertEquals(java.util.Map.of("live", true, "staged", "missing", "backup", "missing"), status(op));
+        vaults.rewrapStage(vault, op, pw("old password here"), pw("new password here"));
+        assertEquals(java.util.Map.of("live", true, "staged", "differs", "backup", "missing"), status(op));
+        Files.write(VaultOps.backupFile(vault, op), Files.readAllBytes(vault.resolve("masterkey.cryptomator")));
+        assertEquals(java.util.Map.of("live", true, "staged", "differs", "backup", "sameAsLive"), status(op));
+        vaults.rewrapCommit(vault, op, pw("new password here"));
+        assertEquals(java.util.Map.of("live", true, "staged", "missing", "backup", "differs"), status(op));
+        assertTrue(vaults.rewrapFinish(vault, op, pw("new password here"), pw("old password here")));
+        assertEquals(java.util.Map.of("live", true, "staged", "missing", "backup", "missing"), status(op));
+        Files.delete(vault.resolve("masterkey.cryptomator"));
+        assertEquals(java.util.Map.of("live", false, "staged", "missing", "backup", "missing"), status(op));
+    }
+
+    @Test
+    void finishRefusesAChangeThatWasNotCommittedWhicheverPasswordOpensIt() throws Exception {
+        // The passwords entered the other way round before the commit: the live key file
+        // accepts the one given as new and rejects the one given as old. The files show the
+        // commit never happened, so nothing is finished and nothing is deleted.
+        String op = UUID.randomUUID().toString();
+        vaults.rewrapStage(vault, op, pw("old password here"), pw("new password here"));
+        byte[] live = Files.readAllBytes(vault.resolve("masterkey.cryptomator"));
+        for (boolean withBackup : new boolean[] {false, true}) {
+            if (withBackup) {
+                Files.write(VaultOps.backupFile(vault, op), live);
+            }
+            WorkerException e = assertThrows(WorkerException.class,
+                    () -> vaults.rewrapFinish(vault, op, pw("old password here"), pw("new password here")));
+            assertEquals(ErrorCode.RECOVERY_REQUIRED, e.code());
+            assertArrayEquals(live, Files.readAllBytes(vault.resolve("masterkey.cryptomator")));
+            assertTrue(Files.exists(VaultOps.stagedFile(vault, op)), "the staged file is kept");
+            assertEquals(withBackup, Files.exists(VaultOps.backupFile(vault, op)));
+        }
+        vaults.rewrapAbort(vault, op);
+        vaults.authenticate(vault, pw("old password here")).fs().close();
+    }
+
+    @Test
+    void abortPutsTheBackupBackWhenAReplaceLeftNoLiveKeyFile() throws Exception {
+        // FAT, exFAT and some SMB servers replace by deleting the target first. A stop in
+        // between leaves the staged file and the backup, and no live key file.
+        String op = UUID.randomUUID().toString();
+        vaults.rewrapStage(vault, op, pw("old password here"), pw("new password here"));
+        byte[] live = Files.readAllBytes(vault.resolve("masterkey.cryptomator"));
+        Files.write(VaultOps.backupFile(vault, op), live);
+        Files.delete(vault.resolve("masterkey.cryptomator"));
+        WorkerException e = assertThrows(WorkerException.class,
+                () -> vaults.rewrapFinish(vault, op, pw("new password here"), pw("old password here")));
+        assertEquals(ErrorCode.RECOVERY_REQUIRED, e.code(), "the replace never finished");
+        assertFalse(Files.exists(vault.resolve("masterkey.cryptomator")));
+        vaults.rewrapAbort(vault, op);
+        assertArrayEquals(live, Files.readAllBytes(vault.resolve("masterkey.cryptomator")));
+        assertFalse(Files.exists(VaultOps.stagedFile(vault, op)));
+        assertFalse(Files.exists(VaultOps.backupFile(vault, op)));
+        vaults.authenticate(vault, pw("old password here")).fs().close();
+    }
+
+    @Test
+    void theOnlyKeyFileLeftIsNeverDeleted() throws Exception {
+        // No live key file and no backup: the staged file is the only key file. Abort keeps
+        // it. Finish puts a copy of it at the live name, checks it and only then deletes it.
+        String op = UUID.randomUUID().toString();
+        vaults.rewrapStage(vault, op, pw("old password here"), pw("new password here"));
+        Files.delete(vault.resolve("masterkey.cryptomator"));
+        WorkerException e = assertThrows(WorkerException.class, () -> vaults.rewrapAbort(vault, op));
+        assertEquals(ErrorCode.RECOVERY_REQUIRED, e.code());
+        assertTrue(Files.exists(VaultOps.stagedFile(vault, op)));
+        byte[] staged = Files.readAllBytes(VaultOps.stagedFile(vault, op));
+        assertTrue(vaults.rewrapFinish(vault, op, pw("new password here"), pw("old password here")));
+        assertArrayEquals(staged, Files.readAllBytes(vault.resolve("masterkey.cryptomator")));
+        assertFalse(Files.exists(VaultOps.stagedFile(vault, op)));
+        vaults.authenticate(vault, pw("new password here")).fs().close();
+    }
+
     @Test
     void commitAfterAPartlyWrittenBackupStillWorks() throws Exception {
         // A stop while the backup was being written leaves only its temporary file, never a

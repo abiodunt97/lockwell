@@ -11,9 +11,10 @@
 //!
 //! Neither function ever enters a separate file system mounted inside the tree. The scan
 //! refuses one before anything is deleted, and on Unix the walk refuses a directory on
-//! another device (or, on Linux, the root of another mount) when it opens it, so a mount
-//! made after the scan stops the walk too. On Windows a mounted volume is a reparse point,
-//! which the walk never opens.
+//! another device (or, on Linux, on another mount, or whose mount ID can't be read) when it
+//! opens it, so a mount made after the scan stops the walk too. On Windows a mounted volume
+//! is a reparse point, which the walk never opens, and a directory on another volume
+//! (another volume serial number) is refused when it's opened.
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,7 +25,7 @@ use lockwell_core::error::is_network_error;
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult};
 
 use crate::fsx::{self, EntryType, is_changed_error, is_unsafe_path_error};
-use crate::scan::{Inventory, InventoryKind, ScanPolicy, diff_inventories, scan_tree};
+use crate::scan::{Inventory, InventoryKind, ItemFacts, ScanPolicy, diff_inventories, scan_tree};
 use crate::sys::{self, FileCheck, PinnedDir, RemoveFail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,14 +37,28 @@ pub struct RemoveReport {
 /// Expected identity of a directory (volume or device plus file ID).
 type DirId = Option<(u64, u128)>;
 
+/// A file to delete: its name and, when its identity is checked, what it must still be.
+type PlannedFile = (String, Option<FileCheck>);
+
 /// What is known to be under the root, grouped by parent directory.
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
     /// The root's identity when it was inspected. Checked when the root is pinned, so a
     /// folder put in its place since then is never touched.
     root_id: DirId,
-    files: HashMap<Vec<String>, Vec<(String, Option<FileCheck>)>>,
+    files: HashMap<Vec<String>, Vec<PlannedFile>>,
     dirs: HashMap<Vec<String>, Vec<(String, DirId)>>,
+    /// AppleDouble companions: a file `._x` in the same folder as a planned file or folder
+    /// `x`, by folder and then by `x`. On a volume without native extended attributes (FAT,
+    /// exFAT, an SMB share without streams) macOS keeps `x`'s attributes in `._x` and deletes
+    /// it along with `x`. So each one is deleted right after its `x`, and one that's gone by
+    /// then counts as removed.
+    companions: HashMap<Vec<String>, HashMap<String, PlannedFile>>,
+}
+
+/// The name `._x` is the AppleDouble companion of: `x`.
+fn companion_of(name: &str) -> Option<&str> {
+    name.strip_prefix("._").filter(|main| !main.is_empty())
 }
 
 impl Plan {
@@ -67,10 +82,7 @@ impl Plan {
         let mut plan = Plan { root_id, ..Plan::default() };
         for e in &inv.entries {
             match e.kind {
-                InventoryKind::File => plan.add_file(
-                    &e.rel.0,
-                    check_identity.then_some(FileCheck { size: e.size, modified: e.modified, id: e.file_id }),
-                ),
+                InventoryKind::File => plan.add_file(&e.rel.0, check_identity.then(|| file_check(e))),
                 InventoryKind::Dir => plan.add_dir(&e.rel.0, if check_identity { e.file_id } else { None }),
             }
         }
@@ -78,6 +90,7 @@ impl Plan {
         plan
     }
 
+    /// Sort each folder's entries, and set the AppleDouble companions apart.
     fn sort(&mut self) {
         for v in self.files.values_mut() {
             v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -85,7 +98,54 @@ impl Plan {
         for v in self.dirs.values_mut() {
             v.sort();
         }
+        for (rel, files) in &mut self.files {
+            let subdirs = self.dirs.get(rel);
+            let mains: std::collections::HashSet<String> = files
+                .iter()
+                .map(|(name, _)| name.clone())
+                .chain(subdirs.into_iter().flatten().map(|(name, _)| name.clone()))
+                .collect();
+            let (companions, rest): (Vec<_>, Vec<_>) =
+                files.drain(..).partition(|(name, _)| companion_of(name).is_some_and(|main| mains.contains(main)));
+            *files = rest;
+            if !companions.is_empty() {
+                let by_main = self.companions.entry(rel.clone()).or_default();
+                for (name, check) in companions {
+                    let main = companion_of(&name).unwrap_or_default().to_string();
+                    by_main.insert(main, (name, check));
+                }
+            }
+        }
     }
+
+    /// Delete the AppleDouble companion of `main` in the folder `dir` (at `rel`), which was
+    /// just deleted, then the companion of that companion, and so on. A companion that's gone
+    /// already counts as removed: macOS deleted it with `main`.
+    fn remove_companions(
+        &self,
+        dir: &PinnedDir,
+        rel: &[String],
+        main: &str,
+        report: &mut RemoveReport,
+    ) -> Result<(), StepFail> {
+        let Some(by_main) = self.companions.get(rel) else { return Ok(()) };
+        let mut main = main;
+        while let Some((name, check)) = by_main.get(main) {
+            match dir.remove_child_file(name, check.as_ref()) {
+                Ok(()) => {}
+                Err(fail) if !fail.delete_issued && fail.err.kind() == io::ErrorKind::NotFound => {}
+                Err(fail) => return Err(step(rel, Some(name))(fail)),
+            }
+            report.files_removed += 1;
+            main = name;
+        }
+        Ok(())
+    }
+}
+
+/// What a file of the inventory must still be when it's deleted.
+fn file_check(e: &crate::InventoryEntry) -> FileCheck {
+    FileCheck { size: e.size, modified: e.modified, id: e.file_id, changed: e.changed, created: e.created }
 }
 
 /// A failed step: the low-level failure plus where it happened.
@@ -117,6 +177,10 @@ struct Frame {
 
 /// Delete everything in `plan` and then `root` itself, depth first: in each directory
 /// the files first, then each subdirectory (recursively), then the directory once empty.
+/// Each AppleDouble companion goes right after the file or folder it belongs to.
+///
+/// A folder without owner write permission gets it for the deletions inside it, and its
+/// old permissions back before it's deleted itself or when the removal stops.
 pub(crate) fn delete_plan(root: &Path, plan: &Plan, report: &mut RemoveReport) -> Result<(), StepFail> {
     let no_files = Vec::new();
     let no_dirs = Vec::new();
@@ -135,6 +199,7 @@ pub(crate) fn delete_plan(root: &Path, plan: &Plan, report: &mut RemoveReport) -
             for (name, check) in plan.files.get(&top.rel).unwrap_or(&no_files) {
                 top.dir.remove_child_file(name, check.as_ref()).map_err(step(&top.rel, Some(name)))?;
                 report.files_removed += 1;
+                plan.remove_companions(&top.dir, &top.rel, name, report)?;
             }
             top.files_done = true;
             continue;
@@ -158,14 +223,19 @@ pub(crate) fn delete_plan(root: &Path, plan: &Plan, report: &mut RemoveReport) -
         let Some(frame) = stack.pop() else { break };
         let id = frame.dir.id();
         // Unpin first: the directory can't be deleted while this process holds it open.
+        // That also gives it back its own permissions.
         drop(frame.dir);
         match (stack.last(), frame.rel.split_last()) {
             (Some(parent), Some((name, _))) => {
                 parent.dir.remove_child_dir(name, id).map_err(step(&parent.rel, Some(name)))?;
+                report.dirs_removed += 1;
+                plan.remove_companions(&parent.dir, &parent.rel, name, report)?;
             }
-            _ => sys::remove_dir_nofollow(root, id).map_err(step(&[], None))?,
+            _ => {
+                sys::remove_dir_nofollow(root, id).map_err(step(&[], None))?;
+                report.dirs_removed += 1;
+            }
         }
-        report.dirs_removed += 1;
     }
     Ok(())
 }
@@ -277,17 +347,30 @@ fn verified_failure(fail: StepFail, report: &RemoveReport) -> LwError {
 /// * `root` itself is removed last and counted in `dirs_removed`.
 /// * The check in step 3 is made on the same handle (Windows) or directory descriptor
 ///   (Unix) that deletes the entry. A file must still be the rescanned file: same size,
-///   modification time and file ID. A directory must still have its rescanned file ID
-///   when it is opened, before anything inside it is deleted. The root must still have
-///   the file ID it had before the rescan. So a folder moved away and replaced by a new
-///   one, or a file replaced by a different file of the same size, is never deleted.
-///   (The modification time isn't compared on Unix systems other than Linux and macOS.)
+///   modification time and file ID, and the same change time (Linux, macOS, Windows) and
+///   creation time (where the file system has one), which catch a rewrite within the
+///   modification time's resolution or one that put it back. A directory must still have
+///   its rescanned file ID when it is opened, before anything inside it is deleted. The root
+///   must still have the file ID it had before the rescan. So a folder moved away and
+///   replaced by a new one, or a file replaced by a different file of the same size, is
+///   never deleted. (The times aren't compared on Unix systems other than Linux and macOS.)
+/// * Where the file system doesn't keep file IDs (Linux FAT, exFAT, CIFS with
+///   `noserverino`), they change when the kernel loads an item again, so they aren't
+///   compared: a file is checked by its size and times (on FAT and exFAT the creation
+///   time tells a file put in another's place apart), and the caller's digests, taken
+///   before `expected`, decide the content. Linux FAT and exFAT don't keep change times
+///   either, so those aren't compared there.
 /// * A separate file system mounted inside the tree is never entered: the rescan refuses
 ///   it (`PATH_UNSAFE`, nothing deleted), and the walk refuses one mounted after the rescan.
+///   So does a second path to the same item (`SameItem`, see [`scan_tree`]).
+/// * A `._x` file next to a file or folder `x` (where macOS keeps `x`'s extended attributes
+///   on FAT, exFAT and SMB shares without streams, and deletes it with `x`) is deleted right
+///   after `x`, and counts as removed when it's gone by then.
 /// * Read-only on Windows: the deletion ignores the attribute
 ///   (`FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`). File systems without that flag get
 ///   the attribute cleared on the open handle first. On Unix a directory without owner
-///   write permission gets it added (through its descriptor) so its entries can go.
+///   write permission gets it added (through its descriptor) so its entries can go, and
+///   its own permissions back when the removal stops or before it's deleted itself.
 /// * Step 3 and step 4 together: a link, reparse point or change found before anything
 ///   was deleted gives `PATH_UNSAFE` or `SOURCE_CHANGED`. A first delete request that the
 ///   file system refuses outright (no permission, a running program, a sharing violation,
@@ -395,7 +478,7 @@ pub fn remove_file_verified_detailed(
     cancel.check()?;
     let entry = &current.entries[0];
     let name = &entry.rel.0[0];
-    let check = FileCheck { size: entry.size, modified: entry.modified, id: entry.file_id };
+    let check = file_check(entry);
     let mut report = RemoveReport::default();
     let parent = PinnedDir::open(&current.root)
         .map_err(|e| detailed_failure(step(&[], None)(RemoveFail::before(e)), &report))?;
@@ -406,7 +489,8 @@ pub fn remove_file_verified_detailed(
 
 /// Walk an app-owned tree without following anything. Any link, reparse point, special
 /// file, non-UTF-8 name or separate file system (a folder on another device, or on Linux
-/// any mount, the root included) gives `PATH_UNSAFE` before anything is deleted.
+/// any mount, the root included, or anything whose mount ID can't be read), and a folder
+/// reached twice, gives `PATH_UNSAFE` before anything is deleted.
 fn app_owned_plan(root: &Path) -> LwResult<Plan> {
     let root_id = fsx::real_dir_info(root)?.file_id;
     let io_root =
@@ -418,17 +502,35 @@ fn app_owned_plan(root: &Path) -> LwResult<Plan> {
             fsx::map_io_error(ErrorCode::Internal, ctx, e)
         }
     };
-    let mounted = |rel: &str| {
-        LwError::new(
+    let boundary = |rel: &str, crossed: Option<bool>| match crossed {
+        Some(false) => Ok(()),
+        Some(true) => Err(LwError::new(
             ErrorCode::PathUnsafe,
             format!("app-owned tree contains a separate file system at '{rel}', nothing was removed"),
-        )
+        )),
+        None => Err(LwError::new(
+            ErrorCode::PathUnsafe,
+            format!(
+                "this system doesn't report mount IDs, so Lockwell can't tell whether '{rel}' in an app-owned tree is \
+                 a separate file system, nothing was removed"
+            ),
+        )),
     };
     let (_, root_facts) = sys::mount_facts(&io_root).map_err(|e| io_fail("inspecting an app-owned folder", &e))?;
     let parent_facts = sys::parent_facts(&io_root).map_err(|e| io_fail("inspecting an app-owned folder", &e))?;
-    if parent_facts.crossed_by(&root_facts) {
-        return Err(mounted("."));
-    }
+    boundary(".", parent_facts.folder_boundary(&root_facts))?;
+    // Everything below is on the root's file system (checked for each entry). Where it
+    // doesn't keep file IDs (Linux FAT, exFAT, CIFS with noserverino) they aren't compared:
+    // they change when the kernel loads a folder again. When it can't be told, they are.
+    let ids_kept = fsx::file_ids_kept(&io_root);
+    let network = matches!(sys::is_network_path(&io_root), Ok(true));
+    let root_id = root_id.filter(|_| ids_kept);
+    // Every folder's file ID, so a folder reached twice (a link made on a file server looks
+    // like an ordinary folder) is refused before its target's files are deleted. 0 means a
+    // file system without file IDs. With each one, what tells it from another folder with a
+    // file ID made up from its path ([`ItemFacts`]). `None` for the root, which always
+    // counts.
+    let mut folder_ids: HashMap<(u64, u128), Option<ItemFacts>> = root_id.into_iter().map(|id| (id, None)).collect();
     let mut plan = Plan { root_id, ..Plan::default() };
     let mut pending: Vec<Vec<String>> = vec![Vec::new()];
     while let Some(dir_rel) = pending.pop() {
@@ -447,36 +549,57 @@ fn app_owned_plan(root: &Path) -> LwResult<Plan> {
             rel.push(name.to_string());
             let (info, facts) =
                 sys::mount_facts(&dir_path.join(name)).map_err(|e| io_fail("inspecting an app-owned entry", &e))?;
-            // Every folder must be on the root's file system. Files are only checked for a
-            // mount (Linux), because overlayfs gives a file the device of its layer.
-            let crossed = match info.entry_type {
-                EntryType::Dir => root_facts.crossed_by(&facts),
-                _ => facts.mount_root,
-            };
-            if crossed {
-                return Err(mounted(&rel.join("/")));
-            }
             if info.cloud_placeholder {
                 return Err(LwError::new(
                     ErrorCode::PathUnsafe,
                     format!("app-owned tree contains a cloud placeholder at '{}', nothing was removed", rel.join("/")),
                 ));
             }
-            match info.entry_type {
-                EntryType::File => plan.add_file(&rel, None),
-                EntryType::Dir => {
-                    plan.add_dir(&rel, info.file_id);
-                    pending.push(rel);
+            if matches!(info.entry_type, EntryType::Symlink | EntryType::ReparsePoint | EntryType::Other) {
+                return Err(LwError::new(
+                    ErrorCode::PathUnsafe,
+                    format!(
+                        "app-owned tree contains a link, reparse point or special file at '{}', nothing was removed",
+                        rel.join("/")
+                    ),
+                ));
+            }
+            // Every folder must be on the root's file system. Files are only checked for a
+            // mount (Linux), because overlayfs gives a file the device of its layer.
+            boundary(
+                &rel.join("/"),
+                match info.entry_type {
+                    EntryType::Dir => root_facts.folder_boundary(&facts),
+                    _ => root_facts.file_boundary(&facts),
+                },
+            )?;
+            if info.entry_type == EntryType::Dir {
+                let id = info.file_id.filter(|(_, index)| ids_kept && *index != 0);
+                if let Some(id) = id {
+                    let item = ItemFacts::of(&info);
+                    // On a network share 2 folders count as 1 only when their times match
+                    // too, as in the scan (`Scanner::same_item`).
+                    let reached_twice = match folder_ids.get(&id) {
+                        None => false,
+                        Some(None) => true,
+                        Some(Some(first)) => !network || first.agree(&item),
+                    };
+                    if reached_twice {
+                        return Err(LwError::new(
+                            ErrorCode::PathUnsafe,
+                            format!(
+                                "app-owned tree reaches the same folder twice, at '{}' (a link made on a file server \
+                                 looks like an ordinary folder there), nothing was removed",
+                                rel.join("/")
+                            ),
+                        ));
+                    }
+                    folder_ids.entry(id).or_insert(Some(item));
                 }
-                EntryType::Symlink | EntryType::ReparsePoint | EntryType::Other => {
-                    return Err(LwError::new(
-                        ErrorCode::PathUnsafe,
-                        format!(
-                            "app-owned tree contains a link, reparse point or special file at '{}', nothing was removed",
-                            rel.join("/")
-                        ),
-                    ));
-                }
+                plan.add_dir(&rel, id);
+                pending.push(rel);
+            } else {
+                plan.add_file(&rel, None);
             }
         }
     }
@@ -491,7 +614,8 @@ fn app_owned_plan(root: &Path) -> LwResult<Plan> {
 ///
 /// The whole tree is walked first, so a link anywhere is refused before the first
 /// deletion. Each directory, the root included, must still have the file ID it had during
-/// that walk when it is opened for deletion. `root` itself is removed last and counted in
+/// that walk when it is opened for deletion, where the file system keeps file IDs
+/// ([`fsx::file_ids_kept`]). `root` itself is removed last and counted in
 /// `dirs_removed`. Errors after a deletion carry the counts in the message.
 pub fn remove_app_owned_tree(root: &Path) -> LwResult<RemoveReport> {
     let plan = app_owned_plan(root)?;
@@ -758,6 +882,122 @@ mod tests {
             assert_eq!(fail.rel, "nas");
             assert_eq!(fs::read(root.join("nas").join("own.txt")).unwrap(), b"precious");
         });
+    }
+
+    /// Each `._x` goes right after `x`, the file or folder it belongs to. One that's already
+    /// gone then (macOS deletes it with `x` on FAT, exFAT and SMB shares without streams)
+    /// counts as removed, also where `x` sorts before `._x` (`-a`, as about 1 in 64 encrypted
+    /// names do). A `._` file without its `x` is an ordinary file.
+    #[test]
+    fn appledouble_companions_go_with_their_item() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        for rel in ["-a", "._-a", "b", "._b", "._orphan", "d/x", "._d", "._._b"] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rel).unwrap();
+        }
+        let inv = scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+        let plan = Plan::from_inventory(&inv, true, None);
+        let top: Vec<&str> = plan.files[&Vec::new()].iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(top, ["-a", "._orphan", "b"]);
+        let companions = &plan.companions[&Vec::new()];
+        assert_eq!(companions["-a"].0, "._-a");
+        assert_eq!(companions["b"].0, "._b");
+        assert_eq!(companions["._b"].0, "._._b");
+        assert_eq!(companions["d"].0, "._d");
+
+        // As macOS does on FAT: `._-a` and `._d` vanish before their turn.
+        fs::remove_file(root.join("._-a")).unwrap();
+        fs::remove_file(root.join("._d")).unwrap();
+        let mut report = RemoveReport::default();
+        delete_plan(&root, &plan, &mut report).unwrap();
+        assert_eq!(report, RemoveReport { files_removed: 8, dirs_removed: 2 });
+        assert!(!root.exists());
+    }
+
+    /// A companion that changed is still checked like any file, and stops the removal.
+    #[test]
+    fn a_changed_appledouble_companion_stops_the_removal() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a"), b"a").unwrap();
+        fs::write(root.join("._a"), b"attributes").unwrap();
+        let inv = scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+        let plan = Plan::from_inventory(&inv, true, None);
+        fs::write(root.join("._a"), b"other attributes").unwrap();
+        let mut report = RemoveReport::default();
+        let fail = delete_plan(&root, &plan, &mut report).unwrap_err();
+        assert_eq!(fail.rel, "._a");
+        assert!(is_changed_error(&fail.fail.err), "{fail:?}");
+        assert_eq!(fs::read(root.join("._a")).unwrap(), b"other attributes");
+    }
+
+    /// A same-size rewrite that put the old modification time back is still a change: the
+    /// change time moved, and nobody can set it back.
+    #[cfg(unix)]
+    #[test]
+    fn stale_plan_stops_at_a_rewrite_with_the_old_modification_time() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        let inv = scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+        let plan = Plan::from_inventory(&inv, true, None);
+        let modified = fs::metadata(root.join("a.txt")).unwrap().modified().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let f = fs::OpenOptions::new().write(true).open(root.join("a.txt")).unwrap();
+        std::io::Write::write_all(&mut &f, b"ALPHA").unwrap();
+        f.set_modified(modified).unwrap();
+        drop(f);
+        assert_eq!(fs::metadata(root.join("a.txt")).unwrap().modified().unwrap(), modified);
+
+        let mut report = RemoveReport::default();
+        let fail = delete_plan(&root, &plan, &mut report).unwrap_err();
+        assert!(is_changed_error(&fail.fail.err), "{fail:?}");
+        assert_eq!(verified_failure(fail, &report).code, ErrorCode::SourceChanged);
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"ALPHA");
+    }
+
+    /// Cleanup gives a folder without owner write permission that permission while it
+    /// deletes the entries in it. A removal that stops puts the old permissions back, and so
+    /// does one that finishes, right before the emptied folder goes.
+    #[cfg(unix)]
+    #[test]
+    fn folder_permissions_come_back_when_the_removal_stops() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        fs::create_dir_all(root.join("locked")).unwrap();
+        fs::write(root.join("locked").join("a.txt"), b"short").unwrap();
+        fs::write(root.join("locked").join("b.txt"), b"b").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let inv = scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+        let plan = Plan::from_inventory(&inv, true, None);
+
+        // The first check fails: nothing removed, and no folder's permissions changed.
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("locked").join("a.txt"), b"much longer now").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        let mut report = RemoveReport::default();
+        let fail = delete_plan(&root, &plan, &mut report).unwrap_err();
+        assert_eq!(fail.rel, "locked/a.txt");
+        assert_eq!(report, RemoveReport::default());
+        assert_eq!((mode(&root), mode(&root.join("locked"))), (0o555, 0o555));
+
+        // Unchanged: everything goes, the read-only folders included.
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("locked").join("a.txt"), b"short").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        let inv = scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+        let mut report = RemoveReport::default();
+        delete_plan(&root, &Plan::from_inventory(&inv, true, None), &mut report).unwrap();
+        assert_eq!(report, RemoveReport { files_removed: 2, dirs_removed: 2 });
+        assert!(!root.exists());
     }
 
     /// A file added to a directory after the plan was made keeps that directory alive.

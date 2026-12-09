@@ -58,7 +58,7 @@ try each package with your password.
 | --- | --- | --- |
 | A folder named like a UUID | 1 package | This is what you recover from |
 | `.staging-<operationId>` | An encrypted copy that a protect never finished | Section 4.1 |
-| `.deleting-<operationId>` | A package that `lockwell restore --delete-package` was deleting. It's still a full encrypted vault until the deletion finishes, and it may be the only copy | Section 5. Don't delete it until you've checked the restored folder |
+| `.deleting-<operationId>` | A package that `lockwell restore --delete-package` was deleting. It's a full encrypted vault until the deletion starts removing its files, and it may be the only copy. One the deletion already started on may not open any more | Section 5. Don't delete it until you've checked the restored folder |
 | `.conversion` | The claim that lets only 1 protect run at a time in this parent folder | Sections 4 and 4.3 |
 
 Next to `.lockwell-data`, in the parent folder itself, you may also find:
@@ -134,15 +134,27 @@ Notes:
 Lockwell records each operation in a journal on the computer that ran it. Other devices
 can't see that journal, so run these commands on that computer:
 
-1. Run `lockwell pending`. Each line shows an operation ID and the phase where it
-   stopped, for example `Folder conversion stopped at phase retired`, or
-   `File conversion stopped at phase retired` for a protected file. A line that starts
+1. Run `lockwell pending`. Each line shows an operation ID, what was interrupted and the
+   phase where it stopped, for example `Protecting the folder Personal was interrupted`
+   at phase `retired`, or `Protecting the file Passport.pdf was interrupted` for a
+   protected file. A line that starts
    with `Unreadable journal record` names a journal file Lockwell can't read. It never
-   deletes those files and can't recover them by itself. Keep the file, and use the manual
-   steps below for the item it belongs to.
+   deletes those files and can't recover them by itself. If its error is
+   `UNSUPPORTED_FORMAT`, a newer Lockwell wrote it: recover it with that version.
+   Otherwise keep the file, and use the manual steps below for the item it belongs to.
 2. Run `lockwell recover <operation-id>`. Add `--with-password` when `pending` says the
    operation may require the vault password. Lockwell then checks the encrypted copy
    before it deletes anything.
+
+If you renamed or moved the folder the protect ran in, `recover` says the folder isn't
+there any more. Rename it back, or run `lockwell recover-claim <its new path>` (section
+4.3): it finds the protect's claim there and shows it. Once you confirm, it points the
+operation at the new path instead of clearing the claim, and says to run `recover` again,
+which then finishes there with all its usual checks. It does that only when nothing is
+left at the old path, the folder that held it is there, and both are on the same disk as
+the new path. A backup copy of the folder carries the same claim, and on macOS and Linux a
+share that isn't mounted looks as if its folders were moved, so in any other case it
+refuses and changes nothing: reconnect the share, or move the folder back.
 
 While a protect is unfinished, its claim in `.lockwell-data\.conversion\` stops any
 Lockwell device from protecting another folder or file in the same parent. Recovery
@@ -173,6 +185,7 @@ This is an encrypted copy that was never finished or never committed.
 | Also present | Meaning | Safe action |
 | --- | --- | --- |
 | The original folder or file at its normal name, no launcher | The copy didn't finish or wasn't committed. **The original is the good copy** | Check the original is complete. Then the staging folder can be deleted. Never delete the original |
+| The original at its normal name, `lockwell pending` lists nothing for it, and Lockwell said it kept the encrypted copy | The original changed while it was being protected (a program wrote to it, Finder added `.DS_Store`). The protect put it back with the change and kept the encrypted copy of it as it was before | Check the original. If anything is missing from it, recover it from the staging folder's `vault` with Cryptomator (section 3) and your password. Then the staging folder can be deleted |
 | A `<name>.lockwell-retired-<operationId>` folder or file, no launcher | Interrupted between steps 3 and 4. The original is in the retired folder | Rename the retired folder back to its original name (see 4.2). Then treat the staging folder as above |
 
 If you're unsure, leave the staging folder. It's encrypted and harmless. Only delete it
@@ -192,8 +205,9 @@ this copy.
 - **The launcher exists and the item opens and shows all your files:** the conversion
   finished except the cleanup. On the computer that ran it, `lockwell recover
   <operation-id> --with-password` does the rest: it reads the whole encrypted copy with
-  your password, checks the retired original against it and deletes the original (with
-  the keep-original setting it keeps it). By hand: check the item with Cryptomator on a
+  your password, checks the retired original against it and deletes what still matches,
+  which is all of it unless something changed since (with the keep-original setting it
+  keeps it). By hand: check the item with Cryptomator on a
   copy of the vault (section 3), or with `lockwell open` when `lockwell pending` lists
   nothing for it (it refuses while the operation is unfinished). Check the encrypted copy
   carefully. Then delete the retired folder or file to finish protecting the item. Until
@@ -208,16 +222,34 @@ this copy.
   package folder for that operation until your data is safe. If the package was already
   moved to `.lockwell-data\<packageId>\` (`pending` says phase `promoting`, `promoted` or
   `published`), run `lockwell recover <operation-id>` afterwards. When recovery can identify
-  the original by its file ID, it keeps both copies and reports their locations. If the ID
-  differs or the journal has no ID, use `--with-password`. Recovery verifies the vault and
-  leaves whatever is at the original name in place. If the vault is still in staging and
-  already verified, rollback requires the original contents to match before discarding it.
+  the original by its file ID and its contents (exactly what was verified), it keeps both
+  copies and reports their locations. A file ID alone isn't enough: ext4 and XFS give a
+  deleted folder's ID to the next new one at once. If the ID or the contents differ (you
+  changed the original since, or it's something new), or the journal has no ID, use
+  `--with-password`. Recovery verifies the vault, finishes the protect and leaves whatever
+  is at the original name in place. If the vault is still in staging and already verified,
+  rollback deletes it only when the original contents match. Otherwise it keeps it (see
+  4.1).
+- **The original changed after it was retired** (a program still had a file open in it,
+  Finder added `.DS_Store`, a sync client added a link or an extended attribute): Lockwell
+  never deletes what changed. If the package wasn't committed yet, the protect, or
+  `lockwell recover` without a password, renames it back to `<name>` with the change and
+  keeps the verified encrypted copy in the staging folder (4.1). If it was, the protect,
+  or `lockwell recover <operation-id> --with-password`, finishes: it deletes what still
+  matches the encrypted copy and keeps only what changed or is new under the retired name,
+  with the folders that hold it, and names it. A file that changed is kept whole. Anything
+  it couldn't read to compare (a file this account can't open, a read error on a share) is
+  kept the same way, and the message says it couldn't be read rather than that it changed.
+  Check what's kept, then delete it yourself. If the protect stopped after it finished
+  (`pending` says phase `complete`), `lockwell recover <operation-id>` finishes without a
+  password and leaves what's at the retired name alone.
 - **`pending` says phase `cleaning`:** Lockwell had started deleting the retired original,
   so what's left of it is incomplete, and the encrypted copy is the complete one. Don't
   rename it back. If you did, `lockwell recover <operation-id> --with-password` still
   finishes: it checks the encrypted copy with your password, leaves whatever is at `<name>`
-  alone, and reports the protected item and the remaining plaintext separately. Check both
-  copies for any changes you made after the interruption.
+  alone, and reports the protected item and the remaining plaintext separately. It calls
+  that plaintext what's left of the original only when its file ID and contents show it is.
+  Check both copies for any changes you made after the interruption.
 - **Both the retired folder and the original name exist:** don't merge or overwrite.
   Compare them by hand and keep both until you know which is complete.
 
@@ -238,6 +270,10 @@ locked after the protect checked the folder, or on an item from a Lockwell build
   check that your account may delete it.
 - A folder that belongs to another account: take ownership of it, or get write permission
   for it.
+- A network share with `follow symlinks = no` where it stops at the folder itself (`'.'`,
+  directory not empty) although the folder looks empty: the server hides links made on it.
+  Delete them on the server, or from Linux mounted with `-o posix`, which shows them
+  ([limitations.md](limitations.md) section 11).
 
 Then run `lockwell recover <operation-id> --with-password` again. It checks what's left
 against the encrypted copy and carries on deleting where the cleanup stopped. Rolling a
@@ -271,6 +307,8 @@ it. The same applies to a readable claim whose protect no computer lists any mor
 | It says | Why | What to do |
 | --- | --- | --- |
 | `RECOVERY_REQUIRED` (exit code 3): a protect operation in the folder didn't finish on this computer | This computer's journal has an unfinished protect in the folder, or the one the claim names | `lockwell pending`, then section 4. Its recovery removes the claim if it's its own |
+| `RECOVERY_REQUIRED` (exit code 3), after you confirmed: protect operation N was recorded in another folder, but its claim is in this one | The folder was renamed or moved on the same disk while the protect was unfinished. The claim's token proves it's that protect's. Lockwell has pointed the operation at this folder (the only change it makes) and cleared nothing | `lockwell recover <operation-id>`, as section 4 says |
+| `RECOVERY_REQUIRED` (exit code 3): this may be that folder, renamed or moved, or a copy of it | The claim is a pending protect's, but something is still at the path it recorded, the folder above that path can't be reached, or it's on another disk. A backup copy, or a share that isn't mounted, looks like that | Reconnect the share, or move the folder back to where it was, then `lockwell recover <operation-id>` |
 | `ITEM_BUSY`: another conversion or recovery is active | A protect, a recovery, a password change or a restore runs on this computer right now | Wait until it's done, then run it again |
 | `ITEM_BUSY`: the protect claim was written N seconds ago | Something in the claim folder was written less than 3 minutes ago, by the share's clock (`recover-claim` compares it with a small `clock-probe-` file it writes and removes), or the time inside the claim says so by this computer's clock. A protect may be starting or running on another device | Let it finish. If it stopped, wait 3 minutes and run it again |
 | `ITEM_BUSY`: the claim changed since it was inspected | Another device took or changed the claim meanwhile | Run `recover-claim` again and read what it shows now |
@@ -302,20 +340,48 @@ Remove protection is the `lockwell restore` command. It works in this order:
    `.lockwell-data\.deleting-<operationId>\`, remove the launcher, then delete that
    folder.
 
+A remove protection that fails or is cancelled before step 3 undoes itself: it removes the
+decrypted copy in the restoring folder and releases the item, so it opens again on every
+device and nothing is left for recovery. Only a crash, or a failure of that undo, leaves
+the restoring folder behind.
+
 Run `lockwell pending` and `lockwell recover <operation-id>` on the computer that ran
 the restore. Add `--with-password` when `pending` says the operation may require the vault
-password. If the restored folder was already published but the package wasn't yet moved to
-`.deleting-<operationId>`, `recover` without `--finish` finishes the restore and keeps
-the encrypted package. That also works if you moved or deleted the restored folder after
-it was published: `recover` then finishes, keeps the package (even with `--finish`), and
-says the restored folder is no longer at its recorded place. Once the package is in
-`.deleting-<operationId>`, only `--finish` continues. To continue an interrupted package deletion, use
-`lockwell recover <operation-id> --finish --with-password`. It first checks that the
-restored folder still matches the copy verified during the restore. If the deletion hadn't
-started yet, it also reads the whole package with your password. If it had started
-(`pending` says phase `deleting`), part of the package may already be gone, so only the
-restored folder is checked before the rest of the package is deleted. If the restored folder
-no longer matches, nothing more is deleted.
+password. If the restored folder was already published, `recover` without `--finish`
+finishes the restore and keeps the encrypted package. A package already moved to
+`.deleting-<operationId>` is put back first, and the launcher opens it again: always while
+the deletion hadn't started (`pending` says phase `quarantining`), after checking that the
+folder carries this restore's marker and claim. Once the deletion had started (phase
+`deleting`), only with your password and when its whole vault still reads, so part of it
+can't have been deleted yet: then the launcher is published again if the deletion had
+removed it. Without the password `recover` asks for it and changes nothing, and with a
+wrong one it says so. That also works if you moved, deleted or changed the restored folder
+after it was published: `recover` then finishes, keeps the package (even with `--finish`),
+and says the restored folder is no longer at its recorded place or changed. A change counts
+whatever it is: different files, or a link or an extended attribute a sync client added. To
+delete the package after all, use `lockwell recover <operation-id> --finish
+--with-password`. It first checks that the restored folder still matches the copy verified
+during the restore. If the deletion hadn't started yet, it also reads the whole package
+with your password. If it had started (`pending` says phase `deleting`), part of the
+package may already be gone, so only the restored folder is checked before the rest of the
+package is deleted.
+
+If the deletion had already removed part of the package (the deletion takes its
+`coordination` folder first, then the vault's key files, then the encrypted files), it
+can't be put back:
+
+- **The restored folder still matches:** `recover` without `--finish` says so and changes
+  nothing. Run `lockwell recover <operation-id> --finish --with-password` to delete the
+  rest.
+- **The restored folder changed, or isn't at its place any more:** `recover`, with or
+  without `--finish`, deletes nothing more. It finishes the operation, leaves what's left
+  of the `.deleting-<operationId>` folder exactly as the deletion left it, removes the
+  launcher if it still names the package, and says all of that. The restored folder was
+  checked against the whole package when the deletion began, so it held everything then.
+  Check it for anything you deleted from it since. What's left of the `.deleting-` folder
+  may not open any more, with Lockwell or with Cryptomator, when its key file is gone. Once
+  you're sure the restored folder holds everything, you can delete what's left of the
+  `.deleting-` folder yourself.
 
 If the backing share disconnects, reconnect it before running recovery. Lockwell keeps the
 journal when the data directory is missing. Once neither the package nor `.deleting-<operationId>` is left (`pending` says phase
@@ -336,13 +402,23 @@ says whether the restored folder is still where it was and unchanged.
   may be your only readable copy. Copy it somewhere safe and check its contents.
 
 **A `.deleting-<operationId>` folder** inside `.lockwell-data` is a full encrypted vault
-until its deletion finishes.
+until its deletion starts removing files.
 
 - **The restored folder exists and holds all your files:** run
   `lockwell recover <operation-id> --finish --with-password` to finish the deletion.
-- **The restored folder is missing or incomplete:** don't delete the `.deleting-` folder.
-  It may be your only copy. Recover from it with Cryptomator (section 3), using
-  `.deleting-<operationId>\vault\` as the vault folder.
+- **You want to keep the package, or the restored folder changed:** run
+  `lockwell recover <operation-id> --with-password`. It puts the package back and keeps it
+  when it's still whole. When the deletion already took part of it, it can't, and recovery
+  leaves it as it is and says so (above).
+- **The restored folder is missing or incomplete, and the `.deleting-` folder still has its
+  `vault\masterkey.cryptomator`:** don't delete the `.deleting-` folder. It may be your
+  only copy. Recover from it with Cryptomator (section 3), using
+  `.deleting-<operationId>\vault\` as the vault folder. Copy it first: files the deletion
+  already removed are gone. By hand, with no Lockwell device using the item, you can also
+  rename it back to `<packageId>` (the ID in the launcher) and run `lockwell recover`
+  again.
+- **Its `vault\masterkey.cryptomator` is gone:** nobody can decrypt what's left, with or
+  without the password. The restored folder is the copy you have.
 
 ### 5.1 A protected file
 
@@ -359,8 +435,8 @@ A protected file is restored the same way, with 2 differences:
 
 If the restore stopped between those 2 renames (the e2e suite stops it there with the
 fault point `removeProtection:after-publish-file`), `lockwell pending` shows
-`Restore stopped at phase publishing`. The file is already in place, and the other files
-are still in `extra\`.
+`Removing protection from the file <name> was interrupted` at phase `publishing`. The file
+is already in place, and the other files are still in `extra\`.
 
 - `lockwell recover <operation-id> --with-password` publishes the other files, removes
   the restoring folder and keeps the encrypted package. Its message says where the
@@ -378,15 +454,21 @@ are still in `extra\`.
 ## 6. Leftovers from an interrupted password change
 
 Run `lockwell pending` on the computer that ran the change. The line for it says
-`Password change stopped at phase <phase>`.
+`Changing the password of the folder <name> was interrupted` (or `the file <name>`), and
+the phase where it stopped.
 
 - Phase `validated` or `claimed`: nothing changed yet. Run
   `lockwell recover <operation-id>`.
 - Phase `staging` or `staged`: the live key file still uses the current password. Run
   `lockwell recover <operation-id> --with-password` and enter the current password.
-- Phase `committing` or `committed`: the change may have reached the live key file. Run
-  `lockwell recover-password-change <operation-id>` and enter both the current and the
-  new password at the prompts.
+- Phase `committing`, `committed` or `aborting`: the change may have reached the live key
+  file. Run `lockwell recover-password-change <operation-id>` and enter both the current and
+  the new password at the prompts.
+
+Whether the change happened is read from the change's own key files (below), never from
+which password opens the item. So entering the 2 passwords the other way round never makes
+recovery report a change that didn't happen, or roll back one that did: the message says
+which of the passwords you entered opens the item now.
 
 When recovery finishes the change, it also puts in place the password reminder you chose
 for the new password, or removes the old reminder if you chose none, as the change itself
@@ -417,10 +499,20 @@ password.
 | Files in `vault\` | Where it stopped | Which password opens the live `masterkey.cryptomator` | Safe action |
 | --- | --- | --- | --- |
 | `lockwell-new-` only | After stage, before commit | The **old** password | `lockwell recover` rolls it back and deletes the `lockwell-new-` file. By hand: use the old password, and delete the `lockwell-new-` file after you've confirmed the old password opens the item. Then change the password again |
-| `lockwell-new-` and `lockwell-old-` | During commit | Unknown: old or new | Test both passwords on a **copy** of the vault (below). Keep every file until 1 password is confirmed to open the live file |
+| `lockwell-new-` and `lockwell-old-`, the `lockwell-old-` file byte for byte the live one | During commit, before the replace | The **old** password | `lockwell recover` rolls it back and deletes both. By hand: as for `lockwell-new-` only, and the `lockwell-old-` file is a copy of the live one |
+| `lockwell-new-` and `lockwell-old-`, neither the same as the live file | Not left by any step of a change | Unknown: old or new | Recovery refuses and changes nothing. Test both passwords on a **copy** of the vault (below). Keep every file until 1 password is confirmed to open the live file |
 | `lockwell-old-` only | After commit, before finish | The **new** password | `lockwell recover-password-change` finishes it and deletes the file. It also works when the 2 passwords are entered the other way round. By hand: confirm the new password opens the live file, then delete the `lockwell-old-` file. Until it's gone, the old password still opens the vault through it |
 | Neither | Not started, or finished | Old if not started, new if finished | Try the new password first, then the old one |
+| No live `masterkey.cryptomator`, and `lockwell-old-` (with or without `lockwell-new-`) | During commit, on storage whose replacing rename isn't crash-safe (FAT, exFAT, some SMB servers): it removed the live file before the rename | The **old** password, once the backup is back | `lockwell recover --with-password` writes a copy of the `lockwell-old-` file as the live one, then rolls the change back. By hand: copy the `lockwell-old-` file to `masterkey.cryptomator`, keep the other files until the old password opens the item |
+| No live `masterkey.cryptomator`, `lockwell-new-` only | The live file was lost before the commit wrote its backup | The **new** password, once the staged file is in place | `lockwell recover-password-change` writes a copy of the `lockwell-new-` file as the live one, checks it with the new password and finishes the change. By hand: copy the `lockwell-new-` file to `masterkey.cryptomator` |
 | `lockwell-old-` equal to the live file, after a rollback | Lockwell before 2026-12-05 kept the backup when it rolled a change back | The password the backup has too | Safe to delete: it's a byte for byte copy of the live file. The next successful password change deletes it anyway |
+
+Recovery never deletes the only key file that works. Only after the live key file is back
+and checked are the other files of the change deleted.
+
+If you removed key files of the change by hand while `pending` says phase `committing`, no
+file is left to tell whether the change happened. Recovery then goes by the passwords as
+you entered them: enter them in the right order.
 
 **Testing a key file with Cryptomator.** Cryptomator only reads the file named
 `masterkey.cryptomator`. To test a `lockwell-old-` or `lockwell-new-` file, copy the whole vault
@@ -448,17 +540,31 @@ A `coordination\claim` folder makes every Lockwell device treat the item as in u
 item was unlocked (or being changed) leaves it behind. Lockwell never clears a claim by
 itself: no timeout, heartbeat or process check ever takes one over (plan section 7.2).
 
-A device with an item unlocked writes `claim\heartbeat.json` every 25 to 30 seconds. It's
-only a hint for people and for the refusal below. A device that finds its claim gone or
-replaced locks the item (as soon as its files are closed) and leaves the new claim alone. A
-share that went away isn't a lost claim: when the item's folders are gone too, or what's
-left of the path is on another disk (as when a share is disconnected on macOS or Linux), the
-device reports the storage as unreachable, keeps the item and its claim, and tries again.
+A device with an item unlocked writes `claim\heartbeat.json` as it unlocks, then every 30
+seconds, and at once when it wakes from sleep. It's only a hint for people and for the
+refusal below. A device that finds its claim gone or replaced makes the item's drive
+read-only at once, tells its user, locks the item as soon as its files are closed and leaves
+the new claim alone. A device whose worker stopped removes its heartbeat and keeps its claim
+for this recovery. A share that went away isn't a lost claim: when the item's folders are
+gone too, or what's left of the path is on another disk (as when a share is disconnected on
+macOS or Linux), the device reports the storage as unreachable, keeps the item and its claim,
+and tries again.
 
 If Lockwell's engine stopped while the item was being locked, `lock` says so with
 `RECOVERY_REQUIRED`: the drive is gone, but whether every last write reached storage isn't
 known, so the claim stays. Check the item's files, then clear the claim with the guided
-recovery below.
+recovery below. It waits until the claim is 3 minutes old.
+
+On macOS and Linux, a drive that went away without Lockwell leaves its empty folder in
+Lockwell's private `mounts` folder. Lockwell makes it read-only and ends the session. Anything
+a program saved there by path before that is moved, unencrypted, to `<folder>.unsaved` next to
+it, and the notice names it. Nothing there is deleted and it isn't in the item: unlock the
+item, move the files in, then delete the `.unsaved` folder. On Linux the `mounts` folder is in
+`XDG_RUNTIME_DIR`, which the system empties at logout, so do it before you log out.
+
+If Lockwell had to stop (logout, shutdown) while an item still had files open, its drive
+closes once they're closed, without a clean lock, and its claim stays. Check the item's
+files, then clear the claim with the guided recovery below.
 
 First find out what kind of leftover it is:
 
@@ -493,7 +599,8 @@ Guided recovery:
 | `ITEM_BUSY`: the item is unlocked on this computer | This controller has it unlocked, or is unlocking or locking it right now | `lockwell lock <launcher>` |
 | `ITEM_BUSY`: a Lockwell drive is still mounted on this computer (`V:\`, for example) | A Lockwell drive (on macOS and Linux a session folder under Lockwell's mount folder) that no session of this controller accounts for. Its worker may still write to a vault, and which one can't be told | Close the programs that use that drive and wait until it's gone, then run `recover-claim` again |
 | `ITEM_BUSY`: the claim changed since it was inspected | The claim on the share isn't the one you were shown. Another device may have just unlocked the item | Run `recover-claim` again and read what it shows now |
-| `ITEM_BUSY`: the device that has the item unlocked was running Lockwell N seconds ago | Its heartbeat is less than 3 minutes old, so it's running with the item open. The age is taken by the share's clock: `recover-claim` writes a small `clock-probe-` file next to the claim and compares the heartbeat file's time with that file's, then removes it. The time written inside the heartbeat counts too, by that device's clock against this one's | Lock the item on that device. If it's off, or its clock is far ahead, wait 3 minutes and try again |
+| `ITEM_BUSY`: the claim on the item was written N seconds ago | Something in the claim (its folder, `claim.json` or `heartbeat.json`) was written less than 3 minutes ago, whatever state the claim is in: a device may be using the item, or still unlocking it. A device writes its first heartbeat as it unlocks and then one every 30 seconds. The age is taken by the share's clock: `recover-claim` writes a small `clock-probe-` file next to the claim and compares the claim's times with that file's, then removes it. The times written inside the claim and its heartbeat count too, by that device's clock against this one's. Each time counts on its own: one far in the future (written while a clock was wrong) never hides another that's recent. A claim whose record is missing or unreadable (a newer Lockwell's, say) is no exception | Lock the item on that device. If it's off, or its clock is far ahead, wait 3 minutes and try again |
+| `ITEM_BUSY`: the claim's heartbeat couldn't be read | `heartbeat.json` couldn't be read at all (a disk or network error), so Lockwell can't tell whether a device uses the item | Try again in a moment. If it keeps failing, check the share |
 | `INVALID_SELECTION`: make sure no other device has the item open, then run `recover-claim` again with `--yes` | There's no terminal to ask in, and `--yes` wasn't given | Do steps 1 and 2, then run it in a terminal or with `--yes` |
 
 A free item has nothing to clear: `recover-claim` says so and exits with `0`.

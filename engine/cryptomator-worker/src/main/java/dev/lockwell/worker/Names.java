@@ -13,12 +13,15 @@ import java.util.Set;
  * (U+0000 to U+001F), no trailing dot or space, not a Windows device name (also with
  * superscript digits and any extension, case-insensitive), at most 255 UTF-16 units and 255
  * UTF-8 bytes. The worker also rejects unpaired surrogates, which can't be stored as UTF-8.
+ * The device names are {@code CON}, {@code PRN}, {@code AUX}, {@code NUL}, {@code CONIN$},
+ * {@code CONOUT$}, and {@code COM} or {@code LPT} with a digit: opening a file of that name on
+ * Windows can open the device (the console, for the 2 {@code CON...$} names) instead.
  */
 final class Names {
 
     static final int MAX_UNITS = 255;
     private static final String FORBIDDEN = "<>:\"|?*/\\";
-    private static final Set<String> RESERVED_BASES = Set.of("CON", "PRN", "AUX", "NUL");
+    private static final Set<String> RESERVED_BASES = Set.of("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$");
 
     private Names() {
     }
@@ -106,10 +109,56 @@ final class Names {
     }
 
     /**
-     * Key for collision detection inside one directory: NFC, then lowercase. Two names with the
-     * same key can't coexist on a case-insensitive or normalising filesystem.
+     * Key for collision detection inside one directory: NFC, lowercase, then NFC again, as
+     * {@code lockwell_storage::names::collision_key}. Two names with the same key can't coexist
+     * on a case-insensitive or normalising filesystem.
      */
     static String collisionKey(String name) {
-        return nfc(name).toLowerCase(Locale.ROOT);
+        return nfc(nfc(name).toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * The wider key of {@code lockwell_storage::names}: NFC, uppercase, lowercase, then NFC
+     * again. It also matches names that file systems with full case folding take for one
+     * ({@code ß} and {@code ss}, {@code ı} and {@code i}). Lockwell's scan refuses a pair when
+     * either key matches.
+     */
+    static String foldKey(String name) {
+        return nfc(nfc(name).toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * True for a name Lockwell keeps for itself, as {@code lockwell_core::layout::is_reserved_name}:
+     * {@code .lockwell-data}, or one that holds {@code .lockwell-retired-},
+     * {@code .lockwell-restoring-} or {@code .lockwell-tmp-}, ignoring ASCII letter case.
+     * Lockwell's scan refuses them at every depth.
+     */
+    static boolean isReserved(String name) {
+        String lower = asciiLowercase(name);
+        return lower.equals(".lockwell-data") || lower.contains(".lockwell-retired-")
+                || lower.contains(".lockwell-restoring-") || lower.contains(".lockwell-tmp-");
+    }
+
+    private static String asciiLowercase(String name) {
+        char[] chars = name.toCharArray();
+        for (int i = 0; i < chars.length; i++) {
+            if (chars[i] >= 'A' && chars[i] <= 'Z') {
+                chars[i] = (char) (chars[i] + ('a' - 'A'));
+            }
+        }
+        return new String(chars);
+    }
+
+    /**
+     * Returns a short reason if an item may not get {@code name}, an NFC name, on a mount, else
+     * null: the portable name rule ({@link #problem}) and Lockwell's reserved names. Remove
+     * protection refuses both. Never echoes the name.
+     */
+    static String newNameProblem(String name) {
+        String problem = problem(name);
+        if (problem != null) {
+            return problem;
+        }
+        return isReserved(name) ? "a name is reserved by Lockwell" : null;
     }
 }

@@ -11,12 +11,29 @@ Status: binding contract between `crates/engine-api` (Rust client) and
 - Launch: `java <hardening flags> -jar lockwell-worker.jar`. No other
   arguments. Paths, passwords and options never go on the command line or in
   environment variables.
+- Environment: only an allow-list of the controller's variables (`WORKER_ENV` in
+  `crates/engine-api/src/worker.rs`): the search path, the home and temporary folders, the
+  user's names, the locale, `XDG_RUNTIME_DIR`, and on Windows the system folders and settings
+  system libraries expect. Everything else is left out, so nothing that injects code or options
+  into the JVM, the C library or the dynamic linker (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`,
+  `JDK_JAVA_OPTIONS`, `CLASSPATH`, `_JAVA_SPLASH_FILE`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
+  `DYLD_*` and others) reaches the worker. On Linux without a UTF-8 locale the client adds
+  `LC_ALL=C.UTF-8`, because Java reads file names in the locale's character set there.
 - Hardening flags set by the Rust client: `-XX:+DisableAttachMechanism`,
   `-XX:-CreateCoredumpOnCrash`, `-XX:+DisplayVMOutputToStderr`, `-Xlog:disable`,
   `-Xlog:all=warning:stderr`, `-XX:ErrorFile=<private per-user dir>/hs_err_%p.log`,
   `-XX:ReplayDataFile=<private per-user dir>/replay_pid%p.log`, `-Xmx512m`, `-Xss2m`,
   `-XX:+UseSerialGC`, `--enable-native-access=ALL-UNNAMED`, `-Dfile.encoding=UTF-8`,
-  `-Dstdout.encoding=UTF-8`.
+  `-Dstdout.encoding=UTF-8`, and on macOS and Linux `-Xrs`.
+  - macOS and Linux: the worker starts with SIGHUP, SIGINT and SIGTERM ignored, in a process
+    group of its own, and `-Xrs` keeps the JVM from handling them. Logout and shutdown send
+    SIGTERM to every process at once, and the controller still needs its workers to lock
+    cleanly. The controller stops workers through stdin, never by signal, so a worker whose
+    controller died still ends by itself (stdin EOF, below).
+  - Windows: the worker is started outside the job object of the controller where the job
+    allows it (`CREATE_BREAKAWAY_FROM_JOB`, tried again without it when the job refuses). A
+    host that closes its job, such as an SSH session or a CI runner, would otherwise end the
+    worker with its drive mounted. The controller is started the same way.
   - A JIT compiler crash writes a replay file as well as the crash log. Without
     `ReplayDataFile` it lands in the working directory or the temp directory, which is shared
     on Linux.
@@ -35,6 +52,13 @@ Status: binding contract between `crates/engine-api` (Rust client) and
     with a message that names the runtime or the worker and asks for a folder whose path uses
     only ASCII characters. With the UTF-8 code page (65001) every valid path passes. The crash
     file directory isn't checked: the JVM starts anyway and uses the fallback above.
+- Before it reads the first request, the worker keeps its own memory out of crash dumps
+  (threat model T7, `Hardening`): on macOS and Linux no core file (`RLIMIT_CORE` 0, also the
+  hard limit), and on Linux not dumpable (`PR_SET_DUMPABLE` 0). The controller sets both for
+  itself, but the dumpable flag goes back to 1 when a program starts, and a `core_pattern` that
+  pipes to a crash collector (apport, systemd-coredump) ignores the core limit. Not dumpable
+  also keeps other processes of the user from attaching to the worker or reading its memory.
+  A step that fails is logged and the worker goes on.
 - stdin carries requests. stdout carries responses and events. stderr carries
   diagnostic log lines only. The worker never writes anything else to stdout.
   - The JVM itself writes to stdout by default: unified logging starts as
@@ -45,7 +69,8 @@ Status: binding contract between `crates/engine-api` (Rust client) and
 - stdin EOF means the controller is gone. The worker then closes every handle, tries a
   graceful unmount of every mount, and exits. If a graceful unmount fails because files
   are open, it keeps that mount alive and retries every 10 seconds until it succeeds.
-  It never force-unmounts. The running request is cancelled at its next safe point and
+  It never force-unmounts, except a Windows drive that failed the privacy check (section
+  4.11). The running request is cancelled at its next safe point and
   requests that haven't started are dropped without an answer. A controller that wants
   answers sends `shutdown` and waits for it instead of closing stdin.
 
@@ -84,6 +109,22 @@ Error response:
 
 ```json
 {"v":1,"id":7,"ok":false,"error":{"code":"AUTH_FAILED_OR_KEY_METADATA_INVALID","message":"wrong password or damaged key file"}}
+```
+
+An error about 1 entry of a tree walk names it in `path`, apart from the message: the entry's
+relative path in the grammar of section 3, or the folder that holds it when the entry's own
+name can't be written in that grammar. `importTree` and `exportTree` add it to every error
+that stops the walk at an entry, whatever its code, except `CANCELLED`: a name that isn't
+portable, the second of 2 names that differ only in letter case or Unicode form, a link or
+special file, a name collision in `destRoot` (all `PATH_UNSAFE`), and a file or folder that
+can't be read, written or listed (`PERMISSION_DENIED` for an encrypted file whose permissions
+don't let the worker read it, `VERIFICATION_FAILED`, a storage error). So the user knows which
+item to rename, move, delete or look at. It's left out everywhere else, and for an error at
+the root of the walk. The path may hold decrypted names: a client may show it to the user, but
+never logs it or puts it in an error message. Clients that don't know the field ignore it.
+
+```json
+{"v":1,"id":9,"ok":false,"error":{"code":"PATH_UNSAFE","message":"a name contains a character that isn't allowed on every platform","path":"Minutes/Meeting 12:08.txt"}}
 ```
 
 Event line:
@@ -131,10 +172,13 @@ Event line:
 - Names: `importTree` and `exportTree` refuse names that aren't portable to Windows, macOS and
   Linux with `PATH_UNSAFE`, using the rule of `lockwell_storage::names::check_portable_name`:
   not empty, `.` or `..`, no character below U+0020, none of `< > : " | ? * / \`, no trailing dot or
-  space, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to
-  `LPT9` and the superscript digit forms, with any extension, any case), at most 255 UTF-16
-  units and 255 UTF-8 bytes. Two names in one folder that are equal after NFC and lowercasing
-  are refused with `PATH_UNSAFE` too.
+  space, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to
+  `COM9`, `LPT0` to `LPT9` and the superscript digit forms, with any extension, any case), at most 255 UTF-16
+  units and 255 UTF-8 bytes. Two names in one folder that are equal after NFC and lowercasing,
+  or after NFC, uppercasing and lowercasing (full case folding: `Straße` and `STRASSE`, the 2
+  keys of `lockwell_storage::names`), are refused with `PATH_UNSAFE` too. The error names the
+  entry (`path`, section 2). A mount refuses such names when a program makes them (section
+  4.11).
 - Handles (`handle`) are opaque random strings (32 hex characters) issued by the worker.
   A handle is bound to the worker process and to one opened vault. Unknown handles give
   `PROTOCOL`.
@@ -157,7 +201,8 @@ Request: `{}`. Result:
 {"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.8.0","javaVersion":"25.0.5",
  "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,"exportTree":true,
                  "rewrap":true,"importFile":true,"exportFile":true,"metadata":true,"mountRoot":true,
-                 "auditVault":true,"mountActivity":true,"failedWrites":true,"mount":true,"mountProviders":["WinFsp"]}}
+                 "auditVault":true,"mountActivity":true,"failedWrites":true,"readOnlySwitch":true,"mount":true,
+                 "mountProviders":["WinFsp"]}}
 ```
 
 `mount` is true only when at least one supported, local-only mount provider reports
@@ -168,7 +213,8 @@ itself available on this machine. `mountProviders` lists the available ones.
 they're new operations and a new optional field. `auditVault` (4.18) and `mountActivity`
 (4.17) were added the same way. `failedWrites` was added the same way too: it says that the
 `unmount` result carries `failedWrites` and `mounted`, and the `mountActivity` result
-`failedWrites` (section 4.11). A worker that doesn't report a flag doesn't
+`failedWrites` (section 4.11). `readOnlySwitch` (`setReadOnly`, 4.19) was added the same way.
+A worker that doesn't report a flag doesn't
 have the feature, and the Rust client refuses it locally (section 6). A worker without
 `failedWrites` answers `unmount` with `status` alone, which the Rust client reads as no failed
 writes and a mount state it knows only for `clean`. A worker without
@@ -257,7 +303,8 @@ Request: `{"handle": "...", "sourceRoot": "..."}`.
   attributes and Unix permission bits aren't carried, and no request or event field holds
   them (`docs/limitations.md` section 10 says why).
 - Refuses symbolic links, junctions, reparse points and special files: stops with
-  `PATH_UNSAFE`. Names that aren't valid in the vault give `PATH_UNSAFE`.
+  `PATH_UNSAFE`. Names that aren't valid in the vault give `PATH_UNSAFE`. Each of these errors
+  names the entry (`path`, section 2).
 - Emits one `entry` event per copied item. For files, `size` and `sha256` describe the
   bytes the worker actually read from the source during the copy.
 - Emits `progress` events at most every 250 ms.
@@ -288,7 +335,8 @@ Request: `{"handle": "...", "destRoot": "..."}`.
   storage and restoring last-modified times. New files get the default attributes and
   permissions of `destRoot`'s file system, so a file that was read-only comes back writable.
   Names are written in NFC. A symbolic link in the
-  vault stops the export with `PATH_UNSAFE`, and so does a name collision inside `destRoot`.
+  vault stops the export with `PATH_UNSAFE`, and so does a name collision inside `destRoot`
+  or a name section 3 refuses. Each of these errors names the entry (`path`, section 2).
 - Emits `entry` events with the hash of the bytes written. Progress and cancellation as
   for `importTree`.
 - On failure the worker leaves `destRoot` in place for the controller to inspect and
@@ -346,9 +394,18 @@ Request: `{"vaultDir": "...", "operationId": "...", "newPassword": "..."}`.
   outcome is unknown and the error is `WRITE_OUTCOME_UNKNOWN`.
 - Result: `{}`.
 
-### 4.10 `rewrapFinish` and `rewrapAbort`
+### 4.10 `rewrapFinish`, `rewrapAbort` and `rewrapStatus`
 
-`rewrapFinish {"vaultDir","operationId","newPassword","oldPassword"}`: checks that the
+Whether a change was committed is decided from its own key files, never from which
+password opens the vault. A staged file that differs from the live one, or a backup equal
+to it, means the live file was never replaced. A backup that differs from the live file,
+or a staged file equal to it (a replace that left the name behind), means it was.
+
+`rewrapFinish {"vaultDir","operationId","newPassword","oldPassword"}`: refuses with
+`RECOVERY_REQUIRED`, changing nothing, when the files show the commit didn't happen. With
+no live key file, a staged file without a backup is the only key file: a copy of it is
+written to the live name first (as every key file is written, see 4.8). A backup means the
+replace never finished: `RECOVERY_REQUIRED`. Then it checks that the
 live file accepts `newPassword` (`AUTH_FAILED_OR_KEY_METADATA_INVALID` otherwise) and
 rejects `oldPassword` (`VERIFICATION_FAILED` otherwise), then deletes the `lockwell-old-`
 backup and any leftover `lockwell-new-` file for this operation. It also deletes every
@@ -360,11 +417,23 @@ Result: `{"oldPasswordRejected": true}`. The value is always true: a live file t
 accepts the old password is an error, never `false`.
 
 `rewrapAbort {"vaultDir","operationId"}`: if a `lockwell-old-` backup exists and differs
-from the live file (the commit happened), it changes nothing and gives `RECOVERY_REQUIRED`.
-Otherwise it deletes the `lockwell-new-` file, the backup (byte-identical to the live file,
-so nothing is lost) and their temporary files, whichever exist. It never touches the live
-file. Result: `{}`. Before 2026-12-05 the backup was kept, which left a second key file that
-opened with the same password for good.
+from the live file, or the `lockwell-new-` file is byte-identical to it (the commit
+happened), it changes nothing and gives `RECOVERY_REQUIRED`. Otherwise it deletes the
+`lockwell-new-` file, the backup (byte-identical to the live file, so nothing is lost) and
+their temporary files, whichever exist. It never changes an existing live file. A replace
+that isn't crash-safe (FAT, exFAT, some SMB servers) can leave no live file: then a copy
+of the backup, the live file as it was before the change, is written to the live name
+first. Without a backup the staged file may be the only key file left, so nothing is
+deleted and the answer is `RECOVERY_REQUIRED`. Result: `{}`. Before 2026-12-05 the backup
+was kept, which left a second key file that opened with the same password for good.
+
+`rewrapStatus {"vaultDir","operationId"}`: reads, without a password and without changing
+anything, which key files of this operation exist and how each compares with the live file
+byte for byte. Result:
+`{"live": true, "staged": "missing" | "sameAsLive" | "differs", "backup": ...}`, where
+`differs` is also the answer when there's no live file. No key is unwrapped. Part of the
+`rewrap` capability from 2026-12-08: an older worker answers `PROTOCOL` (unknown op), and
+recovery then stops without changing anything.
 
 ### 4.11 `mount` and `unmount`
 
@@ -405,11 +474,18 @@ The mount is private to the current user (plan section 4.4, threat model T6):
   read-only mount, instead of WinFsp's own read-only switch, which uses a mask that lets
   everyone read). Items then show as `0700` (`0500`).
 - After the mount is ready, the worker reads the access control list Windows reports for the
-  mount root. Its owner must be the current user, and no entry for any other account but
-  SYSTEM may allow reading, writing, running, deleting or changing anything. The baseline
+  mount root. Its owner must be the current user, compared by security ID with the user of the
+  worker's own access token (`GetFileSecurityW` and `GetTokenInformation`), not looked up by
+  name, which can fail for Microsoft Entra ID accounts or find another account of the same
+  name. No entry for any other account but SYSTEM may allow reading, writing, running,
+  deleting or changing anything. The baseline
   WinFsp gives Everyone on every item (read attributes, the access list, extended attributes,
   synchronize) is allowed: fuse-nio-adapter turns extended attributes off on Windows. If the
-  check fails, the worker unmounts again and answers `MOUNT_FAILED`. A provider without mount
+  check fails, the worker removes the drive by force at once (WinFsp's forced unmount), also
+  while another account holds a file open on it: the drive is seconds old and was never handed
+  out, so nothing of the user's can be pending. Then it answers `MOUNT_FAILED`. If even the
+  forced unmount fails, every later `unmount`, `shutdown` and the cleanup after stdin ends force
+  it again. A provider without mount
   flags can't be made private on Windows and also gives `MOUNT_FAILED`.
 - On macOS and Linux, a FUSE mount without `allow_other` is only reachable by the user who
   mounted it, and the mount folder must be private (checked above).
@@ -432,11 +508,44 @@ to the root folder (`CountingFileSystem` with a root):
 Without `root` the view behaves as before: links in a vault made by another client are followed
 the way cryptofs follows them.
 
-On every mount, with or without `root`, new links (symbolic and hard) can't be created: the
-program gets access denied. Lockwell can't restore a vault that holds a link (remove
-protection stops with `PATH_UNSAFE`), so a package manager or version control tool on macOS
-or Linux that makes one gets an error then, instead of a vault that can't be turned back
-into a folder later.
+On every mount, with or without `root`, new links (symbolic and hard) can't be created.
+Lockwell can't restore a vault that holds a link (remove protection stops with `PATH_UNSAFE`),
+so a package manager or version control tool on macOS or Linux that makes one gets an error
+then, instead of a vault that can't be turned back into a folder later. The counting view
+refuses them with access denied. On macOS and Linux a program gets `EPERM` ("Operation not
+permitted") for a symbolic link, what a file system without links answers. jfuse 0.8.1 has no
+`link` callback, so libfuse answers a hard link with `ENOSYS`: Linux's FUSE module turns that
+into `EPERM` too, and macOS passes on "Function not implemented" (measured with FUSE 3 on
+Ubuntu 24.04 and macFUSE 5.5 on macOS 26). On Windows the provider turns the refusal into an
+I/O error.
+
+The same goes for names (`NameGuard`). A new name that the name rule of section 3 refuses, or
+that Lockwell reserves (`.lockwell-data`, names with `.lockwell-retired-`,
+`.lockwell-restoring-` or `.lockwell-tmp-`, as `lockwell_core::layout::is_reserved_name`), is
+refused when a file or folder is created, or renamed or copied to a name that isn't there yet:
+`EINVAL` on macOS and Linux. So is a name that differs from another one in its folder only in
+letter case or Unicode form, by either key of section 3: `EEXIST`. The view checks it, so every
+provider gets the rule. On Windows, where the provider can't be given these errors, the program
+gets an I/O error, and Windows refuses most such names itself. Names already in the vault keep
+working: they open, change, rename away and delete as before, and replacing an item by its
+exact name is no new name. To find twins the view lists a folder once and keeps a 64-bit hash
+of each key of each name (about 20 bytes a name, never logged), updated with each change
+through the mount. A taken hash doesn't refuse a name by itself: the folder is listed again,
+and a twin found there is looked up before the name is refused. At most 64 folders and
+1,000,000 names are kept. A folder with more names isn't checked for twins: listing it for
+every new name would stall the programs that use it (0.7 seconds per new file at 250,000
+names). Remove protection still refuses such twins, naming them. The check and the change
+happen under the lock of the folder (and of the source folder of a move, taken in path order),
+so 2 programs can't make twins in 1 folder at the same moment, and a folder that takes long to
+list holds up only the changes in that folder.
+
+A new file gets read and write permission for its owner, and a new folder search permission
+too, whatever mode the program asked for. fuse-nio-adapter passes the mode on and cryptofs
+gives it to the encrypted file, while `chmod` changes nothing (below). So `0444` (git's
+objects, files from archives) made later opens for writing fail with `EROFS` and `git add`
+failed, and `0200` or `0000` left an encrypted file that remove protection couldn't read.
+Files made before this keep their mode: remove protection then stops with `PERMISSION_DENIED`
+naming the file (section 2).
 
 A file channel opened for writing forces its file to storage before it closes, also when
 nothing was written through it: cryptofs writes a new file's header, and a truncation on
@@ -448,10 +557,13 @@ share that went away) until the next flush, force or close of that file. fuse-ni
 forces a file only in its FUSE `release`, where it logs the error, and every kernel ignores what
 `release` answers. So the worker counts them itself:
 
-- A channel opened for writing whose force or close fails adds its file to the failed writes.
-  A failed close of an output stream counts the same way. Each file counts once, however many
-  of its handles fail: the worker keeps the path the file had in the vault when it was opened,
-  in its own memory only.
+- A channel opened for writing whose write, truncation, transfer into the file, writable
+  mapping, force or close fails adds its file to the failed writes. A failed write, flush or
+  close of an output stream counts the same way. A write can fail on its own, when cryptofs
+  can't load the chunk it changes (a share that went away for a moment), after the kernel
+  told the program it worked (macOS and Windows cache writes), and the next force can then
+  succeed. Each file counts once, however many of its handles fail: the worker keeps the path
+  the file had in the vault when it was opened, in its own memory only.
 - The count belongs to the handle and stays until `close`: every `unmount` reports it as
   `failedWrites`, also a repeated one, and `mountActivity` reports it while the mount is there.
   No name is ever reported or logged, only the number.
@@ -473,11 +585,37 @@ On macOS and Linux the worker doesn't use fuse-nio-adapter's own mount providers
 mount the way they do (`MacFuseMount` for macFUSE through FSKit or, before macOS 15.4, its kernel
 extension, `LinuxFuseMount` for Linux), with the same library, names, flags and program name, and
 serves their file system wrapped (`LockwellFuseAdapter`): the flush above, the unmount rules
-above, and on Linux a `rename` that answers `EINVAL` to any `renameat2` flag. fuse-nio-adapter 7.1.0 ignores the
-flags and replaces the target, so `RENAME_EXCHANGE` (`mv --exchange a b`) destroyed `b`.
-Programs fall back to a plain rename when they get `EINVAL`. jfuse's macOS binding passes no
-rename flags. On a read-only FSKit mount `chown` is refused with `EROFS`, like every other
-change (on a read-write one it's accepted and ignored, see `FskitAdapter`).
+above, the name errors above, and:
+
+- On Linux a `rename` that answers `EINVAL` to any `renameat2` flag. fuse-nio-adapter 7.1.0
+  ignores the flags and replaces the target, so `RENAME_EXCHANGE` (`mv --exchange a b`)
+  destroyed `b`. Programs fall back to a plain rename when they get `EINVAL`.
+- On macOS no flag gets that far. FSKit hands `renamex_np` with `RENAME_SWAP` to macFUSE as a
+  plain rename over the target, although the volume reports no swap support, so the target is
+  replaced and the program is told it worked. A `renamex` callback registered with libfuse
+  sees the same (measured with macFUSE 5.5 on macOS 26), so the worker registers none.
+  `RENAME_EXCL` onto an existing item is refused by the kernel (`EEXIST`) and `exchangedata`
+  with `ENOTSUP`. Only a fix in macFUSE or FSKit can refuse the swap.
+- An `rmdir` that deletes only an empty folder, counting every entry, and never anything in
+  it. fuse-nio-adapter's deleted the folder's `._*` and `.DS_Store` files first, also when they
+  were all it held (or when the `rmdir` then failed), and FSKit mounts hide those names, so a
+  tool that removes "empty" folders deleted protected files for good. A folder with any entry
+  now gives `ENOTEMPTY`. On Windows, fuse-nio-adapter's `rmdir` still runs, but WinFsp only
+  calls it for a folder whose listing (which shows those names there) was empty when the
+  delete was requested.
+- A `chmod` that's accepted and changes nothing, like `chown`: fuse-nio-adapter's changed the
+  permissions of the encrypted file in storage, and `chmod 000` could stop a later restore. On
+  a read-only FSKit mount `chown` and `chmod` are refused with `EROFS`, like every other change.
+- macFUSE's library (`/usr/local/lib/libfuse.2.dylib`) is loaded only when the file and every
+  folder above it, as named and as links resolve, belong to root or to the user and can't be
+  changed by other accounts, by their group only when that's `wheel` or `admin`. The same goes
+  for the files of macFUSE's bundle the library loads and runs, where they exist: its mount
+  framework (`/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/Versions/A/MFMount`)
+  and its mount helper (`.../Contents/Resources/mount_macfuse`). Otherwise `mount` answers
+  `DEPENDENCY_MISSING`, with a message that names the first item that fails, its owner or group,
+  and the command an administrator can run: `sudo chown -h root <item>`, `sudo chmod g-w
+  <item>` or `sudo chmod o-w <item>`, or to reinstall macFUSE when the item can't be checked.
+  A Homebrew set up by another account on an Intel Mac owns `/usr/local/lib`, for example.
 
 Java programs on a Windows mount: `java.nio.file.Files.move` without `ATOMIC_MOVE` compares the
 volume serial number and file index of source and target first and does nothing if they're
@@ -501,9 +639,15 @@ avoid it in JetBrains IDEs (turn off "safe write").
   or failed writes, the FUSE loop didn't stop within 10 seconds, or the vault flush failed.
 - An externally ejected read-only volume can report `clean` once its resources have closed.
   A writable volume also needs zero open handles, zero failed writes and a successful flush.
+  Open handles count at the moment the volume went away, not when the worker's unmount runs:
+  a forced eject (`umount -f`, `diskutil unmount force`) ends the FUSE session without closing
+  the files programs have open, and fuse-nio-adapter closes them itself then, so afterwards
+  nothing looks open. The worker keeps what was open when the session ended (measured with
+  macFUSE 5.5 on macOS 26: the program's next write fails with `EIO`).
 - That uncertainty sticks to the handle. Every later `unmount` answers `uncertain` with
   `mounted: false`, and `shutdown` answers `WRITE_OUTCOME_UNKNOWN` (section 4.13), never clean:
-  a retry would otherwise find nothing to do and look clean.
+  a retry would otherwise find nothing to do and look clean. If the handle is mounted again,
+  the unmount of that mount answers `uncertain` too, never `clean`.
 - A handle that isn't mounted, and never ended uncertain, gives `clean`.
 - `mounted` is whether the mount is still there after this call. `failedWrites` is the handle's
   count of failed writes (above).
@@ -541,7 +685,8 @@ Open files block the unmount (plan section 6.4, "Close files to lock"):
 - With nothing open, the provider's own graceful unmount runs. If it refuses as busy
   (WinFsp: unsaved changes or a running operation on the root. Linux and macOS: "Device or
   resource busy"), the worker asks again every 250 ms until the same 3 seconds are up, then
-  answers `openHandles`. Other failures are answered at once. Nothing is ever forced.
+  answers `openHandles`. Other failures are answered at once. Nothing is ever forced, apart
+  from a Windows drive that failed the privacy check (above).
 - The count is checked just before the provider unmounts. A file that a program opens in the
   few milliseconds between that check and the unmount isn't seen.
 - Every graceful unmount works this way: `unmount`, `shutdown` (section 4.13) and the
@@ -571,7 +716,8 @@ The worker build pins integrations-api 1.10.1 and fuse-nio-adapter 7.1.0:
   so files in use give `openHandles` there too instead of `uncertain`.
 - On macOS, `Mount.close()` force-unmounts when a graceful unmount hasn't succeeded yet, and
   the shared `close()` stops the FUSE loop whatever is open. The worker calls `close()` only
-  after `unmount()` succeeded and never calls `unmountForced()`.
+  after `unmount()` succeeded and calls `unmountForced()` only for a Windows drive that failed
+  the privacy check.
 - A read-only mount (`readOnly: true`) is enforced by the counting view itself: opening for
   writing, creating, deleting, moving, copying to and setting attributes (also through an
   attribute view) are refused with access denied, whatever the provider does. The
@@ -631,6 +777,29 @@ The Rust workflows require `hiddenItems: 0` before they delete an original after
 (every verifying listing) and before they delete a package after a restore (right before the
 package is moved aside, and again on the moved package). A restore that keeps the package
 doesn't require it: nothing is deleted, and every readable file is restored.
+
+### 4.19 `setReadOnly`
+
+`setReadOnly {"handle"}`: the handle's mount refuses every change from now on, until the
+handle closes. Result: `{}`. A handle that isn't mounted gives `INVALID_SELECTION`.
+
+- Refused like on a read-only mount (4.11): opening for writing, creating, deleting, moving,
+  copying to and setting attributes, with access denied. A file that was open for writing
+  before the switch refuses every further write, truncation and writable mapping too. Programs
+  on macOS (FSKit) and Linux (FUSE 3) see an input/output error (measured).
+- Reading still works. What was written before the switch is still forced at its close, and
+  `unmount` still writes out the volume as for any read-write mount.
+- A refused change that would have saved data counts its file once in `failedWrites` (4.11),
+  so the lock reports it like any other lost change: a write or truncation through a file open
+  from before, an open that truncates a file or creates a new one, and a copy. The kernel may
+  have taken a refused write into its own cache first (macOS), so the program may hear about it
+  only at the close, or not at all. Other refusals don't count, as no data is lost that the
+  program doesn't hear about at once: opening for writing without writing (programs do that to
+  read, or to check access), a time or attribute change, a writable mapping, a delete, a move
+  and a new folder.
+- The controller sends it when the item's claim was cleared or taken over on another device
+  while it was unlocked here, so 2 devices never write the item at once. It then locks the
+  item as soon as its files are closed.
 
 ### 4.12 `cancel`
 
@@ -795,8 +964,8 @@ requests are `InnerStr` values, whose `Debug` output shows only their length, an
 output of a `readMetadata` result hides the document.
 
 The `VaultEngine` trait gives the newer methods (`mount_with_root`, `import_file`,
-`export_file`, `write_metadata`, `read_metadata`, `audit_vault`, `mount_activity`, `has_exited`
-and `unmount_outcome`) default implementations, so engines and wrappers written before them still
+`export_file`, `write_metadata`, `read_metadata`, `audit_vault`, `mount_activity`,
+`set_read_only`, `has_exited` and `unmount_outcome`) default implementations, so engines and wrappers written before them still
 compile. The defaults fail closed with `INTERNAL` (only `mount_with_root` with no root is
 served, by `mount`), and `has_exited` says false. A wrapper must forward all of them.
 
@@ -831,12 +1000,23 @@ acts on it:
   of a session that ended) as a lock notice in the catalogue, and starts
   `lockwell-desktop lock-warning <launcher>`, which shows it. A `lockwell://` URL can't ask for
   that window. Without the desktop app, `lockwell sessions` shows the notices. Showing one
-  dismisses it (`listLockNotices`, `dismissLockNotice`).
+  dismisses it (`listLockNotices`, then `dismissLockNotice` with its `atUnix`). A later lock
+  adds to the item's notice and gives it a later `atUnix`, so that one stays until it's shown.
+- A session whose claim was cleared or taken over on another device is switched to read-only
+  at once (`set_read_only`, 4.19), the user is told, and it locks as soon as its files are
+  closed. Until then its status stays `RECOVERY_REQUIRED`, and the lock reports the changes the
+  switch refused as failed writes. A session whose worker exited is locked at the next check,
+  which ends it as above, so its heartbeat doesn't keep telling other devices it's in use.
 
-On Unix every worker starts in a process group of its own (`process_group(0)`). Ctrl-C or a
-hang-up in the terminal that started the controller then doesn't reach the workers, which would
-otherwise end through the JVM's signal handler with no graceful unmount of the mounts they
-serve. The controller stops workers through the protocol, never by signal.
+On Unix every worker starts in a process group of its own (`process_group(0)`), with the
+termination signals ignored and `-Xrs` (section 1). Ctrl-C or a hang-up in the terminal that
+started the controller then doesn't reach the workers, and neither does the SIGTERM of a logout,
+which would otherwise end them through the JVM's signal handler with no graceful unmount of the
+mounts they serve. The controller stops workers through the protocol, never by signal.
+
+`WorkerConfig::discover` looks for the runtime and the worker next to the real program
+(`program_path`): on macOS and Linux a program started through a link resolves it first, so
+files someone put next to the link are never started.
 
 Release builds ignore `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR` (`WorkerConfig::discover`)
 and only start the runtime and the worker installed next to the program. The worker receives
@@ -859,7 +1039,8 @@ on a real vault) and `WorkerEndToEndIT.fileOpsMetadataAndMountRootOverTheProtoco
 With `LOCKWELL_EXPECT_MOUNT=1`, real mounts are tested too: the worker's `MountIT` (run by
 `mvn verify`, skipped where no provider is installed, with
 `aSaveThatCantReachStorageIsCounted`, which runs the worker under a file size limit so a large
-save fails, and on Linux `renameFlagsAreRefusedOnLinux` and
+save fails, `aMountSwitchedToReadOnlyRefusesChangesAndCountsThem` (4.19), and on Linux
+`renameFlagsAreRefusedOnLinux` and
 `aReadOnlyLinuxMountIsReadOnlyInTheKernel`), `real_worker.rs`
 `mount_reads_writes_and_refuses_unmount_while_a_file_is_open` and
 `mount_with_a_content_root_shows_only_the_content_folder`, and the operations test

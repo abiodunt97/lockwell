@@ -92,8 +92,11 @@ Status values:
   doesn't is in [COVERAGE.md](COVERAGE.md). The native, shell and SMB parts still need
   their runs.
 
-Building blocks reflect the repository on 2026-12-05. Update this table when a suite
-lands, and link the run evidence.
+The **CLI part passed** results come from the Windows run of `run_e2e.ps1` on
+2026-12-05, and the building blocks from the repository on that day. Since then the same
+workflows pass their Rust and worker tests with real mounts on macOS and Linux
+(2026-12-09), but `run_e2e.ps1` hasn't run again, and it runs on Windows only. Update this
+table when a suite lands, and link the run evidence.
 
 | AC | Scenario | Pass condition (short) | Suites | Status | Building blocks today |
 | --- | --- | --- | --- | --- | --- |

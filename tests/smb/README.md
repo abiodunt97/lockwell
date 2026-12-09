@@ -7,9 +7,11 @@ real UGREEN NAS, over LAN and over Tailscale, which the release gates require.
 **Synthetic data only.** Never copy real files to this share, and never point these
 steps at a share that holds real data.
 
-Status: the compose file passes `docker compose config`. The container and `smb.conf`
-haven't been started or checked with `testparm` yet. No Lockwell SMB test suite
-exists yet (see [../README.md](../README.md)).
+Status: the compose file passes `docker compose config`. The image (Samba 4.23.10) ran
+with this `smb.conf` from macOS 26 on 2026-12-08, mounted with `mount_smbfs`, and from
+the Linux CIFS client in a container, and again on 2026-12-09 with and without `fruit`.
+No full Lockwell SMB test suite exists yet (see [../README.md](../README.md)).
+`LOCKWELL_SMB_DIR` runs 1 worker mount test and 2 storage tests (below).
 
 ## Files
 
@@ -122,6 +124,15 @@ LOCKWELL_SMB_DIR="$HOME/mnt/lockwelltest" LOCKWELL_EXPECT_MOUNT=1 \
   mvn -Dit.test=MountIT#unmountRefusesWhileAFileIsOpenAndSucceedsOnceItIsClosed verify
 ```
 
+The same variable runs 2 storage tests: the scan's network share warning, and folders
+that a Mac gives the same made-up file ID (`A/B` and `B/A`, `2025/01` and `2024/02`) are
+scanned and removed as different items. Each creates and removes a uniquely named folder
+too.
+
+```sh
+LOCKWELL_SMB_DIR="$HOME/mnt/lockwelltest" cargo test -p lockwell-storage --test scan
+```
+
 ## Check the share with a fixture
 
 This works today and needs nothing from Lockwell. It checks that Unicode names (NFC
@@ -138,10 +149,29 @@ client pair. Write it down here before testing Lockwell on top of it.
 
 ## Known behaviours to test against
 
-- **Server-side links are invisible.** With `follow symlinks = yes` (Samba default) a
-  symlink created on the server looks like a normal file or folder to every client.
-  Client-side no-follow checks can't catch it. Hostile-input tests (AC-17) must cover
-  this case and document it.
+- **Server-side links are invisible.** With `follow symlinks = yes` (Samba default, and
+  this `smb.conf`) a symlink created on the server looks like a normal file or folder to
+  every client. Client-side no-follow checks can't catch it, and cleanup after protecting
+  deletes the link's target, outside the folder. Lockwell needs `follow symlinks = no` on
+  shares that hold protected items ([limitations.md](../../docs/limitations.md) section 11).
+  Hostile-input tests (AC-17) must cover this case. What was seen from macOS 26 with Samba
+  4.23.10 on 2026-12-08:
+  - `follow symlinks = no`: links don't show at all. Cleanup stops at the selected folder,
+    which still holds them.
+  - `unix extensions = yes` (in Samba 4.23 `smb1 unix extensions`): no difference for a
+    Mac over SMB 3. The SMB3 POSIX extensions (`smb3 unix extensions`, on by default) show
+    links as links to Linux mounted with `-o posix`, and the scan refuses them. A Mac
+    doesn't use them.
+  - With `fruit` loaded and `fruit:zero_file_id` at its default, a Mac makes up its own
+    file IDs, so a link and its target look like 2 items. Without `fruit`, or with
+    `fruit:zero_file_id = no`, it shows the server's, and the scan refuses a link to
+    something else in the selected folder, or to the folder itself or a folder above it.
+    The Linux CIFS client mounted with the default `serverino` shows the server's inode
+    numbers (`fruit` included, tested with Samba 4.23), so the scan refuses such a link
+    there too. Mounted with `noserverino` it keeps no file IDs, so nothing shows there.
+  - To try it, make the links inside the container, for example
+    `docker compose exec samba ln -s ../other /shared/sel/out`. Every protect on the share
+    shows the network share warning.
 - **Case-insensitive names.** `case sensitive = auto` makes names that differ only by
   case collide for Windows and macOS clients.
 - **Normalization.** macOS clients may send NFD names and Windows clients NFC. The
@@ -155,8 +185,7 @@ client pair. Write it down here before testing Lockwell on top of it.
 
 ## Planned SMB suite
 
-Planned, not started: the Rust SMB tests will read the path of a writable folder on a
-mounted test share from an environment variable (proposed name `LOCKWELL_SMB_DIR`) and
-skip when it isn't set. They'll cover exclusive create, no-replace rename, flush, and
+Planned, not started: a full SMB suite that reads the same `LOCKWELL_SMB_DIR` and skips
+when it isn't set. They'll cover exclusive create, no-replace rename, flush, and
 enumeration semantics (plan section 7.1), coordination claims from 2 clients
 (section 7.2), and the fault cases in [../fault-injection/README.md](../fault-injection/README.md).

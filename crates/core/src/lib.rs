@@ -19,7 +19,7 @@ pub mod progress;
 pub mod secret;
 pub mod state;
 
-pub use error::{ErrorCode, LwError, LwResult, RetryPolicy};
+pub use error::{ErrorCode, InnerPath, LwError, LwResult, RetryPolicy};
 pub use ids::{ClaimToken, EngineVaultId, IdError, OperationId, PackageId, SessionId};
 pub use kind::{AccessMode, ItemKind, OperationKind};
 pub use layout::{PackageLayout, StagingLayout};

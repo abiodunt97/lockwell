@@ -59,6 +59,9 @@
         <mvn-shade.version>3.6.2</mvn-shade.version>
         <mvn-install.version>3.2.0</mvn-install.version>
         <mvn-dependency.version>3.11.0</mvn-dependency.version>
+        <!-- Only for CI's SBOM (the sbom option of scripts/build-worker.sh), never part of the
+             build. 2.9.3 was published on 2026-07-30. -->
+        <cyclonedx-maven.version>2.9.3</cyclonedx-maven.version>
     </properties>
 
     <dependencyManagement>
@@ -187,6 +190,11 @@
                     <artifactId>maven-dependency-plugin</artifactId>
                     <version>${mvn-dependency.version}</version>
                 </plugin>
+                <plugin>
+                    <groupId>org.cyclonedx</groupId>
+                    <artifactId>cyclonedx-maven-plugin</artifactId>
+                    <version>${cyclonedx-maven.version}</version>
+                </plugin>
             </plugins>
         </pluginManagement>
         <plugins>
@@ -212,6 +220,12 @@
                     </excludes>
                     <!-- jfuse and the worker call native code through the foreign function API. -->
                     <argLine>-Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED</argLine>
+                    <!-- Java on Linux reads file names in the locale's character set, ASCII without a
+                         UTF-8 locale (a container, an SSH session). Lockwell sets the same for the
+                         worker (crates/engine-api/src/worker.rs). -->
+                    <environmentVariables>
+                        <LC_ALL>C.UTF-8</LC_ALL>
+                    </environmentVariables>
                 </configuration>
             </plugin>
             <plugin>
@@ -286,6 +300,11 @@
                     <classesDirectory>${project.build.outputDirectory}</classesDirectory>
                     <!-- jfuse and the worker call native code through the foreign function API. -->
                     <argLine>-Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED</argLine>
+                    <!-- File names in UTF-8 whatever the host's locale, for the tests and the worker
+                         they start (see surefire above). -->
+                    <environmentVariables>
+                        <LC_ALL>C.UTF-8</LC_ALL>
+                    </environmentVariables>
                     <systemPropertyVariables>
                         <lockwell.worker.jar>${project.build.directory}/${project.build.finalName}.jar</lockwell.worker.jar>
                     </systemPropertyVariables>

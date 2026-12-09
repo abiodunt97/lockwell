@@ -5,6 +5,16 @@
 # engine/cryptomator-worker and checks that target/lockwell-worker.jar
 # exists afterwards.
 #
+# Every Maven artifact the build resolves (dependencies, plugins and their POMs) must
+# match its SHA-256 in engine/cryptomator-worker/.mvn/checksums/checksums.sha256, or
+# the build fails. Maven's resolver checks it ("trusted checksums"), also for files
+# already in ~/.m2. After a version change, --update-pins runs "verify" with all tests
+# and then the SBOM goal, and adds what they resolve to the file (see
+# docs/dev-setup.md, section 2b).
+#
+# --sbom builds nothing: it writes the worker's CycloneDX SBOM to target/bom.json with
+# the cyclonedx-maven-plugin version pinned in pom.xml, checked against the same pins.
+#
 # JDK selection, first match wins:
 #   1. the newest portable JDK 25 in ~/.jdks (jdk-25*, macOS layout Contents/Home too)
 #   2. JAVA_HOME
@@ -12,7 +22,7 @@
 # script's process.
 #
 # Usage:
-#   bash scripts/build-worker.sh [--skip-tests] [--offline] [--worker-dir DIR]
+#   bash scripts/build-worker.sh [--skip-tests] [--offline] [--update-pins] [--sbom] [--worker-dir DIR]
 #
 # Exit status: 0 on success, Maven's exit status if Maven fails, 2 on setup problems.
 # Works on Linux, macOS and Git Bash on Windows.
@@ -20,7 +30,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -33,11 +43,15 @@ worker_dir="$repo/engine/cryptomator-worker"
 jar_name="lockwell-worker.jar"
 skip_tests=0
 offline=0
+update_pins=0
+sbom=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-tests) skip_tests=1 ;;
     --offline) offline=1 ;;
+    --update-pins) update_pins=1 ;;
+    --sbom) sbom=1 ;;
     --worker-dir)
       [ $# -ge 2 ] || die "--worker-dir needs a folder"
       worker_dir=$2
@@ -94,25 +108,86 @@ major=$(jdk_major "$jdk")
 
 command -v mvn >/dev/null 2>&1 || die "Maven (mvn) isn't on PATH"
 
-mvn_args=(-B -ntp)
-if [ "$offline" = 1 ]; then mvn_args+=(-o); fi
-if [ "$skip_tests" = 1 ]; then
-  mvn_args+=(package -DskipTests)
+if [ "$update_pins" = 1 ] && [ "$skip_tests" = 1 ]; then
+  die "--update-pins needs the tests: they resolve the test plugins' own artifacts"
+fi
+if [ "$sbom" = 1 ] && { [ "$update_pins" = 1 ] || [ "$skip_tests" = 1 ]; }; then
+  die "--sbom builds nothing, so it takes neither --update-pins nor --skip-tests"
+fi
+
+# Trusted checksums of Maven Resolver 1.9 and later (Maven 3.9 and later).
+pins_dir="$worker_dir/.mvn/checksums"
+pins_file="$pins_dir/checksums.sha256"
+pins_dir_arg=$pins_dir
+if command -v cygpath >/dev/null 2>&1; then
+  pins_dir_arg=$(cygpath -w "$pins_dir")
+fi
+mvn_args=(-B -ntp
+  -Daether.trustedChecksumsSource.summaryFile=true
+  "-Daether.trustedChecksumsSource.summaryFile.basedir=$pins_dir_arg"
+  -Daether.trustedChecksumsSource.summaryFile.originAware=false
+  -Daether.artifactResolver.postProcessor.trustedChecksums=true
+  -Daether.artifactResolver.postProcessor.trustedChecksums.checksumAlgorithms=SHA-256)
+if [ "$update_pins" = 1 ]; then
+  # Record mode adds to the file. Maven 3.9 and 3.10 resolve a few different plugin POMs,
+  # so the file holds what both need.
+  mkdir -p "$pins_dir"
+  mvn_args+=(-Daether.artifactResolver.postProcessor.trustedChecksums.record=true)
 else
-  mvn_args+=(verify)
+  [ -f "$pins_file" ] || die "no pinned checksums in $pins_file (see --update-pins)"
+  mvn_args+=(-Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true)
+fi
+if [ "$offline" = 1 ]; then mvn_args+=(-o); fi
+# The version comes from pluginManagement in pom.xml. The plugin also asks the resolver for the
+# worker's own POM, which no repository holds. It then warns "Unable to create Maven project" and
+# uses the POM it has.
+sbom_goal=(org.cyclonedx:cyclonedx-maven-plugin:makeBom -DoutputFormat=json)
+if [ "$sbom" = 1 ]; then
+  build_goal=("${sbom_goal[@]}")
+elif [ "$skip_tests" = 1 ]; then
+  build_goal=(package -DskipTests)
+else
+  build_goal=(verify)
 fi
 
 echo "Worker project: $worker_dir"
 echo "JDK:            $jdk (Java $major)"
-echo "Maven:          $(command -v mvn) ${mvn_args[*]}"
+echo "Maven:          $(command -v mvn) ${mvn_args[*]} ${build_goal[*]}"
 
 export JAVA_HOME=$jdk
 export PATH="$jdk/bin:$PATH"
 status=0
-(cd "$worker_dir" && mvn "${mvn_args[@]}") || status=$?
+(cd "$worker_dir" && mvn "${mvn_args[@]}" "${build_goal[@]}") || status=$?
 if [ "$status" -ne 0 ]; then
   echo "build-worker: Maven failed with exit status $status" >&2
   exit "$status"
+fi
+if [ "$update_pins" = 1 ]; then
+  # CI's SBOM job resolves the CycloneDX plugin and what it brings, so record those too.
+  (cd "$worker_dir" && mvn "${mvn_args[@]}" "${sbom_goal[@]}") || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "build-worker: Maven failed with exit status $status while recording the SBOM plugin" >&2
+    exit "$status"
+  fi
+fi
+
+if [ "$update_pins" = 1 ]; then
+  [ -s "$pins_file" ] || die "Maven recorded no checksums in $pins_file"
+  # Record mode takes the worker's own POM from the project when the SBOM plugin asks for it.
+  # Its hash changes with every edit of pom.xml, so it's never pinned.
+  grep -v ' dev/lockwell/lockwell-worker/' "$pins_file" > "$pins_file.tmp" || true
+  mv "$pins_file.tmp" "$pins_file"
+  # One line per artifact, sorted, so a change shows as a small diff.
+  LC_ALL=C sort -k2 -o "$pins_file" "$pins_file"
+  echo "Pinned $(wc -l < "$pins_file" | tr -d ' ') artifacts in $pins_file"
+fi
+
+if [ "$sbom" = 1 ]; then
+  bom="$worker_dir/target/bom.json"
+  [ -s "$bom" ] || die "Maven finished but $bom is missing"
+  echo
+  echo "SBOM: $bom"
+  exit 0
 fi
 
 jar="$worker_dir/target/$jar_name"

@@ -9,7 +9,7 @@ use lockwell_storage::fsx;
 use lockwell_storage::names::check_portable_name;
 use lockwell_storage::probe::{StorageCapabilities, probe_capabilities, require_safe_semantics};
 use lockwell_storage::scan::{scan_file, scan_tree};
-use lockwell_storage::space::{available_bytes, required_bytes_for_protect};
+use lockwell_storage::space::{available_bytes, required_bytes_for_tree, shortfall_message};
 use lockwell_storage::{Inventory, ScanIssue};
 
 use crate::context::OpContext;
@@ -168,13 +168,18 @@ fn finish_preflight(
 ) -> LwResult<ProtectPreflight> {
     let storage = probe_capabilities(parent, OperationId::new_random())?;
     require_safe_semantics(&storage)?;
-    let required_bytes = required_bytes_for_protect(inventory.bytes, inventory.files);
+    let required_bytes = required_bytes_for_tree(parent, inventory.bytes, inventory.files, inventory.dirs);
     let available_bytes =
         available_bytes(parent).map_err(|e| fsx::map_io_error(ErrorCode::UnsupportedFs, "checking free space", &e))?;
     if available_bytes < required_bytes {
+        let action = if kind == ItemKind::File {
+            "protecting this file"
+        } else {
+            "protecting this folder"
+        };
         return Err(LwError::new(
             ErrorCode::InsufficientSpace,
-            format!("need {required_bytes} bytes, {available_bytes} available"),
+            shortfall_message(action, required_bytes, available_bytes),
         ));
     }
     Ok(ProtectPreflight {

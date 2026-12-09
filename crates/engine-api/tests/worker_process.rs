@@ -168,6 +168,27 @@ fn full_flow_against_fake_worker() {
     Box::new(engine).shutdown().unwrap();
 }
 
+/// The worker's environment is an allow-list (`WORKER_ENV` in worker.rs): the variables cargo
+/// sets for this test never reach it, the search path does.
+#[test]
+fn the_worker_starts_with_an_allow_listed_environment() {
+    let s = setup("normal");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    engine.hello().unwrap();
+    let names: Vec<String> =
+        fs::read_to_string(side(&s.jar, "env")).unwrap().lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some(), "cargo sets it for the test");
+    for name in &names {
+        assert!(!name.starts_with("CARGO") && !name.starts_with("RUST"), "{name} reached the worker");
+        assert!(!name.starts_with("JAVA") && !name.starts_with("_JAVA") && !name.starts_with("JDK_"), "{name}");
+        assert!(!name.starts_with("LD_") && !name.starts_with("DYLD_") && name != "CLASSPATH", "{name}");
+    }
+    if std::env::var_os("PATH").is_some() {
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("PATH")), "the search path is kept: {names:?}");
+    }
+    Box::new(engine).shutdown().unwrap();
+}
+
 #[test]
 fn close_of_mounted_handle_is_refused_locally() {
     let s = setup("normal");
@@ -419,6 +440,8 @@ fn drop_with_active_mount_leaves_worker_running() {
     let mut engine = WorkerEngine::spawn(&s.config).unwrap();
     let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
     engine.mount(&h, &MountTarget::Directory(s.root.join("mnt")), AccessMode::ReadWrite, "Personal").unwrap();
+    #[cfg(unix)]
+    let pid = engine.process_id() as libc::pid_t;
     let started = Instant::now();
     drop(engine);
     let waited = started.elapsed();
@@ -428,6 +451,30 @@ fn drop_with_active_mount_leaves_worker_running() {
         wait_for(Duration::from_secs(8), || side(&s.jar, "graceful").exists()),
         "the worker finished its graceful unmount and exited by itself"
     );
+    // Audit 2026-12-09: once it exits it's waited for, so no zombie stays behind.
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks whether the process, a zombie included, still exists.
+        let gone = || unsafe { libc::kill(pid, 0) } != 0;
+        assert!(wait_for(Duration::from_secs(5), gone), "the exited worker was reaped");
+    }
+}
+
+/// Audit 2026-12-09 finding 10: after a package upgrade replaced the running program, Linux
+/// names it `<path> (deleted)`. Lockwell still finds the folder it was installed in, where
+/// the new version's runtime and worker are, and knows it was replaced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_replaced_while_it_runs_still_finds_its_folder() {
+    let s = setup("replace-self");
+    let program = s.root.join("installed").join("lockwell");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::copy(FAKE_WORKER, &program).unwrap();
+    let program = fs::canonicalize(&program).unwrap();
+    let status = std::process::Command::new(&program).arg("-jar").arg(&s.jar).status().unwrap();
+    assert!(status.success(), "{status:?}");
+    let report = fs::read_to_string(side(&s.jar, "program")).unwrap();
+    assert_eq!(report, format!("{}\ntrue\n", program.display()));
 }
 
 #[test]
@@ -625,6 +672,50 @@ fn a_mount_that_ended_uncertain_isnt_counted_as_mounted() {
     assert!(!engine.mount_possibly_active());
     engine.close(h).unwrap();
     assert_eq!(Box::new(engine).shutdown().unwrap_err().code, ErrorCode::WriteOutcomeUnknown);
+}
+
+/// Protocol section 4.19: the switch reaches the worker for a mounted handle, a handle that
+/// isn't mounted is refused, and a worker without the switch is refused locally.
+#[test]
+fn a_mount_is_switched_to_read_only_through_the_worker() {
+    let s = setup("normal");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    assert!(engine.info().capabilities.read_only_switch);
+    let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
+    assert_eq!(engine.set_read_only(&h).unwrap_err().code, ErrorCode::InvalidSelection, "nothing is mounted");
+    engine.mount(&h, &MountTarget::Directory(s.root.join("mnt")), AccessMode::ReadWrite, "Personal").unwrap();
+    engine.set_read_only(&h).unwrap();
+    assert!(wait_for(Duration::from_secs(5), || engine.stderr_tail().contains("READ-ONLY handle=")));
+    assert_eq!(engine.unmount(&h).unwrap(), CloseReport::Clean);
+    engine.close(h).unwrap();
+    Box::new(engine).shutdown().unwrap();
+
+    let s = setup("old-worker");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    let h = engine.authenticate(&s.root.join("v"), &pw("correct horse")).unwrap();
+    engine.mount(&h, &MountTarget::Directory(s.root.join("mnt")), AccessMode::ReadWrite, "Personal").unwrap();
+    assert_eq!(engine.set_read_only(&h).unwrap_err().code, ErrorCode::DependencyMissing);
+    assert!(!engine.stderr_tail().contains("READ-ONLY"), "never sent");
+    assert_eq!(engine.unmount(&h).unwrap(), CloseReport::Clean);
+}
+
+/// Unix: the termination signals that logout and shutdown send to every process don't stop
+/// a worker, so the controller can still lock its items through it. It still ends when its
+/// stdin closes.
+#[cfg(unix)]
+#[test]
+fn termination_signals_dont_stop_a_worker() {
+    let s = setup("normal");
+    let mut engine = WorkerEngine::spawn(&s.config).unwrap();
+    let pid = engine.process_id() as libc::pid_t;
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: a plain signal to the child this test started, which is still running.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(!engine.has_exited(), "the worker ignored the signals");
+    assert!(engine.hello().is_ok(), "and still answers");
+    Box::new(engine).shutdown().unwrap();
 }
 
 /// Unix: every worker leads a process group of its own, so Ctrl-C or a hang-up in the terminal

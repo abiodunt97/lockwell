@@ -43,12 +43,12 @@ under **Show more options**. You can also open the Lockwell app and click **Lock
 3. Close any apps that use the folder, then tick the box to confirm.
 4. Click **Lock folder**.
 
-<img src="docs/images/lock-folder.png" width="420" alt="The Lock Finance window. It shows the folder's size, 2 password boxes, a choice to keep or delete the original folder, a confirmation box and a Lock folder button.">
+<img src="docs/images/lock-folder.png" width="420" alt="The Lock Finance window. It shows the folder's size and the space it needs, 2 password boxes with the rule of at least 12 characters, an optional password reminder, a choice to keep or delete the original folder, a confirmation box and a Lock folder button.">
 
 Lockwell copies and encrypts every file, then checks the copy. A big folder can take a
 while.
 
-<img src="docs/images/locking-progress.png" width="420" alt="The Locking folder window, encrypting 31 of 48 files, with a progress bar and a Cancel operation button.">
+<img src="docs/images/locking-progress.png" width="420" alt="The Locking folder window, encrypting 31 of 48 files, with a progress bar and a Cancel button.">
 
 When it's done, your folder is replaced by 2 things:
 
@@ -99,15 +99,19 @@ file's drive instead.
 ### The Lockwell app
 
 Open the Lockwell app (`lockwell-desktop.exe`) to see all your locked items in 1 place.
-From here you can open them, lock them, change a password or remove protection.
+From here you can unlock them, lock them, change a password, see a password reminder or
+remove protection. Each item says whether it's locked, unlocked, open on another device or
+waiting for recovery.
 
-<img src="docs/images/protected-items.png" width="720" alt="The Lockwell app's Protected items page. It lists Finance, Passport.pdf and Tax returns, each with Open, Lock now, Change password and Remove protection buttons.">
+<img src="docs/images/protected-items.png" width="720" alt="The Lockwell app's Protected items page. It lists Finance, which is unlocked, and Passport.pdf and Tax returns, which are locked. Each has buttons to unlock or show it, lock it now, change its password, see its password reminder and remove protection.">
 
-**Settings** lets you choose how long Lockwell waits before it locks items by itself, and
-whether it keeps or deletes the original when you lock something. It also shows whether
-Lockwell found everything it needs to run.
+**Settings** lets you choose how many minutes Lockwell waits before it locks an unused item
+by itself, whether it locks items after your computer sleeps, how items in a sync folder
+(OneDrive, Dropbox and others) unlock, and whether it keeps or deletes the original when you
+lock something. Under **What Lockwell uses** it shows whether Lockwell found everything it
+needs to run.
 
-<img src="docs/images/settings.png" width="720" alt="The Settings page with the idle timeout, the keep-the-original option, and a list showing that the worker, Java and WinFsp were found.">
+<img src="docs/images/settings.png" width="720" alt="The Settings page with the minutes before unused items lock, Lock items after my computer sleeps, how items in sync folders unlock, the keep-the-original option, and What Lockwell uses, showing that the encryption engine, the Java runtime and drive support (WinFsp) were found.">
 
 The **Recovery** page lists any task that was cut off, for example by a crash, and helps
 you finish it or undo it safely.
@@ -156,6 +160,10 @@ Lockwell doesn't have an installer yet. For now, [build it from source](#build-f
 and then set it up by hand with the steps below. These steps are for Windows 11 (64-bit).
 For a Mac or Linux, see [Install on macOS](#install-on-macos) or
 [Install on Linux](#install-on-linux).
+
+Run Lockwell from a standard Windows account. With User Account Control turned off, or as
+the built-in Administrator account, every program has full rights, and Lockwell refuses to
+start.
 
 ### 1. Install WinFsp
 
@@ -314,15 +322,23 @@ work, but haven't been tried.
    ~/.local/opt/lockwell/lockwell register-shell
    ```
 
-   This lets you double-click locked items to open them, adds Lockwell to your apps, and
-   adds **Lock with Lockwell** to the Files app's right-click menu, under **Scripts**. It only
-   changes settings for your own account. `lockwell unregister-shell` takes it away again.
+   This lets you double-click locked items to open them and adds Lockwell to your apps. In
+   Files (Nautilus) it adds **Lock with Lockwell…**, **Unlock with Lockwell** and **Lock now
+   with Lockwell** to the right-click menu, under **Scripts**. In Dolphin and Nemo it adds
+   **Lock folder…** and **Lock file…** to the right-click menu, and **Unlock**, **Lock now**,
+   **Change password…** and **Remove protection…** for a locked item. It only changes
+   settings for your own account. `lockwell unregister-shell` removes them again and takes
+   Lockwell out of your default apps.
 5. Check that it works with `~/.local/opt/lockwell/lockwell doctor`. It should list
    **FUSE** as a mount provider.
 
 Your unlocked files appear in a folder inside `$XDG_RUNTIME_DIR/lockwell`, which the Files
-app opens for you. Only your own account can open it, not even root. Lockwell keeps its
-list of items, its settings and its logs in `~/.local/state/lockwell`.
+app opens for you. Only your own account can open it, not even root. If `$XDG_RUNTIME_DIR`
+isn't private to you, Lockwell uses `/run/user/<your user ID>/lockwell` when that one is,
+and otherwise `~/.local/state/lockwell/mounts`. That last one is in your home folder, so
+Lockwell marks it for backup tools that skip cache folders, and refuses to unlock if a sync
+service copies it. Lockwell keeps its list of items, its settings and its logs in
+`~/.local/state/lockwell`.
 
 ## Build from source
 
@@ -475,7 +491,8 @@ to mount in a user namespace. If your system blocks that, run
 require vault mounts and let the separate storage mount tests skip when unavailable.
 See [developer setup](docs/dev-setup.md#7-mount-drivers) for container setup.
 `doctor` should list **FUSE**. To try the file manager menu, follow
-[Install on Linux](#install-on-linux) and look under **Scripts** in GNOME Files.
+[Install on Linux](#install-on-linux) and look under **Scripts** in GNOME Files, or in the
+right-click menu in Dolphin or Nemo.
 
 ### Try the desktop build on macOS or Linux
 
@@ -507,18 +524,26 @@ macFUSE and on Linux with FUSE, you can lock, unlock, re-lock, change the passwo
 remove protection from folders and single files. If Lockwell is stopped in the middle of a
 task, the Recovery page helps you finish it or undo it.
 
+The full test suite passes with real unlocks on macOS and Linux (2026-12-09). Windows was
+last tested on 2026-12-05, before 4 rounds of fixes, so the current code hasn't run on
+Windows yet.
+
 Not ready yet:
 
 - There's no installer and no signed release.
 - The right-click menu entries exist, but they haven't been tested in File Explorer itself.
   On Windows 11 they only show under **Show more options**.
 - Opening a locked file in its usual app hasn't been tested with real apps yet.
-- Network drives (such as a NAS) and using 1 item from 2 computers haven't been tested.
-- **Lock when I lock my computer** isn't available yet.
+- Network drives (such as a NAS) and using 1 item from 2 computers haven't been tested in
+  everyday use, only with a test Samba server. From a Mac, locking an item on a network
+  drive or an exFAT drive isn't supported yet: Lockwell says so before it changes anything.
+- Lockwell doesn't notice when you only lock the screen or switch to another user. It locks
+  items after your computer sleeps, and by the timer in **Settings**.
 - On a Mac the app is only signed for the Mac that built it. Finder tags and other extended
   attributes can't be set on files in an unlocked item.
-- On Linux the right-click entry is under **Scripts**, and only the Files app (Nautilus)
-  gets one. It hasn't been tried in a real desktop session yet, only in tests.
+- On Linux, the Files app (Nautilus) has Lockwell's entries under **Scripts**, and Dolphin and
+  Nemo have them in the right-click menu. Thunar and Caja get none. None of them has been
+  tried in a real desktop session yet, only in tests.
 - No security review has been done.
 
 ## Get your files back without Lockwell

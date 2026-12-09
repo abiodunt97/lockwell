@@ -6,6 +6,21 @@
 //! | macOS | `~/Library/Application Support/Lockwell` | `<base>/run`, `<base>/mounts` |
 //! | Linux | `$XDG_STATE_HOME/lockwell` (default `~/.local/state/lockwell`) | `$XDG_RUNTIME_DIR/lockwell`, required |
 //!
+//! On Linux `XDG_RUNTIME_DIR` must be set, and is used only when it's a real directory of the
+//! current user that group and others can't use (mode `0700`), as the XDG spec requires.
+//! Otherwise (`/tmp`, say) another account could make Lockwell's folder there first and keep
+//! it from starting. Then the login session's own runtime folder, `/run/user/<uid>`, is used
+//! when it passes the same check, and only without one `<base>/run` and `<base>/mounts`.
+//!
+//! The order matters for the unlocked views. A runtime folder is in memory, outside the home
+//! folder, and goes away at logout, so home backups (Déjà Dup, restic, borg) and syncs of the
+//! home folder never see the decrypted files in it. `<base>/mounts` is inside the home folder:
+//! a backup that crosses into other file systems reads every unlocked view there. So the
+//! mount code tags the folder for backup tools and refuses it inside a synced folder
+//! ([`AppDirs::allocate_mount_target`]). A folder outside the home folder that other
+//! accounts can't make first doesn't exist without a login session, which is why the state
+//! folder stays the last resort rather than `/tmp` or `~/.cache` (which cleaners empty).
+//!
 //! `LOCKWELL_HOME`, when set, replaces the base on every platform and holds every
 //! directory. It exists for tests and portable setups and must be an absolute path.
 //!
@@ -142,6 +157,13 @@ fn platform_default(lookup: &dyn Fn(&str) -> Option<OsString>) -> LwResult<AppDi
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn platform_default(lookup: &dyn Fn(&str) -> Option<OsString>) -> LwResult<AppDirs> {
+    linux_default(lookup, &PathBuf::from(format!("/run/user/{}", crate::unix::euid())))
+}
+
+/// The Linux layout, with `login_runtime` as the login session's runtime folder
+/// (`/run/user/<uid>`), so tests can pass another.
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
+fn linux_default(lookup: &dyn Fn(&str) -> Option<OsString>, login_runtime: &Path) -> LwResult<AppDirs> {
     // The XDG spec says relative values must be ignored.
     let state_base = match non_empty(lookup("XDG_STATE_HOME")).map(PathBuf::from).filter(|p| p.is_absolute()) {
         Some(p) => p,
@@ -159,7 +181,28 @@ fn platform_default(lookup: &dyn Fn(&str) -> Option<OsString>) -> LwResult<AppDi
     if !runtime_base.is_absolute() {
         return Err(LwError::new(ErrorCode::DependencyMissing, "XDG_RUNTIME_DIR isn't an absolute path"));
     }
-    Ok(xdg_layout(&state_base, &runtime_base))
+    if is_private_runtime_base(&runtime_base) {
+        Ok(xdg_layout(&state_base, &runtime_base))
+    } else if is_private_runtime_base(login_runtime) {
+        // XDG_RUNTIME_DIR names another folder (after `su`, or a misconfigured session), but
+        // the login session made this user's own: as safe, and outside the home folder.
+        Ok(xdg_layout(&state_base, login_runtime))
+    } else {
+        // Another account could make `lockwell` there first. The state folder is this
+        // user's own, and every folder in it is made private. It's inside the home folder,
+        // which the mount code allows for (see the module docs).
+        AppDirs::under_base(&state_base.join(APP_DIR_NAME_XDG))
+    }
+}
+
+/// True when `dir` is a real directory (not a link) owned by the effective user, with no
+/// access for group or others: what the XDG spec requires of `XDG_RUNTIME_DIR`. Nobody else
+/// can then make or replace anything in it.
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
+fn is_private_runtime_base(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|md| md.is_dir() && md.uid() == crate::unix::euid() && md.mode() & 0o077 == 0)
 }
 
 /// Linux layout from the XDG state base and runtime base.
@@ -451,13 +494,108 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn linux_requires_runtime_dir() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
+        // Like a real runtime folder: private to the user.
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let err = AppDirs::resolve_with(lookup_from(&[("HOME", tmp.path())])).unwrap_err();
         assert_eq!(err.code, ErrorCode::DependencyMissing);
         let dirs =
             AppDirs::resolve_with(lookup_from(&[("HOME", tmp.path()), ("XDG_RUNTIME_DIR", tmp.path())])).unwrap();
         assert_eq!(dirs.data_dir, tmp.path().join(".local").join("state").join("lockwell"));
         assert_eq!(dirs.mount_root, tmp.path().join("lockwell").join("mounts"));
+    }
+
+    /// Linux: an `XDG_RUNTIME_DIR` other accounts can use, such as `/tmp`, isn't trusted.
+    /// Another account could make `lockwell` there first and keep Lockwell from starting,
+    /// so the runtime and mount folders go in the state folder instead.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_shared_runtime_dir_is_replaced_by_a_private_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(".local").join("state").join("lockwell");
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        // What another account could leave there: something at `lockwell` that isn't a
+        // private folder of this user. A link stands in for another account's folder here.
+        std::os::unix::fs::symlink(tmp.path(), shared.join("lockwell")).unwrap();
+        assert_eq!(ensure_private_dir(&shared.join("lockwell")).unwrap_err().code, ErrorCode::PathUnsafe);
+        // No login runtime folder either (it's missing here).
+        let no_login = tmp.path().join("no-login");
+        for runtime in [shared.as_path(), Path::new("/tmp")] {
+            let dirs =
+                linux_default(&lookup_from(&[("HOME", tmp.path()), ("XDG_RUNTIME_DIR", runtime)]), &no_login).unwrap();
+            assert_eq!(dirs.data_dir, state);
+            assert_eq!(dirs.runtime_dir, state.join("run"), "{}", runtime.display());
+            assert_eq!(dirs.mount_root, state.join("mounts"));
+        }
+        let dirs =
+            linux_default(&lookup_from(&[("HOME", tmp.path()), ("XDG_RUNTIME_DIR", &shared)]), &no_login).unwrap();
+        dirs.ensure_all().unwrap();
+    }
+
+    /// Linux: when `XDG_RUNTIME_DIR` can't be used, the login session's own runtime folder
+    /// (`/run/user/<uid>`) is next, so the unlocked views stay out of the home folder, where
+    /// backups and syncs would read them. A login folder that isn't private isn't used.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_runtime_folder_comes_before_the_state_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(".local").join("state").join("lockwell");
+        let login = tmp.path().join("run-user-1000");
+        std::fs::create_dir(&login).unwrap();
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shared_tmp = |login: &Path| {
+            linux_default(&lookup_from(&[("HOME", tmp.path()), ("XDG_RUNTIME_DIR", Path::new("/tmp"))]), login).unwrap()
+        };
+        let dirs = shared_tmp(&login);
+        assert_eq!(dirs.data_dir, state);
+        assert_eq!(dirs.runtime_dir, login.join("lockwell"));
+        assert_eq!(dirs.mount_root, login.join("lockwell").join("mounts"));
+        // A private XDG_RUNTIME_DIR still comes first.
+        let own = tmp.path().join("own-run");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dirs = linux_default(&lookup_from(&[("HOME", tmp.path()), ("XDG_RUNTIME_DIR", &own)]), &login).unwrap();
+        assert_eq!(dirs.mount_root, own.join("lockwell").join("mounts"));
+        // A login folder others can use is skipped.
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(shared_tmp(&login).mount_root, state.join("mounts"));
+    }
+
+    /// Only a real directory of this user that group and others can't use is private.
+    #[cfg(unix)]
+    #[test]
+    fn private_runtime_bases() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let mode = |bits: u32| std::fs::set_permissions(&run, std::fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o700);
+        assert!(is_private_runtime_base(&run));
+        for bits in [0o755, 0o750, 0o710, 0o701, 0o1777, 0o770] {
+            mode(bits);
+            assert!(!is_private_runtime_base(&run), "mode {bits:o}");
+        }
+        mode(0o700);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        assert!(!is_private_runtime_base(&link), "a link");
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!is_private_runtime_base(&file), "a file");
+        assert!(!is_private_runtime_base(&tmp.path().join("missing")));
+        assert!(!is_private_runtime_base(Path::new("/tmp")));
+        // Another account's private folder: root's home, when this test doesn't run as root.
+        let root_home = Path::new("/root");
+        if crate::unix::euid() != 0 && std::fs::symlink_metadata(root_home).is_ok_and(|md| md.is_dir()) {
+            assert!(!is_private_runtime_base(root_home));
+        }
     }
 
     #[test]

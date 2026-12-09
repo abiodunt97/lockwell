@@ -412,6 +412,211 @@ class MountUnmountTest {
         assertEquals(MountOps.UnmountStatus.OPEN_HANDLES, MountOps.unmount(mounted, 0));
     }
 
+    /**
+     * A forced eject ({@code umount -f}, {@code diskutil unmount force}) ends the FUSE session
+     * while a file is open, and fuse-nio-adapter closes it then, so by the time Lockwell unmounts
+     * nothing is open any more. What was open when the session ended still counts.
+     */
+    @Test
+    void aForcedEjectWithAFileOpenIsUncertain() {
+        Session session = session(new DestroyedMount(1), new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertNull(session.mount);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+
+        Session readOnly = session(new DestroyedMount(1), new OpenHandles());
+        readOnly.mountReadOnly = true;
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(readOnly, 0), "a read-only volume can't have lost anything");
+
+        Session nothingOpen = session(new DestroyedMount(0), new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(nothingOpen, 0));
+    }
+
+    /** A volume that went away by force, with {@code open} files and folders open when its FUSE session ended. */
+    private static final class DestroyedMount extends LockwellFuseMount {
+        private final int open;
+
+        DestroyedMount(int open) {
+            super(null, null, Path.of("unused"));
+            this.open = open;
+        }
+
+        @Override
+        List<String> unmountCommand(String name, boolean force) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        boolean saysNotMounted(String stderr) {
+            return false;
+        }
+
+        @Override
+        public void unmount() {
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        boolean vanished() {
+            return true;
+        }
+
+        @Override
+        boolean stillMounted() {
+            return false;
+        }
+
+        @Override
+        int openWhenDestroyed() {
+            return open;
+        }
+    }
+
+    /**
+     * An unmount that ended uncertain with the mount gone sticks to the handle, also when the
+     * same handle is mounted again: the new mount's unmount can't answer clean.
+     */
+    @Test
+    void uncertaintyCarriesOverToALaterMountOfTheHandle() {
+        Session session = session(new CloseFailsMount(), new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        BusyThenFreeMount again = new BusyThenFreeMount(0);
+        session.mount = again;
+        session.openHandles = new OpenHandles();
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertNull(session.mount, "the new mount is gone");
+        assertEquals(1, again.closeCalls);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        // A refusal leaves the mount in place and says so, as before.
+        FailingMount busy = new FailingMount(new UnmountFailedException("Filesystem in use"));
+        session.mount = busy;
+        assertEquals(MountOps.UnmountStatus.OPEN_HANDLES, MountOps.unmount(session, 0));
+        assertSame(busy, session.mount);
+    }
+
+    /** A mount whose graceful unmount always answers busy and whose forced unmount answers {@code forced}. */
+    private static final class StuckMount implements Mount {
+        private final UnmountFailedException forced;
+        int unmountCalls;
+        int forcedCalls;
+        int closeCalls;
+
+        StuckMount(UnmountFailedException forced) {
+            this.forced = forced;
+        }
+
+        @Override
+        public Mountpoint getMountpoint() {
+            return Mountpoint.forPath(Path.of("unused"));
+        }
+
+        @Override
+        public void unmount() throws UnmountFailedException {
+            unmountCalls++;
+            throw new UnmountFailedException("Filesystem in use");
+        }
+
+        @Override
+        public void unmountForced() throws UnmountFailedException {
+            forcedCalls++;
+            if (forced != null) {
+                throw forced;
+            }
+        }
+
+        @Override
+        public void close() {
+            closeCalls++;
+        }
+    }
+
+    /**
+     * Windows: a drive that failed the privacy check is removed by force, also while another
+     * account holds a file open on it, and without the wait for open files. If even that fails,
+     * it stays and every later unmount forces again.
+     */
+    @Test
+    void aMountThatIsntPrivateIsRemovedByForce() {
+        OpenHandles held = new OpenHandles();
+        held.open();
+        StuckMount mount = new StuckMount(null);
+        Session session = session(mount, held);
+        session.forceUnmount = true;
+        long started = System.nanoTime();
+        assertEquals(MountOps.UnmountStatus.CLEAN, MountOps.unmount(session, 10_000));
+        assertTrue(millisSince(started) < 2_000, "nothing is waited for");
+        assertEquals(0, mount.unmountCalls, "no graceful attempt");
+        assertEquals(1, mount.forcedCalls);
+        assertEquals(1, mount.closeCalls);
+        assertNull(session.mount);
+        assertFalse(session.forceUnmount);
+        assertFalse(session.writeStateUnknown);
+
+        StuckMount refuses = new StuckMount(new UnmountFailedException("the FUSE loop didn't stop in time"));
+        Session stays = session(refuses, new OpenHandles());
+        stays.forceUnmount = true;
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(stays, 0));
+        assertSame(refuses, stays.mount, "still mounted");
+        assertEquals(Map.of("status", "uncertain", "mounted", true, "failedWrites", 0L),
+                MountOps.unmountResult(stays, MountOps.UnmountStatus.UNCERTAIN));
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(stays, 0));
+        assertEquals(2, refuses.forcedCalls, "every later unmount forces again");
+        assertEquals(0, refuses.unmountCalls);
+        assertEquals(0, refuses.closeCalls);
+    }
+
+    /**
+     * macFUSE's library runs inside the worker, which gets every password. It's loaded only when
+     * the file and every folder above it, as named and as resolved, belong to root or this user
+     * and only administrators can change them otherwise.
+     */
+    @Test
+    void macFuseLibraryMustBeReplaceableOnlyByAdministrators() {
+        int me = 501;
+        Path lib = Path.of("/usr/local/lib/libfuse.2.dylib");
+        Path real = Path.of("/usr/local/lib/libfuse.2.0.dylib");
+        List<Path> chain = MacFuseMount.checkedPaths(lib, real);
+        assertEquals(List.of(lib, Path.of("/usr/local/lib"), Path.of("/usr/local"), Path.of("/usr"), Path.of("/"), real), chain);
+        MacFuseMount.Owner root = new MacFuseMount.Owner(0, 0, 0755);
+        assertNull(MacFuseMount.untrusted(chain, p -> root, me));
+        // Homebrew on Intel Macs: /usr/local/lib belongs to the user and the admin group.
+        assertNull(MacFuseMount.untrusted(chain, p -> p.equals(Path.of("/usr/local/lib"))
+                ? new MacFuseMount.Owner(me, 80, 0775) : root, me));
+        // Refused: another owner, a group that isn't admin or wheel, everyone, unreadable.
+        String other = MacFuseMount.untrusted(chain, p -> p.equals(real) ? new MacFuseMount.Owner(502, 20, 0755) : root, me);
+        assertTrue(other != null && other.contains("another account"), other);
+        String staff = MacFuseMount.untrusted(chain, p -> p.equals(Path.of("/usr/local")) ? new MacFuseMount.Owner(0, 20, 0775) : root, me);
+        assertTrue(staff != null && staff.contains("its group"), staff);
+        String everyone = MacFuseMount.untrusted(chain, p -> p.equals(lib) ? new MacFuseMount.Owner(0, 0, 0757) : root, me);
+        assertTrue(everyone != null && everyone.contains("every account"), everyone);
+        assertTrue(MacFuseMount.untrusted(chain, p -> p.equals(Path.of("/usr")) ? null : root, me).contains("can't be checked"));
+        // Each refusal names the item, whose it is, and what an administrator can do about it.
+        // Homebrew set up by another account on an Intel Mac owns /usr/local/lib.
+        String homebrew = MacFuseMount.untrusted(chain, p -> p.equals(Path.of("/usr/local/lib"))
+                ? new MacFuseMount.Owner(502, 80, 0755, "jane", "admin") : root, me);
+        assertEquals("/usr/local/lib belongs to another account (jane). Fix it with: sudo chown -h root /usr/local/lib", homebrew);
+        assertTrue(other.contains("(user ID 502)") && other.endsWith("sudo chown -h root " + real), other);
+        assertTrue(MacFuseMount.untrusted(chain, p -> p.equals(Path.of("/usr/local")) ? new MacFuseMount.Owner(0, 20, 0775, "root", "staff")
+                : root, me).endsWith("(staff). Fix it with: sudo chmod g-w /usr/local"));
+        assertTrue(everyone.endsWith("Fix it with: sudo chmod o-w " + lib), everyone);
+        List<Path> bundle = MacFuseMount.checkedPaths(MacFuseMount.BUNDLE_FILES.getFirst(), MacFuseMount.BUNDLE_FILES.getFirst());
+        String longest = "engine: Lockwell won't load macFUSE: " + MacFuseMount.untrusted(bundle,
+                p -> p.equals(MacFuseMount.BUNDLE_FILES.getFirst()) ? new MacFuseMount.Owner(502, 20, 0755, "jane", "staff") : root, me);
+        assertTrue(longest.length() <= 300, "the Rust client keeps 300 characters of a message: " + longest.length());
+        String framework = MacFuseMount.untrusted(bundle, p -> p.equals(Path.of("/Library/Filesystems"))
+                ? new MacFuseMount.Owner(502, 20, 0755, "jane", "staff") : root, me);
+        assertEquals("/Library/Filesystems belongs to another account (jane). Fix it with: sudo chown -h root /Library/Filesystems",
+                framework);
+        assertTrue(MacFuseMount.untrusted(chain, p -> {
+            throw new IllegalStateException("no attributes");
+        }, me).contains("can't be checked"));
+        // A process whose user ID can't be read trusts only root.
+        assertTrue(MacFuseMount.untrusted(chain, p -> new MacFuseMount.Owner(me, 0, 0755), -1).contains("another account"));
+    }
+
     /** Failed writes stay on the handle after a clean unmount, so a repeated unmount still reports them. */
     @Test
     void failedWritesOutliveTheMount() {

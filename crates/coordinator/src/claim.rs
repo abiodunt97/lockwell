@@ -788,7 +788,7 @@ pub fn read_heartbeat(coordination_dir: &Path) -> LwResult<Option<Heartbeat>> {
     }
 }
 
-/// Prefix of the probe file [`heartbeat_age_on_share`] and [`claim_age_on_share`] write to
+/// Prefix of the probe file [`heartbeat_age_on_share`] and [`claim_ages_on_share`] write to
 /// the coordination folder for a moment: `clock-probe-<32 hex>`. It holds nothing, and a
 /// leftover is safe to delete.
 pub const CLOCK_PROBE_PREFIX: &str = "clock-probe-";
@@ -810,27 +810,33 @@ pub fn heartbeat_age_on_share(coordination_dir: &Path, token: &ClaimToken) -> Lw
     let Some(beat_time) = modified(&coordination_dir.join(CLAIM_DIR).join(HEARTBEAT_FILE))? else {
         return Ok(None);
     };
-    age_on_share(coordination_dir, beat_time)
+    Ok(probe_time(coordination_dir)?.map(|probe| seconds_since(probe, beat_time)))
 }
 
-/// How long ago, in seconds by the share's own clock, anything in the claim folder was last
-/// written: the newest modification time of the folder itself, `claim.json` and
-/// `heartbeat.json`, whoever wrote them, compared with a probe file as in
-/// [`heartbeat_age_on_share`]. It tells a claim that was just taken (or is still being
-/// written) from one left behind long ago, also when its record can't be read. `Ok(None)`
-/// when there's no claim folder or the storage reports no file times.
-pub fn claim_age_on_share(coordination_dir: &Path) -> LwResult<Option<i64>> {
+/// How long ago, in seconds by the share's own clock, each part of the claim folder was last
+/// written: the folder itself, `claim.json` and `heartbeat.json`, whoever wrote them, each
+/// compared with the same probe file as in [`heartbeat_age_on_share`]. It tells a claim that
+/// was just taken (or is still being written) from one left behind long ago, also when its
+/// record can't be read.
+///
+/// Each time comes back on its own, so the caller judges each one: a time far in the future
+/// (a clock that was wrong when it was written) never hides another that's recent. Empty when
+/// there's no claim folder or the storage reports no file times.
+pub fn claim_ages_on_share(coordination_dir: &Path) -> LwResult<Vec<i64>> {
     let claim_dir = coordination_dir.join(CLAIM_DIR);
-    let mut newest = None;
+    let mut times = Vec::new();
     for path in [claim_dir.clone(), claim_dir.join(CLAIM_FILE), claim_dir.join(HEARTBEAT_FILE)] {
         if let Some(time) = modified(&path)? {
-            newest = newest.max(Some(time));
+            times.push(time);
         }
     }
-    match newest {
-        Some(newest) => age_on_share(coordination_dir, newest),
-        None => Ok(None),
+    if times.is_empty() {
+        return Ok(Vec::new());
     }
+    let Some(probe) = probe_time(coordination_dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(times.into_iter().map(|time| seconds_since(probe, time)).collect())
 }
 
 /// The modification time of `path`, read without following a link. `None` when nothing is
@@ -843,9 +849,9 @@ fn modified(path: &Path) -> LwResult<Option<std::time::SystemTime>> {
     }
 }
 
-/// Seconds from `time` to the modification time of a probe file written to
-/// `coordination_dir` just now and removed again: both by the share's clock.
-fn age_on_share(coordination_dir: &Path, time: std::time::SystemTime) -> LwResult<Option<i64>> {
+/// The modification time of a probe file written to `coordination_dir` just now and removed
+/// again: the share's clock. `None` when the storage reports no file times.
+fn probe_time(coordination_dir: &Path) -> LwResult<Option<std::time::SystemTime>> {
     let probe = coordination_dir.join(format!("{CLOCK_PROBE_PREFIX}{}", random_hex()?));
     fsx::write_new_file_durable(&probe, b"Lockwell clock probe. Safe to delete.\n")
         .map_err(|e| write_fail("can't write a clock probe to the coordination folder", &e))?;
@@ -857,14 +863,16 @@ fn age_on_share(coordination_dir: &Path, time: std::time::SystemTime) -> LwResul
             "a clock probe couldn't be removed from the coordination folder"
         );
     }
-    let Some(probe_time) = probe_time.map_err(|e| io_fail("can't read the time of a clock probe", &e))?.modified else {
-        return Ok(None);
-    };
+    Ok(probe_time.map_err(|e| io_fail("can't read the time of a clock probe", &e))?.modified)
+}
+
+/// Seconds from `time` to `probe`, both by the share's clock. Negative when `time` is later.
+fn seconds_since(probe: std::time::SystemTime, time: std::time::SystemTime) -> i64 {
     let seconds = |d: std::time::Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-    Ok(Some(match probe_time.duration_since(time) {
+    match probe.duration_since(time) {
         Ok(age) => seconds(age),
         Err(ahead) => -seconds(ahead.duration()),
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -1093,6 +1101,40 @@ mod tests {
         fs::File::options().write(true).open(&path).unwrap().set_modified(an_hour_ago).unwrap();
         let age = heartbeat_age_on_share(&c, held.token()).unwrap().unwrap();
         assert!((3590..3700).contains(&age), "{age}");
+        assert_eq!(crate::tests_support::names(&c), vec!["claim".to_owned()], "the probe was removed");
+        release(held).unwrap();
+    }
+
+    /// Each time in the claim folder comes back on its own: one written by a clock an hour
+    /// ahead doesn't hide the record written just now.
+    #[test]
+    fn claim_ages_are_taken_one_by_one() {
+        let (_t, c) = coord();
+        assert!(claim_ages_on_share(&c).unwrap().is_empty(), "no claim folder");
+        let held = acquire(&c, ClaimPurpose::Session, ClaimIds::default(), None).unwrap();
+        touch_heartbeat(&held).unwrap();
+        let claim_dir = c.join(CLAIM_DIR);
+        let an_hour = std::time::Duration::from_secs(3600);
+        let set = |path: &Path, time: std::time::SystemTime| {
+            let mut options = fs::OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS so a folder opens too.
+                options.access_mode(0x100).custom_flags(0x0200_0000);
+            }
+            #[cfg(not(windows))]
+            options.read(true);
+            options.open(path).unwrap().set_modified(time).unwrap();
+        };
+        set(&claim_dir, std::time::SystemTime::now() + an_hour);
+        set(&claim_dir.join(HEARTBEAT_FILE), std::time::SystemTime::now() - an_hour);
+        let mut ages = claim_ages_on_share(&c).unwrap();
+        ages.sort_unstable();
+        assert_eq!(ages.len(), 3, "{ages:?}");
+        assert!((-3700..-3590).contains(&ages[0]), "the folder, an hour ahead: {ages:?}");
+        assert!((-5..5).contains(&ages[1]), "the record, just written: {ages:?}");
+        assert!((3590..3700).contains(&ages[2]), "the heartbeat, an hour ago: {ages:?}");
         assert_eq!(crate::tests_support::names(&c), vec!["claim".to_owned()], "the probe was removed");
         release(held).unwrap();
     }

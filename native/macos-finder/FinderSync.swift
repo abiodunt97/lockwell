@@ -11,6 +11,10 @@ final class LockwellFinderSync: FIFinderSync {
         super.init()
         // Finder only asks for menus in monitored folders. Lockwell's entries belong wherever
         // a user keeps files, other volumes included, so it monitors every local folder.
+        // Monitoring only the home folder and /Volumes wouldn't help: the sync services whose
+        // own Finder Sync extensions can collide with this one keep their folders in the home
+        // folder, and /Users/Shared and volumes mounted elsewhere would lose the entries
+        // (native/macos-finder/README.md).
         FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/")]
     }
 

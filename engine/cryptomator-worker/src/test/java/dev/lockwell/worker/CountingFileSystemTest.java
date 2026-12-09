@@ -26,6 +26,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -467,6 +468,95 @@ class CountingFileSystemTest {
         assertEquals(0, handles.count());
     }
 
+    /**
+     * A change that fails on its own counts as a failed write, not only a failed force or close:
+     * cryptofs can fail a write when it can't load the chunk it changes, and the kernel may have
+     * told the program it worked already. The error still reaches the caller.
+     */
+    @Test
+    void aFailedWriteTruncationTransferOrMappingCounts() throws IOException {
+        FailedWrites failed = new FailedWrites();
+        OpenHandles handles = new OpenHandles();
+        List<FileChannelCall> changes = List.of(
+                c -> c.write(ByteBuffer.wrap(DATA)),
+                c -> c.write(new ByteBuffer[] {ByteBuffer.wrap(DATA)}, 0, 1),
+                c -> c.write(ByteBuffer.wrap(DATA), 7),
+                c -> c.truncate(1),
+                c -> c.transferFrom(java.nio.channels.Channels.newChannel(new java.io.ByteArrayInputStream(DATA)), 0, DATA.length),
+                c -> c.map(FileChannel.MapMode.READ_WRITE, 0, 1));
+        int file = 0;
+        for (FileChannelCall change : changes) {
+            FileChannel channel = new CountingChannels.File(new ChangesFail(), handles.open(), true, failures(failed, "/file" + file));
+            IOException thrown = assertThrows(IOException.class, () -> change.call(channel));
+            assertEquals("the share went away", thrown.getMessage(), "the program still gets the error");
+            assertThrows(IOException.class, () -> change.call(channel));
+            assertEquals(++file, failed.count(), "counted once per file");
+            channel.close();
+        }
+        // A read-only mapping changes nothing, and a channel that can't change the file loses nothing.
+        FileChannel reader = new CountingChannels.File(new ChangesFail(), handles.open(), false, failures(failed, "/reader"));
+        assertThrows(IOException.class, () -> reader.map(FileChannel.MapMode.READ_ONLY, 0, 1));
+        assertThrows(IOException.class, () -> reader.write(ByteBuffer.wrap(DATA)));
+        reader.close();
+        FileChannel writer = new CountingChannels.File(new ChangesFail(), handles.open(), true, failures(failed, "/writer"));
+        assertThrows(IOException.class, () -> writer.map(FileChannel.MapMode.READ_ONLY, 0, 1));
+        writer.close();
+        assertEquals(changes.size(), failed.count());
+
+        // The other handles count a failed write too. A closed channel fails every write.
+        Files.write(tmp.resolve("closed.bin"), DATA);
+        SeekableByteChannel closed = Files.newByteChannel(tmp.resolve("closed.bin"), StandardOpenOption.WRITE);
+        closed.close();
+        SeekableByteChannel seekable = new CountingChannels.Seekable(closed, handles.open(), failures(failed, "/seekable"));
+        assertThrows(IOException.class, () -> seekable.write(ByteBuffer.wrap(DATA)));
+        assertThrows(IOException.class, () -> seekable.truncate(0));
+        seekable.close();
+        assertEquals(changes.size() + 1, failed.count());
+        OutputStream failing = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                throw new IOException("the share went away");
+            }
+        };
+        OutputStream output = new CountingChannels.Output(failing, handles.open(), failures(failed, "/output"));
+        assertThrows(IOException.class, () -> output.write(DATA));
+        output.close();
+        assertEquals(changes.size() + 2, failed.count());
+
+        java.nio.channels.AsynchronousFileChannel inner = java.nio.channels.AsynchronousFileChannel.open(tmp.resolve("closed.bin"),
+                StandardOpenOption.WRITE);
+        inner.close();
+        java.nio.channels.AsynchronousFileChannel async = new CountingChannels.Async(inner, handles.open(), failures(failed, "/async"));
+        java.util.concurrent.ExecutionException asked = assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> async.write(ByteBuffer.wrap(DATA), 0).get(5, TimeUnit.SECONDS));
+        assertInstanceOf(IOException.class, asked.getCause());
+        assertEquals(changes.size() + 3, failed.count());
+        java.nio.channels.AsynchronousFileChannel handled = new CountingChannels.Async(inner, handles.open(), failures(failed, "/handled"));
+        java.util.concurrent.CompletableFuture<Throwable> heard = new java.util.concurrent.CompletableFuture<>();
+        handled.write(ByteBuffer.wrap(DATA), 0, null, new java.nio.channels.CompletionHandler<Integer, Void>() {
+            @Override
+            public void completed(Integer result, Void attachment) {
+                heard.complete(null);
+            }
+
+            @Override
+            public void failed(Throwable exc, Void attachment) {
+                heard.complete(exc);
+            }
+        });
+        assertInstanceOf(IOException.class, heard.join());
+        assertEquals(changes.size() + 4, failed.count());
+        async.close();
+        handled.close();
+        assertEquals(0, handles.count());
+    }
+
+    /** One change through a file channel. */
+    @FunctionalInterface
+    private interface FileChannelCall {
+        void call(FileChannel channel) throws IOException;
+    }
+
     /** A FUSE flush forces only a channel with changes no full force has reached yet. */
     @Test
     void aFlushForcesOnlyWhatChanged() throws IOException {
@@ -622,6 +712,96 @@ class CountingFileSystemTest {
         }
     }
 
+    /** A file channel whose every change fails, as cryptofs's when it can't load a chunk. Forces and closes work. */
+    private static final class ChangesFail extends FileChannel {
+        private static IOException failure() {
+            return new IOException("the share went away");
+        }
+
+        @Override
+        public int read(ByteBuffer dst) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long read(ByteBuffer[] dsts, int offset, int length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int write(ByteBuffer src) throws IOException {
+            throw failure();
+        }
+
+        @Override
+        public long write(ByteBuffer[] srcs, int offset, int length) throws IOException {
+            throw failure();
+        }
+
+        @Override
+        public long position() {
+            return 0;
+        }
+
+        @Override
+        public FileChannel position(long newPosition) {
+            return this;
+        }
+
+        @Override
+        public long size() {
+            return 0;
+        }
+
+        @Override
+        public FileChannel truncate(long size) throws IOException {
+            throw failure();
+        }
+
+        @Override
+        public void force(boolean metaData) {
+        }
+
+        @Override
+        public long transferTo(long position, long count, WritableByteChannel target) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long transferFrom(ReadableByteChannel src, long position, long count) throws IOException {
+            throw failure();
+        }
+
+        @Override
+        public int read(ByteBuffer dst, long position) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int write(ByteBuffer src, long position) throws IOException {
+            throw failure();
+        }
+
+        @Override
+        public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
+            throw failure();
+        }
+
+        @Override
+        public FileLock lock(long position, long size, boolean shared) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FileLock tryLock(long position, long size, boolean shared) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected void implCloseChannel() {
+        }
+    }
+
     /** A file channel whose close always fails. Nothing else is used. */
     private static final class CloseFails extends FileChannel {
         @Override
@@ -766,5 +946,155 @@ class CountingFileSystemTest {
                 () -> Files.createLink(dir.resolve("hard"), dir.resolve("target.txt")));
         assertFalse(Files.exists(tmp.resolve("soft"), java.nio.file.LinkOption.NOFOLLOW_LINKS));
         assertFalse(Files.exists(tmp.resolve("hard")));
+    }
+
+    /**
+     * Protocol section 4.19: after the switch nothing changes any more, not even through files
+     * that were open for writing before it, reading still works, and every file whose change was
+     * refused counts once as a failed write.
+     */
+    @Test
+    void aSwitchToReadOnlyRefusesEveryLaterChangeAndCountsIt() throws IOException {
+        FailedWrites failed = new FailedWrites();
+        CountingFileSystem view = new CountingFileSystem(FileSystems.getDefault(), null, false, failed);
+        Path dir = in(view, tmp);
+        Path kept = dir.resolve("kept.txt");
+        Files.write(kept, DATA);
+        FileChannel open = FileChannel.open(kept, StandardOpenOption.WRITE);
+        OutputStream stream = Files.newOutputStream(dir.resolve("streamed.txt"));
+        stream.write(DATA);
+        assertEquals(0, view.failedWrites());
+        failed.refuseChanges();
+        assertFalse(view.refusesChanges(), "the mount itself was read-write, so its volume is still synced");
+        Class<java.nio.file.AccessDeniedException> denied = java.nio.file.AccessDeniedException.class;
+        assertThrows(denied, () -> open.write(ByteBuffer.wrap(new byte[] {1}), 0));
+        assertThrows(denied, () -> open.truncate(0));
+        assertThrows(denied, () -> stream.write(1));
+        assertThrows(denied, () -> FileChannel.open(kept, StandardOpenOption.WRITE));
+        assertThrows(denied, () -> Files.write(dir.resolve("new.txt"), DATA));
+        assertThrows(denied, () -> Files.delete(kept));
+        assertThrows(denied, () -> Files.move(kept, dir.resolve("moved.txt")));
+        assertThrows(denied, () -> Files.setLastModifiedTime(kept, FileTime.fromMillis(0)));
+        assertThrows(denied, () -> Files.createDirectory(dir.resolve("new folder")));
+        assertArrayEquals(DATA, Files.readAllBytes(kept), "reading works and nothing changed");
+        open.close();
+        stream.close();
+        assertArrayEquals(DATA, Files.readAllBytes(tmp.resolve("streamed.txt")), "what came before is kept");
+        assertFalse(Files.exists(tmp.resolve("new.txt")));
+        // kept.txt, streamed.txt and new.txt, each once: the refusals that lost data.
+        assertEquals(3, view.failedWrites());
+        assertEquals(0, view.handles().count());
+    }
+
+    /**
+     * After the switch only a refused change that would have saved data counts: a write or
+     * truncation through an open file, an open that truncates or creates a file, a copy. Opening
+     * for writing alone, a time or attribute change, a writable mapping, a delete, a move and a
+     * new folder are refused without counting, so the lock doesn't report lost changes that never
+     * happened.
+     */
+    @Test
+    void onlyRefusalsThatLoseDataCountAfterTheSwitch() throws IOException {
+        FailedWrites failed = new FailedWrites();
+        CountingFileSystem view = new CountingFileSystem(FileSystems.getDefault(), null, false, failed);
+        Path dir = in(view, tmp);
+        Path kept = dir.resolve("kept.txt");
+        Files.write(kept, DATA);
+        Files.write(dir.resolve("empty.txt"), new byte[0]);
+        FileChannel open = FileChannel.open(kept, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        failed.refuseChanges();
+        Class<java.nio.file.AccessDeniedException> denied = java.nio.file.AccessDeniedException.class;
+        assertThrows(denied, () -> FileChannel.open(kept, StandardOpenOption.WRITE));
+        assertThrows(denied, () -> FileChannel.open(kept, StandardOpenOption.APPEND));
+        assertThrows(denied, () -> FileChannel.open(kept, StandardOpenOption.CREATE, StandardOpenOption.WRITE));
+        assertThrows(denied, () -> Files.newOutputStream(kept, StandardOpenOption.APPEND));
+        assertThrows(denied, () -> Files.setLastModifiedTime(kept, FileTime.fromMillis(0)));
+        assertThrows(denied, () -> Files.getFileAttributeView(kept, java.nio.file.attribute.BasicFileAttributeView.class)
+                .setTimes(null, FileTime.fromMillis(0), null));
+        assertThrows(denied, () -> Files.setAttribute(kept, "basic:creationTime", FileTime.fromMillis(0)));
+        assertThrows(denied, () -> open.map(FileChannel.MapMode.READ_WRITE, 0, DATA.length));
+        assertThrows(denied, () -> Files.delete(kept));
+        assertThrows(denied, () -> Files.move(kept, dir.resolve("moved.txt")));
+        assertThrows(denied, () -> Files.createDirectory(dir.resolve("new folder")));
+        assertEquals(0, view.failedWrites(), "nothing was lost so far");
+
+        assertThrows(denied, () -> FileChannel.open(kept, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING));
+        assertEquals(1, view.failedWrites(), "a truncation on open");
+        assertThrows(denied, () -> FileChannel.open(dir.resolve("new.txt"), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE));
+        assertEquals(2, view.failedWrites(), "a new file");
+        assertThrows(denied, () -> Files.copy(kept, dir.resolve("copy.txt")));
+        assertEquals(3, view.failedWrites(), "a copy");
+        assertThrows(denied, () -> open.write(ByteBuffer.wrap(DATA), 0));
+        assertEquals(3, view.failedWrites(), "kept.txt counts once");
+        open.close();
+        assertArrayEquals(DATA, Files.readAllBytes(tmp.resolve("kept.txt")));
+        assertEquals(0, view.handles().count());
+    }
+
+    /**
+     * A new file always gets read and write permission for its owner, a new folder search
+     * permission too, whatever the program asked for: the mode reaches the encrypted file, and a
+     * vault keeps no permissions. {@code 0444} (git's objects) broke later writes, and
+     * {@code 0200} or {@code 0000} left a file remove protection couldn't read.
+     */
+    @Test
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    void newItemsAlwaysGetReadAndWritePermissionForTheirOwner() throws IOException {
+        CountingFileSystem view = view();
+        Path dir = in(view, tmp);
+        Set<java.nio.file.attribute.PosixFilePermission> ownerReadWrite =
+                Set.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ, java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
+        int n = 0;
+        for (String mode : List.of("r--r--r--", "-w-------", "---------", "rwxr-xr-x")) {
+            java.nio.file.attribute.FileAttribute<?> asked = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(mode));
+            Path channel = dir.resolve("channel" + n);
+            Files.newByteChannel(channel, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), asked).close();
+            Path file = dir.resolve("file" + n);
+            FileChannel.open(file, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), asked).close();
+            Path async = dir.resolve("async" + n);
+            java.nio.channels.AsynchronousFileChannel.open(async, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), null,
+                    asked).close();
+            for (Path made : List.of(channel, file, async)) {
+                Set<java.nio.file.attribute.PosixFilePermission> got = Files.getPosixFilePermissions(tmp.resolve(made.getFileName().toString()));
+                assertTrue(got.containsAll(ownerReadWrite), mode + " gave " + PosixFilePermissions.toString(got));
+            }
+            if (mode.startsWith("rwx")) {
+                assertTrue(Files.getPosixFilePermissions(tmp.resolve("file" + n))
+                        .contains(java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE), "what was asked for stays");
+            }
+            n++;
+        }
+        Files.createDirectory(dir.resolve("folder"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("---------")));
+        assertTrue(Files.getPosixFilePermissions(tmp.resolve("folder")).containsAll(PosixFilePermissions.fromString("rwx------")));
+        Files.writeString(dir.resolve("folder").resolve("inside.txt"), "usable");
+        assertEquals(0, view.handles().count());
+    }
+
+    /**
+     * Over a vault: a file a program made with mode {@code 0000} is still readable in storage, so
+     * remove protection can copy it out.
+     */
+    @Test
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    void aFileMadeWithoutPermissionsCanStillBeRestored() throws Exception {
+        VaultOps vaults = new VaultOps(new MasterkeyFiles(new SecureRandom()));
+        Path vaultDir = tmp.resolve("vault");
+        vaults.initialize(vaultDir, "counting view password".toCharArray());
+        try (CryptoFileSystem cryptoFs = vaults.authenticate(vaultDir, "counting view password".toCharArray()).fs()) {
+            CountingFileSystem view = new CountingFileSystem(cryptoFs);
+            Path made = view.getPath("/locked.txt");
+            try (SeekableByteChannel channel = Files.newByteChannel(made, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("---------")))) {
+                channel.write(ByteBuffer.wrap(DATA));
+            }
+            Path ciphertext = cryptoFs.getCiphertextPath(cryptoFs.getPath("/locked.txt"));
+            assertTrue(Files.getPosixFilePermissions(ciphertext).containsAll(PosixFilePermissions.fromString("rw-------")),
+                    PosixFilePermissions.toString(Files.getPosixFilePermissions(ciphertext)));
+            Path restored = Files.createDirectory(tmp.resolve("restored"));
+            OpContext ctx = new OpContext(1, new java.util.concurrent.atomic.AtomicBoolean(),
+                    new Protocol(new java.io.ByteArrayOutputStream()));
+            new TreeOps(ctx).copyTree(cryptoFs.getPath("/"), restored, TreeOps.Direction.EXPORT, vaultDir, restored);
+            assertArrayEquals(DATA, Files.readAllBytes(restored.resolve("locked.txt")));
+        }
     }
 }

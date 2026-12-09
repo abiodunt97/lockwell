@@ -58,6 +58,21 @@ class PasswordsAndNamesTest {
         }
     }
 
+    /**
+     * The console's names: opening a file named {@code CONIN$} or {@code CONOUT$} on Windows can
+     * open the console instead. The same list as {@code lockwell_storage::names}.
+     */
+    @Test
+    void consoleNamesAreDeviceNames() {
+        for (String bad : new String[]{"CONIN$", "CONOUT$", "conin$", "Conout$.txt", "CONIN$ .log", "conout$.tar.gz"}) {
+            assertNotNull(Names.problem(bad), bad);
+            assertTrue(Names.isWindowsReserved(bad), bad);
+        }
+        for (String ok : new String[]{"CONIN", "CONOUT", "CONIN$X", "xCONOUT$", "CONIN$$", "CON$"}) {
+            assertNull(Names.problem(ok), ok);
+        }
+    }
+
     @Test
     void deviceNamesIgnoreTrailingSpacesOnly() {
         for (String bad : new String[]{"con .txt", "con  .txt", "Lpt1 .x", "NUL .tar.gz"}) {
@@ -91,5 +106,30 @@ class PasswordsAndNamesTest {
     void collisionKeyFoldsCaseAndNormalisation() {
         assertEquals(Names.collisionKey("Café"), Names.collisionKey(Normalizer.normalize("cAFÉ", Normalizer.Form.NFD)));
         assertTrue(Names.nfc(Normalizer.normalize("é", Normalizer.Form.NFD)).equals("é"));
+    }
+
+    /** The same pairs as {@code fold_key_catches_full_case_folding} in crates/storage/src/names.rs. */
+    @Test
+    void foldKeyCatchesFullCaseFolding() {
+        assertEquals(Names.foldKey("Straße"), Names.foldKey("STRASSE"));
+        assertEquals(Names.foldKey("ı"), Names.foldKey("i"));
+        assertTrue(!Names.collisionKey("ı").equals(Names.collisionKey("i")));
+        assertEquals(Names.collisionKey(Names.collisionKey("Ǆ")), Names.collisionKey("Ǆ"), "stable on its own output");
+    }
+
+    /** {@code lockwell_core::layout::is_reserved_name}: ASCII letter case only. */
+    @Test
+    void reservedNamesMatchTheRustRule() {
+        for (String reserved : new String[]{".lockwell-data", ".LOCKWELL-DATA", "x.lockwell-retired-1", "a.Lockwell-Restoring-b",
+                "z.lockwell-tmp-"}) {
+            assertTrue(Names.isReserved(reserved), reserved);
+            assertNotNull(Names.newNameProblem(reserved), reserved);
+        }
+        for (String fine : new String[]{".lockwell-data2", "lockwell-data", "x.lockwell-retired", ".locKwell-data", "report.pdf"}) {
+            assertTrue(!Names.isReserved(fine), fine);
+        }
+        assertNull(Names.newNameProblem("report.pdf"));
+        assertNotNull(Names.newNameProblem("Meeting 12:08.txt"));
+        assertNotNull(Names.newNameProblem("aux.c"));
     }
 }

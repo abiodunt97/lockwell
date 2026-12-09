@@ -28,6 +28,21 @@ check(LockwellMenu.verbs(for: [URL(string: "https://example.com/a.lwfolder")!]).
 let folderNamedLikeLauncher = URL(fileURLWithPath: "/Users/sam/Odd.lwfolder", isDirectory: true)
 check(LockwellMenu.verbs(for: [folderNamedLikeLauncher]) == [.protectFolder], "a folder named .lwfolder")
 
+// Packages are 1 item in Finder: no Lock folder on apps, bundles or document packages.
+// Frameworks open as folders in Finder, so they get Lock folder like any folder.
+for name in ["Safari.app", "Notes.rtfd", "Plugin.bundle", "X.APP"] {
+    let package = URL(fileURLWithPath: "/Users/sam/\(name)", isDirectory: true)
+    check(LockwellMenu.isPackage(package), "\(name) is a package")
+    check(LockwellMenu.verbs(for: [package]).isEmpty, "nothing for the package \(name)")
+}
+for name in ["Finance", "Photos 2024", "v1.2", "Odd.lwfolder", "Kit.framework"] {
+    let folder = URL(fileURLWithPath: "/Users/sam/\(name)", isDirectory: true)
+    check(!LockwellMenu.isPackage(folder), "\(name) is a plain folder")
+}
+// A file with a package's extension is a file: Lock file.
+check(LockwellMenu.verbs(for: [URL(fileURLWithPath: "/Users/sam/Old.app", isDirectory: false)]) == [.protectFile], "a file named .app")
+check(LockwellMenu.verbs(for: [folder], isPackage: { _ in true }).isEmpty, "the package check decides for folders")
+
 check(Set(LockwellVerb.allCases.map(\.name)).count == 6, "6 distinct verbs")
 check(LockwellVerb.allCases.allSatisfy { LockwellVerb(rawValue: $0.rawValue) == $0 }, "tags round-trip")
 

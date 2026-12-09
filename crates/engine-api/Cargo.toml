@@ -23,6 +23,10 @@ unicode-normalization.workspace = true
 sha2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 
+# The worker is started with the termination signals ignored.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 # The worker start checks the runtime and jar paths against the active ANSI code page.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Globalization"] }

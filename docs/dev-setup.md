@@ -88,8 +88,10 @@ type-checks the TypeScript and writes `apps/desktop/dist`. Run the build again a
 changing anything under `apps/desktop/src`, or the desktop executable keeps the old UI.
 
 Frontend tests: `npm --prefix apps/desktop test` (Vitest). The browser tests use a mocked
-command layer: set `LOCKWELL_PLAYWRIGHT_CHANNEL=msedge` to use the installed Edge, then run
-`npm --prefix apps/desktop run test:ui`.
+command layer: set `LOCKWELL_PLAYWRIGHT_CHANNEL=msedge` to use the installed Edge (`chrome`
+for Google Chrome, also on a Mac without Playwright's own browser), then run
+`npm --prefix apps/desktop run test:ui`. `scripts/test-and-build.sh` doesn't run the browser
+tests.
 
 ## 2b. Dependency ages
 
@@ -122,6 +124,29 @@ current: fuse-nio-adapter 7.1.0 and the jfuse 0.8.1 it brings were pinned on 202
 before they were 14 days old, because editing in an unlocked item on macOS needs them. Their
 source diffs were read and their signatures checked first. The comment beside the pin says
 what was checked. From 2026-12-16 it's an ordinary pin.
+
+The worker's artifacts are pinned by hash too, like `Cargo.lock` and `package-lock.json`.
+`engine/cryptomator-worker/.mvn/checksums/checksums.sha256` holds the SHA-256 of every file
+the build resolves: dependencies, plugins, the test plugins' providers and all their POMs.
+`scripts/build-worker.sh`, which CI runs, turns on Maven's own check (the resolver's trusted
+checksums, Maven 3.9 or later): a file with another hash, or one that isn't listed, fails the
+build, also when it's already in `~/.m2`. A plain `mvn verify` in the worker folder doesn't
+check. After changing a version in `pom.xml`:
+
+```sh
+bash scripts/build-worker.sh --update-pins
+```
+
+It builds and runs every test once with the check in record mode and adds what it resolves to
+the file, sorted. It also records what the SBOM plugin resolves. CI's SBOM job runs
+`bash scripts/build-worker.sh --sbom`, which builds nothing: it writes the worker's CycloneDX
+SBOM to `target/bom.json` in the worker folder with the `cyclonedx-maven-plugin` version
+pinned in `pom.xml`, checked against the same checksums. Then review the diff: only the
+artifacts you changed and what they bring should be new. The new files must still be 14 days
+old, as above. Maven 3.9 (the CI runners)
+and Maven 3.10 resolve a few different plugin POMs, so record with both, for example once on
+your machine and once in the `lockwell-linux-dev` container. Entries nothing uses any more do
+no harm. To drop them, delete the file and record with both again.
 
 When it lists a young entry:
 
@@ -201,7 +226,7 @@ Without `LOCKWELL_HOME`, the per-user data folder is (`crates/platform-api/src/a
 | --- | --- | --- |
 | Windows | `%LOCALAPPDATA%\Lockwell` (local, never roaming) | `run` and `mounts` under the data folder |
 | macOS | `~/Library/Application Support/Lockwell` | `run` and `mounts` under the data folder |
-| Linux | `$XDG_STATE_HOME/lockwell` (default `~/.local/state/lockwell`) | `$XDG_RUNTIME_DIR/lockwell`, which must exist |
+| Linux | `$XDG_STATE_HOME/lockwell` (default `~/.local/state/lockwell`) | `$XDG_RUNTIME_DIR/lockwell`, which must be set. When that folder isn't yours with mode `0700` (`/tmp`, for example), `/run/user/<uid>/lockwell` if that one is, else `run` and `mounts` under the data folder |
 
 With `LOCKWELL_HOME` set, everything goes under that folder: `journal`, `run`,
 `mounts`, `logs`, `crash` and the catalogue file `catalogue.sqlite3`. Point it at a fresh
@@ -241,6 +266,16 @@ instead of skipping (`scripts/worker_hello.py --expect-mount` tells you). On Lin
 container, give it the device: `docker run --device /dev/fuse --cap-add SYS_ADMIN
 --security-opt apparmor=unconfined`, and run the tests as a normal user, because Lockwell
 refuses to run as root.
+
+GitHub's Windows runners run every program as administrator with User Account Control off,
+which Lockwell refuses. So CI's test job sets `LOCKWELL_TEST_ALLOW_ADMINISTRATOR=1` on
+Windows. Only debug builds, which the tests are, honour it. Release builds ignore it.
+
+CI mounts on Ubuntu (FUSE 3 is on the runner) and on Windows: the Windows job installs WinFsp
+2.2 silently, from its GitHub release, after checking the download against a pinned SHA-256
+(the "Install WinFsp" step in `.github/workflows/ci.yml`). Delete that step to go back to
+Windows tests without mounts. The macOS runners have no macFUSE, which needs a user's
+approval, so their mount tests skip and FSKit mounts are tested only on a developer's Mac.
 
 ## 7a. Running the desktop app on macOS and Linux
 

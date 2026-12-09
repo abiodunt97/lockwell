@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -409,6 +410,89 @@ class MountIT {
     }
 
     /**
+     * Protocol section 4.19: after {@code setReadOnly} a real mount refuses new files and further
+     * writes through a file that was open before, the refused changes count as failed writes, and
+     * the vault keeps what was saved before the switch.
+     */
+    @Test
+    void aMountSwitchedToReadOnlyRefusesChangesAndCountsThem() throws Exception {
+        Path vault = tmp.resolve("vault");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> caps = (Map<String, Object>) w.call("hello").result().get("capabilities");
+            assertEquals(true, caps.get("readOnlySwitch"));
+            if ("1".equals(System.getenv("LOCKWELL_EXPECT_MOUNT"))) {
+                assertEquals(true, caps.get("mount"), "LOCKWELL_EXPECT_MOUNT=1 but no mount provider was found");
+            } else {
+                assumeTrue(Boolean.TRUE.equals(caps.get("mount")), "no local mount provider is installed here");
+            }
+            assertTrue(w.call("initialize", f("vaultDir", vault.toString(), "password", PASSWORD)).ok());
+            WorkerProcess.Response auth = w.call("authenticate", f("vaultDir", vault.toString(), "password", PASSWORD));
+            assertTrue(auth.ok());
+            String handle = (String) auth.result().get("handle");
+            WorkerProcess.Response early = w.call("setReadOnly", f("handle", handle));
+            assertEquals("INVALID_SELECTION", early.code(), "nothing is mounted yet");
+            Path mountPoint = freeMountPoint();
+            WorkerProcess.Response mount = w.call("mount",
+                    f("handle", handle, "mountPoint", mountPoint.toString(), "readOnly", false, "volumeName", "Lockwell IT"));
+            assertTrue(mount.ok(), () -> "mount failed: " + mount.code() + " " + mount.message() + "\n" + w.stderr());
+            boolean mounted = true;
+            byte[] before = "saved before the switch".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try {
+                Files.write(mountPoint.resolve("kept.txt"), before);
+                Files.write(mountPoint.resolve("read.txt"), before);
+                FileChannel open = FileChannel.open(mountPoint.resolve("kept.txt"), StandardOpenOption.WRITE);
+                WorkerProcess.Response switched = w.call("setReadOnly", f("handle", handle));
+                assertTrue(switched.ok(), () -> switched.code() + " " + switched.message());
+                try {
+                    open.write(ByteBuffer.wrap(bytes(new Random(3), 64 * 1024)), 0);
+                    open.force(true);
+                } catch (IOException expected) {
+                    // Refused at once, or at the flush when the kernel cached the write.
+                } finally {
+                    try {
+                        open.close();
+                    } catch (IOException expected) {
+                        // macOS and Windows may report it here, or not at all.
+                    }
+                }
+                boolean refused = false;
+                try {
+                    Files.write(mountPoint.resolve("new.txt"), before);
+                } catch (IOException expected) {
+                    refused = true;
+                }
+                assertTrue(refused, "a new file must be refused");
+                // Not kept.txt: the kernel may still show its own copy of the refused write.
+                assertArrayEquals(before, Files.readAllBytes(mountPoint.resolve("read.txt")), "reading still works");
+                WorkerProcess.Response activity = w.call("mountActivity", f("handle", handle));
+                assertTrue(((Number) activity.result().get("failedWrites")).longValue() >= 1, activity.result().toString());
+                WorkerProcess.Response unmount = w.call("unmount", f("handle", handle));
+                assertTrue(unmount.ok(), () -> unmount.code() + " " + unmount.message());
+                assertEquals(false, unmount.result().get("mounted"), unmount.result().toString());
+                mounted = false;
+                assertGone(mountPoint);
+            } finally {
+                if (mounted) {
+                    unmountForCleanup(w, handle);
+                    assertGone(mountPoint);
+                }
+            }
+            // The vault holds what was saved before the switch, and nothing after it.
+            WorkerProcess.Response listed = w.call("listTree", f("handle", handle, "hashes", true));
+            assertTrue(listed.ok());
+            Map<String, Object> kept = listed.events("entry").stream()
+                    .filter(e -> "kept.txt".equals(e.get("path"))).findFirst().orElseThrow();
+            assertEquals(sha256(before), kept.get("sha256"));
+            assertTrue(listed.events("entry").stream().noneMatch(e -> "new.txt".equals(e.get("path"))));
+            assertTrue(w.call("close", f("handle", handle)).ok());
+            assertTrue(w.call("shutdown").ok());
+            assertEquals(0, w.waitForExit(60));
+        }
+    }
+
+    /**
      * Linux: {@code renameat2} with {@code RENAME_EXCHANGE} gets EINVAL and changes nothing. fuse-nio-adapter
      * alone would replace the target, so {@code mv --exchange a b} destroyed {@code b}.
      */
@@ -489,6 +573,340 @@ class MountIT {
                 assertGone(mountPoint);
             }
             assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /** A worker with a vault made from {@code source}, mounted read-write. */
+    private record Mounted(WorkerProcess worker, String handle, Path mountPoint, Path vault) {
+    }
+
+    private Mounted mountImported(WorkerProcess w, Path source) throws Exception {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> caps = (Map<String, Object>) w.call("hello").result().get("capabilities");
+        if ("1".equals(System.getenv("LOCKWELL_EXPECT_MOUNT"))) {
+            assertEquals(true, caps.get("mount"), "LOCKWELL_EXPECT_MOUNT=1 but no mount provider was found");
+        } else {
+            assumeTrue(Boolean.TRUE.equals(caps.get("mount")), "no local mount provider is installed here");
+        }
+        Path vault = tmp.resolve("vault");
+        assertTrue(w.call("initialize", f("vaultDir", vault.toString(), "password", PASSWORD)).ok());
+        String handle = (String) w.call("authenticate", f("vaultDir", vault.toString(), "password", PASSWORD)).result().get("handle");
+        WorkerProcess.Response imported = w.call("importTree", f("handle", handle, "sourceRoot", source.toString()));
+        assertTrue(imported.ok(), () -> imported.code() + " " + imported.message());
+        Path mountPoint = freeMountPoint();
+        WorkerProcess.Response mount = w.call("mount", f("handle", handle, "mountPoint", mountPoint.toString()));
+        assertTrue(mount.ok(), () -> "mount failed: " + mount.code() + " " + mount.message() + "\n" + w.stderr());
+        return new Mounted(w, handle, mountPoint, vault);
+    }
+
+    /** Every vault path {@code listTree} reports, files and folders. */
+    private static List<String> listed(WorkerProcess w, String handle) throws Exception {
+        WorkerProcess.Response listed = w.call("listTree", f("handle", handle));
+        assertTrue(listed.ok(), () -> listed.code() + " " + listed.message());
+        return listed.events("entry").stream().map(e -> (String) e.get("path")).sorted().toList();
+    }
+
+    /**
+     * rmdir deletes only an empty folder. fuse-nio-adapter's deleted the folder's {@code ._*} and
+     * {@code .DS_Store} files first, also when they were all it held, and macOS hides them on the
+     * drive, so a tool that removes "empty" folders deleted protected files for good.
+     */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void rmdirKeepsWhatAFolderHolds() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source.resolve("keep"));
+        Files.createDirectories(source.resolve("empty"));
+        Files.writeString(source.resolve("keep").resolve("._notes.txt"), "protected with the folder");
+        Files.writeString(source.resolve("keep").resolve(".DS_Store"), "finder");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            try {
+                Path keep = m.mountPoint().resolve("keep");
+                if (MountProviders.Os.current() == MountProviders.Os.MAC) {
+                    assertEquals(List.of(), names(keep), "macOS hides them on the drive");
+                }
+                assertThrows(java.nio.file.DirectoryNotEmptyException.class, () -> Files.delete(keep));
+                Files.delete(m.mountPoint().resolve("empty"));
+                assertFalse(Files.exists(m.mountPoint().resolve("empty")));
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            assertEquals(List.of("keep", "keep/.DS_Store", "keep/._notes.txt"), listed(w, m.handle()));
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /** chmod is accepted and changes nothing in storage: {@code chmod 000} could stop a later restore. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void chmodLeavesTheEncryptedFilesAlone() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("a.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            Map<Path, String> before = permissions(m.vault());
+            try {
+                Files.setPosixFilePermissions(m.mountPoint().resolve("a.txt"), PosixFilePermissions.fromString("---------"));
+                assertEquals("synthetic", Files.readString(m.mountPoint().resolve("a.txt")));
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            assertEquals(before, permissions(m.vault()));
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /**
+     * The mode a program asks for when it makes a file reaches storage only with the owner's read
+     * and write added. {@code 0444} (git's objects, files from archives) made {@code git add} fail,
+     * and {@code 0000} or {@code 0200} left an encrypted file remove protection couldn't read.
+     */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void aNewFilesModeKeepsItUsable() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("a.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        List<String> modes = List.of("r--r--r--", "-w-------", "---------");
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            try {
+                for (int i = 0; i < modes.size(); i++) {
+                    Path file = m.mountPoint().resolve("made " + i + ".txt");
+                    try (var channel = Files.newByteChannel(file, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
+                            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(modes.get(i))))) {
+                        channel.write(ByteBuffer.wrap(("made " + i).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    }
+                    Files.writeString(file, " and changed", StandardOpenOption.APPEND);
+                    assertEquals("made " + i + " and changed", Files.readString(file), modes.get(i));
+                }
+                gitCommitsIn(m.mountPoint());
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            for (Map.Entry<Path, String> encrypted : permissions(m.vault()).entrySet()) {
+                assertTrue(encrypted.getValue().startsWith("rw"), encrypted.toString());
+            }
+            Path restored = tmp.resolve("restored");
+            WorkerProcess.Response exported = w.call("exportTree", f("handle", m.handle(), "destRoot", restored.toString()));
+            assertTrue(exported.ok(), () -> exported.code() + " " + exported.message());
+            assertEquals("made 2 and changed", Files.readString(restored.resolve("made 2.txt")));
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /**
+     * {@code git init}, {@code add} and {@code commit} in {@code dir}, where git is installed.
+     * macOS's {@code /usr/bin/git} is only a stub without the developer tools, which asks to
+     * install them, so it's used only when they're there.
+     */
+    private void gitCommitsIn(Path dir) throws Exception {
+        Path git = null;
+        boolean macTools = Files.isDirectory(Path.of("/Library/Developer/CommandLineTools"))
+                || Files.isDirectory(Path.of("/Applications/Xcode.app"));
+        for (String candidate : List.of("/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git")) {
+            boolean stub = candidate.equals("/usr/bin/git") && MountProviders.Os.current() == MountProviders.Os.MAC && !macTools;
+            if (Files.isExecutable(Path.of(candidate)) && !stub) {
+                git = Path.of(candidate);
+                break;
+            }
+        }
+        if (git == null) {
+            return;
+        }
+        Files.writeString(dir.resolve("notes.txt"), "hello");
+        for (List<String> args : List.of(List.of("init", "-q"), List.of("add", "notes.txt"), List.of("commit", "-q", "-m", "first"))) {
+            List<String> command = new ArrayList<>();
+            command.add(git.toString());
+            command.addAll(args);
+            ProcessBuilder builder = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true);
+            Map<String, String> env = builder.environment();
+            env.put("HOME", tmp.toString());
+            env.put("GIT_CONFIG_NOSYSTEM", "1");
+            env.put("GIT_AUTHOR_NAME", "t");
+            env.put("GIT_AUTHOR_EMAIL", "t@example.invalid");
+            env.put("GIT_COMMITTER_NAME", "t");
+            env.put("GIT_COMMITTER_EMAIL", "t@example.invalid");
+            Process process = builder.start();
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "git " + args);
+            String output = new String(readAll(process));
+            assertEquals(0, process.exitValue(), () -> "git " + args + ": " + output);
+        }
+    }
+
+    /**
+     * A new link is refused as a file system without links refuses it ("Operation not permitted"),
+     * not as an input/output error, and nothing is created.
+     */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void linksAreRefusedAsUnsupported() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("a.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            try {
+                Path soft = m.mountPoint().resolve("soft");
+                java.nio.file.FileSystemException refused = assertThrows(java.nio.file.FileSystemException.class,
+                        () -> Files.createSymbolicLink(soft, Path.of("a.txt")));
+                assertTrue(String.valueOf(refused.getReason()).contains("Operation not permitted"), refused.toString());
+                Path hard = m.mountPoint().resolve("hard");
+                IOException hardRefused = assertThrows(IOException.class, () -> Files.createLink(hard, m.mountPoint().resolve("a.txt")));
+                assertFalse(hardRefused.toString().contains("Input/output error"), hardRefused.toString());
+                assertFalse(Files.exists(soft, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                assertFalse(Files.exists(hard));
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            assertEquals(List.of("a.txt"), listed(w, m.handle()));
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /**
+     * Protocol section 4.19: after {@code setReadOnly}, opening a file for writing without
+     * writing, changing its times and making a folder are refused without counting as failed
+     * writes. Only a change that would have saved data counts, so the lock doesn't report lost
+     * changes that never happened.
+     */
+    @Test
+    void aMountSwitchedToReadOnlyCountsOnlyLostChanges() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("a.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            try {
+                Path a = m.mountPoint().resolve("a.txt");
+                assertEquals("synthetic", Files.readString(a));
+                assertTrue(w.call("setReadOnly", f("handle", m.handle())).ok());
+                assertThrows(IOException.class, () -> FileChannel.open(a, StandardOpenOption.WRITE).close());
+                assertThrows(IOException.class, () -> Files.setLastModifiedTime(a, java.nio.file.attribute.FileTime.fromMillis(0)));
+                assertThrows(IOException.class, () -> Files.createDirectory(m.mountPoint().resolve("folder")));
+                assertEquals("synthetic", Files.readString(a), "reading still works");
+                assertEquals(0L, failedWrites(w, m.handle()), "nothing was lost");
+                assertThrows(IOException.class, () -> Files.writeString(m.mountPoint().resolve("new.txt"), "x"));
+                assertEquals(1L, failedWrites(w, m.handle()), "a new file was meant to be saved");
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            assertEquals(List.of("a.txt"), listed(w, m.handle()));
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    private static long failedWrites(WorkerProcess w, String handle) throws Exception {
+        WorkerProcess.Response activity = w.call("mountActivity", f("handle", handle));
+        assertTrue(activity.ok(), () -> activity.code() + " " + activity.message());
+        return ((Number) activity.result().get("failedWrites")).longValue();
+    }
+
+    private static Map<Path, String> permissions(Path vault) throws IOException {
+        Map<Path, String> result = new TreeMap<>();
+        try (var files = Files.walk(vault.resolve("d"))) {
+            for (Path p : files.filter(Files::isRegularFile).toList()) {
+                result.put(p, PosixFilePermissions.toString(Files.getPosixFilePermissions(p)));
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Names remove protection can't restore are refused when a program makes them on the drive:
+     * "Invalid argument" for a name that isn't portable, "File exists" for a twin in letter case.
+     */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void namesThatCantBeRestoredAreRefusedOnTheDrive() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("Report.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            try {
+                for (String bad : List.of("Meeting 12:08.txt", "aux.c", "trailing.")) {
+                    java.nio.file.FileSystemException refused = org.junit.jupiter.api.Assertions.assertThrows(
+                            java.nio.file.FileSystemException.class, () -> Files.createFile(m.mountPoint().resolve(bad)), bad);
+                    assertTrue(String.valueOf(refused.getReason()).contains("Invalid argument"), refused.toString());
+                    assertThrows(java.nio.file.FileSystemException.class, () -> Files.createDirectory(m.mountPoint().resolve(bad)), bad);
+                }
+                assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> Files.createFile(m.mountPoint().resolve("report.txt")));
+                Files.writeString(m.mountPoint().resolve("draft.txt"), "draft");
+                assertThrows(java.nio.file.FileSystemException.class,
+                        () -> Files.move(m.mountPoint().resolve("draft.txt"), m.mountPoint().resolve("draft:1.txt")));
+                Files.move(m.mountPoint().resolve("Report.txt"), m.mountPoint().resolve("REPORT.txt"));
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            assertEquals(List.of("REPORT.txt", "draft.txt"), listed(w, m.handle()));
+            Path restored = tmp.resolve("restored");
+            WorkerProcess.Response exported = w.call("exportTree", f("handle", m.handle(), "destRoot", restored.toString()));
+            assertTrue(exported.ok(), () -> exported.code() + " " + exported.message());
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /**
+     * macOS: a volume ejected by force while a program has a file open ends its FUSE session
+     * without a release, and fuse-nio-adapter closes the file itself afterwards. The unmount
+     * must still answer {@code uncertain}: the program's next write fails.
+     */
+    @Test
+    @EnabledOnOs(OS.MAC)
+    void aForcedEjectWithAFileOpenIsUncertain() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("a.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            boolean mounted = true;
+            FileChannel editor = FileChannel.open(m.mountPoint().resolve("a.txt"), StandardOpenOption.WRITE);
+            try {
+                editor.write(ByteBuffer.wrap("changed".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                Process eject = new ProcessBuilder(MacFuseMount.UMOUNT, "-f", m.mountPoint().toString())
+                        .redirectErrorStream(true).start();
+                assertTrue(eject.waitFor(30, TimeUnit.SECONDS));
+                assertEquals(0, eject.exitValue(), () -> new String(readAll(eject)));
+                WorkerProcess.Response unmount = w.call("unmount", f("handle", m.handle()));
+                assertTrue(unmount.ok(), () -> unmount.code() + " " + unmount.message());
+                assertEquals(false, unmount.result().get("mounted"));
+                mounted = false;
+                assertEquals("uncertain", unmount.result().get("status"), w::stderr);
+            } finally {
+                try {
+                    editor.close();
+                } catch (IOException ignored) {
+                    // The volume is gone: the program's close may fail.
+                }
+                if (mounted) {
+                    unmountForCleanup(w, m.handle());
+                }
+            }
+            assertEquals("WRITE_OUTCOME_UNKNOWN", w.call("shutdown").code());
+        }
+    }
+
+    private static byte[] readAll(Process p) {
+        try {
+            return p.getInputStream().readAllBytes();
+        } catch (IOException e) {
+            return new byte[0];
         }
     }
 

@@ -14,6 +14,65 @@ fn scan(root: &std::path::Path) -> lockwell_storage::scan::ScanReport {
     scan_tree(root, &ScanPolicy::default(), &CancelToken::new()).unwrap()
 }
 
+/// On a mounted network share the scan warns that links made on the server can't be seen.
+/// Set `LOCKWELL_SMB_DIR` to a writable folder on a disposable share
+/// (tests/smb/README.md). Skipped without one.
+#[test]
+fn a_folder_on_a_network_share_gets_a_warning() {
+    let Some(share) = std::env::var_os("LOCKWELL_SMB_DIR") else {
+        println!("SKIPPED: set LOCKWELL_SMB_DIR to a folder on a disposable SMB share");
+        return;
+    };
+    let t = tempfile::Builder::new().prefix("lockwell-scan-").tempdir_in(share).unwrap();
+    let work = t.path().join("Work");
+    write(&work.join("a.txt"), b"a");
+    let inv = scan(&work).into_inventory().unwrap();
+    assert_eq!(inv.warnings, vec![ScanIssue::NetworkShare]);
+    let file = lockwell_storage::scan::scan_file(&work.join("a.txt"), &ScanPolicy::default(), &CancelToken::new());
+    assert_eq!(file.unwrap().into_inventory().unwrap().warnings, vec![ScanIssue::NetworkShare]);
+    // A local folder doesn't get it.
+    let local = tempfile::tempdir().unwrap();
+    assert!(scan(local.path()).inventory.warnings.is_empty());
+}
+
+/// A Mac on a Samba share with `fruit` defaults makes up file IDs from the path, so `A/B`
+/// and `B/A`, or `2025/01` and `2024/02`, get the same one. They're different folders, so
+/// neither the scan nor an app-owned removal refuses them. Set `LOCKWELL_SMB_DIR` as above;
+/// the test passes against a share with the server's file IDs too.
+#[test]
+fn folders_with_the_same_made_up_file_id_are_different_items() {
+    let Some(share) = std::env::var_os("LOCKWELL_SMB_DIR") else {
+        println!("SKIPPED: set LOCKWELL_SMB_DIR to a folder on a disposable SMB share");
+        return;
+    };
+    let t = tempfile::Builder::new().prefix("lockwell-ids-").tempdir_in(share).unwrap();
+    let make = |root: &std::path::Path| {
+        for (i, rel) in ["A/B", "B/A", "2025/01", "2024/02", "2025/02", "2024/03"].iter().enumerate() {
+            fs::create_dir_all(root.join(rel)).unwrap();
+            // A few milliseconds apart, as folders made by hand or by an import are.
+            std::thread::sleep(Duration::from_millis(20));
+            let photo = root.join(rel).join("photo.jpg");
+            lockwell_storage::fsx::write_new_file_durable(&photo, format!("photo {i}").as_bytes()).unwrap();
+        }
+    };
+    let work = t.path().join("Photos");
+    make(&work);
+    // The server sets the last modification times when the client lets go of the files.
+    std::thread::sleep(Duration::from_secs(2));
+    let report = scan(&work);
+    assert!(report.blocking.is_empty(), "{:?}", report.blocking);
+    let inv = report.into_inventory().unwrap();
+    assert_eq!((inv.files, inv.dirs), (6, 10));
+    let policy = ScanPolicy::default();
+    lockwell_storage::remove::remove_tree_verified(&work, &inv, &policy, &CancelToken::new()).unwrap();
+    assert!(!work.exists());
+    // The same tree removed as an app-owned tree (a restore's staging folder).
+    let staging = t.path().join("staging");
+    make(&staging);
+    lockwell_storage::remove::remove_app_owned_tree(&staging).unwrap();
+    assert!(!staging.exists());
+}
+
 #[test]
 fn clean_tree_inventory() {
     let t = tempfile::tempdir().unwrap();
@@ -192,6 +251,8 @@ fn entry(path: &str, kind: InventoryKind, size: u64, secs: u64) -> InventoryEntr
         modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
         readonly: false,
         file_id: None,
+        changed: None,
+        created: None,
     }
 }
 
@@ -263,6 +324,38 @@ fn diff_reports_a_replaced_file_or_folder() {
     assert_eq!(
         InventoryChange::Replaced { key: "swapped.txt".into() }.to_string(),
         "'swapped.txt' was replaced by a different item"
+    );
+}
+
+/// Where the file system doesn't keep file IDs (Linux FAT and exFAT) neither inventory has
+/// one, and the creation time stands in: a copy that kept the size and the modification
+/// time is still another file. With file IDs on both sides the creation time isn't
+/// compared, and a time either side doesn't know isn't either.
+#[test]
+fn without_file_ids_the_creation_time_tells_a_replaced_item() {
+    use InventoryKind::{Dir, File};
+    let born = |path: &str, kind: InventoryKind, id: Option<u128>, created: Option<u64>| InventoryEntry {
+        file_id: id.map(|i| (7, i)),
+        created: created.map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+        ..entry(path, kind, 3, 1)
+    };
+    let before = inventory(vec![
+        born("copied.txt", File, None, Some(10)),
+        born("d", Dir, None, Some(10)),
+        born("ided.txt", File, Some(1), Some(10)),
+        born("same.txt", File, None, Some(10)),
+        born("unknown.txt", File, None, None),
+    ]);
+    let after = inventory(vec![
+        born("copied.txt", File, None, Some(11)),
+        born("d", Dir, None, Some(11)),
+        born("ided.txt", File, Some(1), Some(11)),
+        born("same.txt", File, None, Some(10)),
+        born("unknown.txt", File, None, Some(11)),
+    ]);
+    assert_eq!(
+        diff_inventories(&before, &after),
+        vec![InventoryChange::Replaced { key: "copied.txt".into() }, InventoryChange::Replaced { key: "d".into() }]
     );
 }
 

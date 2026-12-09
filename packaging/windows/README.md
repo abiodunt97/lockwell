@@ -83,10 +83,15 @@ always in double quotes, for example `"C:\Program Files\Lockwell\lockwell-deskto
 | `Lockwell.ProtectedFile\shell\Lockwell.ChangePassword\command` | (default) | `<exe> change-password "%1"` |
 | `Lockwell.ProtectedFile\shell\Lockwell.RemoveProtection\command` | (default) | `<exe> restore "%1"` |
 | `*\shell\Lockwell.LockFile` | (default) | `Lock file…` |
+| `*\shell\Lockwell.LockFile` | `AppliesTo` | `NOT System.FileExtension:=.lwfolder AND NOT System.FileExtension:=.lwfile` |
 | `*\shell\Lockwell.LockFile\command` | (default) | `<exe> protect-file "%1"` |
 
 The folder and file context menu verbs use the desktop icon (their `Icon` value is
 `<exe>,0`). Every verb uses `MultiSelectModel` (`Single`): it shows for 1 selected item.
+"Lock file…" has an `AppliesTo` condition (Advanced Query Syntax, Windows 7 and later) that
+keeps it off `.lwfolder` and `.lwfile` items, so a protected item only ever shows its own
+verbs: "Lock" protects an ordinary item, "Lock now" closes an unlocked one. Not yet checked
+in Explorer: no Windows code has run since 2026-12-05.
 
 The `.lwfolder` and `.lwfile` verbs show **Unlock**, **Lock now**, **Change password…**
 and **Remove protection…**. Unlocking a `.lwfile` opens the protected file with its
@@ -144,6 +149,18 @@ during development or when modern packaging isn't available.
 
 ### Icons
 
-The locked-folder `.ico` is bundled in `lockwell-desktop.exe` at icon index 0. Explorer
-uses that icon for the `.lwfolder` and `.lwfile` documents and for both verbs. A
-separate file icon is still to come.
+The desktop app (`lockwell-desktop.exe`) has 1 icon resource, the app icon at index 0, and
+Explorer uses it for `.lwfolder` and `.lwfile` documents and for both verbs. So protected
+folders and protected files look the same. Giving them their own icons needs:
+
+1. 2 icon files, for example `apps/desktop/src-tauri/icons/protected-folder.ico` and
+   `protected-file.ico` (16, 24, 32, 48 and 256 pixel images each).
+2. Either icon resources at indexes 1 and 2 of `lockwell-desktop.exe` (a resource script
+   compiled in its `build.rs`, which Tauri's own resource step doesn't offer), or the 2
+   `.ico` files installed next to the program.
+3. `DefaultIcon` of `Lockwell.ProtectedFolder` and `Lockwell.ProtectedFile` pointing at
+   them (`windows_desktop_registration` in `crates/platform-api/src/assoc.rs`, which now
+   writes `<exe>,0` for both): `<exe>,1` and `<exe>,2`, or the `.ico` paths.
+
+The console registration (`windows_registration`) already names indexes 1 and 2 of
+`lockwell.exe`, but that program has no icon resources either.

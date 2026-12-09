@@ -25,10 +25,19 @@ lockwell-engine-api.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
 
-# 1 app per user. On macOS the plugin's socket is a fixed path in the shared /tmp, so the
-# app uses its own socket in Lockwell's private runtime folder there (src/single_instance.rs).
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# 1 app per user. On macOS the plugin's socket is a fixed path in the shared /tmp, and on
+# Windows it trusts any window with its class name, so the app uses the controller's own
+# transport in Lockwell's private runtime folder there (src/single_instance.rs). Linux keeps
+# the plugin, which uses the user's own D-Bus session bus.
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 tauri-plugin-single-instance = "=2.5.5"
+
+# The single-instance pipe (src/single_instance.rs) runs on Tokio, which Tauri runs on too,
+# and has 1 endpoint per Windows session.
+[target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_RemoteDesktop", "Win32_System_Threading"] }
 
 # Touch ID unlock (src/touch_id.rs) talks JSON to its helper and wipes what it sent. The
 # macFUSE setup (src/macfuse.rs) checks the download's SHA-256. The single-instance socket

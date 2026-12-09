@@ -34,7 +34,7 @@ The list follows plan section 11.2. Lockwell adds 1 code the plan doesn't list:
 
 | Code | User action (exact text) | Retry policy |
 | --- | --- | --- |
-| `INVALID_SELECTION` | Pick a regular folder or file that isn't a drive root, a system folder or already protected. | After user action |
+| `INVALID_SELECTION` | Check what you picked. Lockwell protects regular folders and files that aren't a drive root, a system folder or already protected. | After user action |
 | `UNSUPPORTED_FS` | This storage location doesn't support the operations Lockwell needs. Use a local drive or a supported SMB share. | Never |
 | `PATH_UNSAFE` | The item contains links, special files or names that can't be protected safely. Remove or rename them and try again. | After user action |
 | `DESTINATION_EXISTS` | Something with that name already exists. Choose a different name or location. | After user action |
@@ -42,21 +42,39 @@ The list follows plan section 11.2. Lockwell adds 1 code the plan doesn't list:
 | `PERMISSION_DENIED` | Your account can't read, create, rename or delete items here. Check the folder or share permissions. | After user action |
 | `NETWORK_UNAVAILABLE` | The storage location can't be reached. Check the network or NAS connection and retry. | Safe |
 | `INVALID_DESCRIPTOR` | This protected item's launcher file is damaged or not a Lockwell file. | Never |
-| `PAYLOAD_MISSING` | The encrypted data for this item wasn't found next to it. Use Locate backing data or restore it from a backup. | After user action |
-| `VAULT_ID_MISMATCH` | The encrypted data doesn't belong to this launcher. Use Locate backing data to pick the right one. | After user action |
+| `PAYLOAD_MISSING` | The encrypted data for this item wasn't found in the .lockwell-data folder next to its launcher. Put the launcher back next to that folder, or restore both from a backup. | After user action |
+| `VAULT_ID_MISMATCH` | The encrypted data next to this launcher belongs to another item. Open the item from its own launcher, or restore the launcher and its .lockwell-data folder together from a backup. | After user action |
 | `UNSUPPORTED_FORMAT` | This item was made by a newer or unknown version. Update Lockwell. | Never |
-| `DEPENDENCY_MISSING` | A required component isn't installed. Open Lockwell settings to install or repair it. | After user action |
-| `AUTH_FAILED_OR_KEY_METADATA_INVALID` | The password is wrong or the item's key file is damaged. Try again or use your recovery key. | After user action |
+| `DEPENDENCY_MISSING` | 1 text per platform, see below. | After user action |
+| `AUTH_FAILED_OR_KEY_METADATA_INVALID` | The password is wrong or the item's key file is damaged. Try again. If the password is right, restore the item's .lockwell-data folder from a backup. | After user action |
 | `ITEM_BUSY` | This item is in use or being changed on this or another device. Try again later. | Safe |
 | `SOURCE_CHANGED` | Files changed while Lockwell was working. Close every program using them and start again. | After user action |
 | `VERIFICATION_FAILED` | The encrypted copy didn't match the original. Nothing was deleted. Try again. | After user action |
-| `MOUNT_FAILED` | The unlocked view couldn't be opened. Check Lockwell settings and try again. | Safe |
+| `MOUNT_FAILED` | 1 text per platform, see below. | Safe |
 | `OPEN_HANDLES` | Close the files and programs using this item, then lock it again. | After user action |
-| `WRITE_OUTCOME_UNKNOWN` | Lockwell can't confirm that the last changes were saved. Reconnect the storage and run recovery. | Recovery only |
-| `PLAINTEXT_CLEANUP_INCOMPLETE` | The encrypted copy is safe, but some original files are still there. Run recovery to finish the cleanup. | Recovery only |
-| `RECOVERY_REQUIRED` | This item needs recovery before it can be used. Open Lockwell to run the guided recovery. | Recovery only |
+| `WRITE_OUTCOME_UNKNOWN` | Lockwell can't confirm that the last changes were saved. Reconnect the storage, check the files you changed last and try again. If the operation is listed under Recovery in the Lockwell app or by lockwell pending, finish it there or with lockwell recover. | Recovery only |
+| `PLAINTEXT_CLEANUP_INCOMPLETE` | The encrypted copy is safe, but some original files are still there. Finish the cleanup under Recovery in the Lockwell app, or with lockwell pending and lockwell recover. | Recovery only |
+| `RECOVERY_REQUIRED` | This item needs recovery before it can be used. The details say which kind. Finish an interrupted operation under Recovery in the Lockwell app, or with lockwell pending and lockwell recover. Clear a claim left behind with lockwell recover-claim and the item's launcher. | Recovery only |
 | `CANCELLED` | The operation was cancelled. | After user action |
 | `INTERNAL` | Something unexpected went wrong. No data was deleted. Please report this issue. | Never |
+
+`DEPENDENCY_MISSING` and `MOUNT_FAILED` name the driver that shows unlocked files, so their
+text depends on the platform Lockwell was built for:
+
+| Code | Platform | User action (exact text) |
+| --- | --- | --- |
+| `DEPENDENCY_MISSING` | Windows | A component Lockwell needs is missing. To unlock items, install WinFsp from https://winfsp.dev/rel/. If it's installed, reinstall Lockwell. |
+| `DEPENDENCY_MISSING` | macOS | A component Lockwell needs is missing. To unlock items, Lockwell needs macFUSE: unlock the item in the Lockwell app, which offers to set it up. If it's set up, reinstall Lockwell. |
+| `DEPENDENCY_MISSING` | Linux | A component Lockwell needs is missing. To unlock items, install FUSE 3 (the fuse3 package of your distribution). If it's installed, reinstall Lockwell. |
+| `MOUNT_FAILED` | Windows | The unlocked view couldn't be opened. Try again. If it keeps failing, reinstall WinFsp from https://winfsp.dev/rel/. |
+| `MOUNT_FAILED` | macOS | The unlocked view couldn't be opened. Try again. If it keeps failing, check that macFUSE is turned on in System Settings, General, Login Items & Extensions. |
+| `MOUNT_FAILED` | Linux | The unlocked view couldn't be opened. Try again. If it keeps failing, check that FUSE 3 (the fuse3 package) is installed and that your account can use /dev/fuse. |
+
+An `INSUFFICIENT_SPACE` refusal before protect or remove protection says in its message how
+much space the item needs and how much is free, in units such as MiB and GiB, and how much to
+free up. It also says what the estimate counts: the data, the encryption overhead and the
+space each file and folder takes on that drive, plus 5% and a fixed 64 MiB margin
+([limitations.md](limitations.md), section 9).
 
 ## How I/O errors map to codes
 
@@ -90,6 +108,19 @@ The engine worker reports the same codes, plus `PROTOCOL` for malformed requests
 unknown handles. `PROTOCOL` isn't a Lockwell `ErrorCode` and isn't meant for users. See
 [engine-worker-protocol.md](engine-worker-protocol.md), section 3.
 
+An error from the worker's `importTree` or `exportTree` that stops at 1 entry also names
+that entry in a `path` field next to the message, whatever its code except `CANCELLED`
+([engine-worker-protocol.md](engine-worker-protocol.md), section 2): a `PATH_UNSAFE` for a
+name that isn't portable, 2 names that differ only in letter case or a link, a
+`PERMISSION_DENIED` for an encrypted file Lockwell can't read, a `VERIFICATION_FAILED` for
+one that fails its integrity check, and so on. So remove protection can tell the user which
+item to rename, move or check. An error about the item's top folder names nothing. The
+`path` can hold decrypted names, so it never goes into an `LwError` message or a log. The
+Rust client keeps it apart as the error's entry (`InnerPath`, whose `Debug` form hides it and
+which is never serialized with the error), and the controller sends it to its client in the
+reply's `entry` field. The CLI prints it as `Inside the item: <path>` after the details, and
+the desktop app shows it under the message.
+
 ## Codes and item states
 
 Some codes come with a state change in the per-item state machine
@@ -102,5 +133,8 @@ Some codes come with a state change in the per-item state machine
 - A lock whose last changes to some files didn't reach storage isn't an error: the item is
   `Locked` and its vault is consistent. The lock reply carries `failedWrites`, the UI warns,
   and the CLI exits with 4 ([engine-worker-protocol.md](engine-worker-protocol.md) section 6).
+  The same goes for a lock that finds another device had taken the item over before: the
+  reply carries `claimTakenOver`, the UI warns that changes saved after the takeover may
+  conflict, and the CLI exits with 4.
 - `AUTH_FAILED_OR_KEY_METADATA_INVALID` and `CANCELLED` during unlock return the item to
   `Locked`. No mount exists.

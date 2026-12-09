@@ -464,6 +464,11 @@ mod tests {
                 Some(format!("\"{}\" {verb} \"%1\"", exe.display()))
             );
         }
+        assert_eq!(
+            read_string(&join(&root.0, r"*\shell\Lockwell.LockFile"), Some("AppliesTo")).unwrap(),
+            Some(crate::assoc::windows_not_a_launcher_query()),
+            "Lock file… stays off protected items"
+        );
         assert_eq!(read_string(&join(&root.0, ".lwfile"), None).unwrap().as_deref(), Some("Lockwell.ProtectedFile"));
         assert!(!key_exists(&join(&root.0, r".lwfolder\UserChoice")).unwrap());
         assert!(!key_exists(&join(&root.0, r".lwfile\UserChoice")).unwrap());

@@ -3,15 +3,19 @@
 //! Unlocking on a Mac needs macFUSE. When it's missing, the desktop app offers to install
 //! it, and nothing happens until the user says so. Then:
 //!
-//! 1. One pinned release is downloaded over HTTPS into Lockwell's private run folder.
-//! 2. Its SHA-256 must match the pinned value, the installer inside must pass Gatekeeper
-//!    (`spctl`) as notarized and signed by macFUSE's author (team `3T5GSNBU6W`).
+//! 1. One pinned release is downloaded over HTTPS into a new folder of its own in Lockwell's
+//!    private run folder. 1 install runs at a time, also across Lockwell processes.
+//! 2. The disk image's SHA-256 and the SHA-256 of the installer package inside must match
+//!    the pinned values, and the package must pass Gatekeeper (`spctl`) as notarized and
+//!    signed by macFUSE's author (team `3T5GSNBU6W`).
 //! 3. macOS asks for an administrator's password in its own dialog. As root, a fixed script
-//!    copies the package into a new folder only root can open, checks the copy's signature
-//!    again there with `pkgutil` (Developer ID Installer of team `3T5GSNBU6W`, notarized),
-//!    installs that copy with Apple's `installer` and removes it. The disk image is mounted
-//!    in a folder the user owns, so another process of the user could swap the package after
-//!    step 2: the copy closes that gap. The package path is an argument, never part of a
+//!    copies the package into a new folder only root can open, checks the copy there against
+//!    the pinned SHA-256 and its signature with `pkgutil` (Developer ID Installer of team
+//!    `3T5GSNBU6W`, notarized), installs that copy with Apple's `installer` and removes it.
+//!    The disk image is mounted in a folder the user owns, so another process of the user
+//!    could swap the package after step 2, even for an older macFUSE that Apple notarized
+//!    too: only the exact pinned package passes, and what's installed is the copy that was
+//!    checked, which only root can change. The package path is an argument, never part of a
 //!    command string.
 //!
 //! On macOS 15.4 and later the user then turns on macFUSE's file system extension once in
@@ -34,9 +38,18 @@ pub const VERSION: &str = "5.5.0";
 const URL: &str = "https://github.com/osxfuse/osxfuse/releases/download/macfuse-5.5.0/macfuse-5.5.0.dmg";
 /// From the release's own `macfuse-5.5.0.sha256`, checked against the download on 2026-12-05.
 const SHA256: &str = "92c21ef2db4199bcf5bddc8e6efb57b23ecb9715f74ab38cba2c77ab226d3830";
+/// The installer package inside that disk image, the file that's installed. Computed from the
+/// pinned disk image on 2026-12-08.
+const PACKAGE_SHA256: &str = "5acf9e30bab227707de8d15eb28472a0cc9ed45709846b3e067d283294dc7f9e";
 /// macFUSE's author's Apple developer team.
 const TEAM: &str = "3T5GSNBU6W";
 const PACKAGE: &str = "Install macFUSE.pkg";
+/// In the private run folder: held while an install runs, so only 1 runs at a time.
+const INSTALL_LOCK: &str = "macfuse-install.lock";
+/// How long a start waits for that lock before it says another install runs.
+const INSTALL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// The start of each install's own folder in the private run folder.
+const WORK_PREFIX: &str = "macfuse-";
 const INSTALLED: &str = "/Library/Filesystems/macfuse.fs";
 /// macFUSE's FSKit module, which the user turns on in System Settings.
 const FSKIT_MODULE: &str = "io.macfuse.app.fsmodule.macfuse";
@@ -83,16 +96,65 @@ pub fn status() -> Status {
 }
 
 /// Download and check the pinned release, then install it with an administrator's password.
-/// `Cancelled` when the user cancels the password prompt. Nothing is installed unless every
-/// check passed.
+/// `Cancelled` when the user cancels the password prompt, `ITEM_BUSY` while another install
+/// runs. Nothing is installed unless every check passed.
 pub fn install(dirs: &AppDirs) -> LwResult<()> {
-    let work = dirs.runtime_dir.join(format!("macfuse-{}", std::process::id()));
-    ensure_private_dir(&dirs.runtime_dir)?;
-    let _ = std::fs::remove_dir_all(&work);
-    ensure_private_dir(&work)?;
+    let (_lock, work) = install_folder(&dirs.runtime_dir)?;
     let result = install_in(&work);
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// Take the install lock in `run_dir` and make a new folder for this install there, private
+/// to the user and named at random, so no 2 installs ever share one. Folders that installs
+/// which stopped half way left behind are removed first: while the lock is held no other
+/// install runs.
+fn install_folder(run_dir: &Path) -> LwResult<(std::fs::File, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    ensure_private_dir(run_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(run_dir.join(INSTALL_LOCK))
+        .map_err(|e| LwError::from_io(ErrorCode::Internal, "opening the macFUSE install lock", &e))?;
+    // A program started at the moment a lock is let go holds a copy of it until it has
+    // started, so a lock that's free again is waited for a moment.
+    let deadline = std::time::Instant::now() + INSTALL_LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(LwError::new(
+                    ErrorCode::ItemBusy,
+                    "macFUSE is being installed already. Wait for that to finish",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(LwError::from_io(ErrorCode::Internal, "locking the macFUSE install", &e));
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(run_dir) {
+        for entry in entries.flatten() {
+            let left = entry.file_name().to_str().is_some_and(|name| name.starts_with(WORK_PREFIX))
+                && entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if left {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let work = run_dir.join(format!("{WORK_PREFIX}{}", lockwell_core::OperationId::new_random().to_canonical()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&work)
+        .map_err(|e| LwError::from_io(ErrorCode::PermissionDenied, "creating the macFUSE download folder", &e))?;
+    ensure_private_dir(&work)?;
+    Ok((lock, work))
 }
 
 fn install_in(work: &Path) -> LwResult<()> {
@@ -118,7 +180,7 @@ fn install_in(work: &Path) -> LwResult<()> {
         ErrorCode::NetworkUnavailable,
         "downloading macFUSE",
     )?;
-    check_sha256(&image)?;
+    check_sha256(&image, SHA256)?;
     let mount = work.join("image");
     ensure_private_dir(&mount)?;
     run(
@@ -142,6 +204,9 @@ fn install_in(work: &Path) -> LwResult<()> {
 }
 
 fn check_and_install(package: &Path) -> LwResult<()> {
+    // Checked again as root on a copy only root can change (`install_program`). This check
+    // only stops a wrong package before the password prompt.
+    check_sha256(package, PACKAGE_SHA256)?;
     let verdict = Command::new("/usr/sbin/spctl")
         .args(["--assess", "--type", "install", "-vv"])
         .arg(package)
@@ -196,16 +261,26 @@ const TRUSTED_FUNCTION: &str = r#"trusted() {
   printf '%s\n' "$report" | /usr/bin/grep -qxE "[[:space:]]*1\. Developer ID Installer: .+ \($1\)"
 }"#;
 
+/// `pinned FILE SHA256` succeeds only when FILE's SHA-256 is SHA256 (lowercase hex). LibreSSL
+/// comes with every macOS. Any failure to read or hash the file fails the check.
+const PINNED_FUNCTION: &str = r#"pinned() {
+  digest=$(/usr/bin/openssl dgst -sha256 -r < "$1") || return 1
+  [ "${digest%% *}" = "$2" ]
+}"#;
+
 /// The shell program that runs as root, with the package path as `$1`: copy the package into
-/// a new folder only root can open, check the copy's signature there, install the copy, and
-/// remove the folder whatever happens. Fixed text: [`TEAM`] is a constant.
+/// a new folder only root can open, check the copy there against the pinned SHA-256 and its
+/// signature, install that same copy, and remove the folder whatever happens. Fixed text:
+/// [`PACKAGE_SHA256`] and [`TEAM`] are constants.
 fn install_program() -> String {
     format!(
         "{TRUSTED_FUNCTION}\n\
+         {PINNED_FUNCTION}\n\
          umask 077\n\
          work=$(/usr/bin/mktemp -d /private/tmp/lockwell-macfuse.XXXXXXXXXX) || exit 1\n\
          trap '/bin/rm -rf \"$work\"' EXIT\n\
          /bin/cp -- \"$1\" \"$work/macfuse.pkg\" || exit 1\n\
+         pinned \"$work/macfuse.pkg\" {PACKAGE_SHA256} || {{ echo '{UNTRUSTED}' >&2; exit 3; }}\n\
          verdict=$(/usr/sbin/pkgutil --check-signature \"$work/macfuse.pkg\") || {{ echo '{UNTRUSTED}' >&2; exit 3; }}\n\
          printf '%s\\n' \"$verdict\" | trusted {TEAM} || {{ echo '{UNTRUSTED}' >&2; exit 3; }}\n\
          /usr/sbin/installer -pkg \"$work/macfuse.pkg\" -target /\n"
@@ -217,10 +292,10 @@ pub fn open_settings() -> LwResult<()> {
     run("/usr/bin/open", &[SETTINGS_PAGE.as_ref()], ErrorCode::Internal, "opening System Settings")
 }
 
-fn check_sha256(file: &Path) -> LwResult<()> {
+fn check_sha256(file: &Path, expected: &str) -> LwResult<()> {
     let bytes = std::fs::read(file)
         .map_err(|e| LwError::from_io(ErrorCode::DependencyMissing, "reading the macFUSE download", &e))?;
-    if hex::encode(Sha256::digest(&bytes)) == SHA256 {
+    if hex::encode(Sha256::digest(&bytes)) == expected {
         Ok(())
     } else {
         Err(LwError::new(
@@ -373,17 +448,55 @@ mod tests {
         assert!(!trusted_by_script("", TEAM));
     }
 
+    /// `pinned FILE SHA256` from the privileged script.
+    fn pinned_by_script(file: &Path, sha256: &str) -> bool {
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{PINNED_FUNCTION}\npinned \"$1\" \"$2\""))
+            .arg("sh")
+            .arg(file)
+            .arg(sha256)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn the_privileged_check_passes_only_the_pinned_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("macfuse.pkg");
+        std::fs::write(&file, b"a package").unwrap();
+        let digest = hex::encode(Sha256::digest(b"a package"));
+        assert!(pinned_by_script(&file, &digest));
+        check_sha256(&file, &digest).unwrap();
+        assert!(!pinned_by_script(&file, PACKAGE_SHA256), "another file");
+        assert!(!pinned_by_script(&file, &digest.to_uppercase()), "only the exact text");
+        assert!(!pinned_by_script(&file, &digest[..63]));
+        assert!(!pinned_by_script(&file, ""));
+        assert!(!pinned_by_script(&tmp.path().join("missing.pkg"), &digest), "a file that can't be read");
+        assert_eq!(check_sha256(&file, PACKAGE_SHA256).unwrap_err().code, ErrorCode::VerificationFailed);
+    }
+
     #[test]
     fn the_privileged_script_installs_only_its_own_checked_copy() {
         let program = install_program();
         assert!(program.contains("/usr/bin/mktemp -d /private/tmp/lockwell-macfuse."));
         assert!(program.contains("/bin/cp -- \"$1\" \"$work/macfuse.pkg\""));
+        assert!(program.contains(&format!("pinned \"$work/macfuse.pkg\" {PACKAGE_SHA256} ||")));
         assert!(program.contains("/usr/sbin/pkgutil --check-signature \"$work/macfuse.pkg\""));
         assert!(program.contains(&format!("trusted {TEAM} ||")));
         assert!(program.contains("/usr/sbin/installer -pkg \"$work/macfuse.pkg\" -target /"));
         assert!(program.contains("trap '/bin/rm -rf \"$work\"' EXIT"));
         assert_eq!(program.matches("/usr/sbin/installer").count(), 1);
-        assert_eq!(program.matches("$1").count(), 2, "the path is used once, to copy it, and the team once");
+        // The copy is made first, then checked, and the checked copy is what's installed.
+        let at = |text: &str| program.find(text).unwrap();
+        assert!(at("/bin/cp --") < at("pinned \"$work") && at("pinned \"$work") < at("/usr/sbin/pkgutil"));
+        assert!(at("trusted 3T5GSNBU6W ||") < at("/usr/sbin/installer"));
+        assert_eq!(
+            program.matches("$1").count(),
+            3,
+            "the path is used once, to copy it, and the 2 checks take their first argument"
+        );
         // Run without privileges on a file that isn't a signed package: it stops at the check
         // with its message, before the installer, and leaves no copy behind.
         let tmp = tempfile::tempdir().unwrap();
@@ -408,10 +521,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("macfuse.dmg");
         std::fs::write(&file, b"not macFUSE").unwrap();
-        assert_eq!(check_sha256(&file).unwrap_err().code, ErrorCode::VerificationFailed);
-        assert!(check_sha256(&tmp.path().join("missing.dmg")).is_err());
-        assert_eq!(SHA256.len(), 64);
+        assert_eq!(check_sha256(&file, SHA256).unwrap_err().code, ErrorCode::VerificationFailed);
+        assert!(check_sha256(&tmp.path().join("missing.dmg"), SHA256).is_err());
+        for pin in [SHA256, PACKAGE_SHA256] {
+            assert_eq!(pin.len(), 64);
+            assert!(pin.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{pin}");
+        }
         assert!(URL.contains(&format!("macfuse-{VERSION}/macfuse-{VERSION}.dmg")));
+    }
+
+    /// 2 installs at once never share a folder: the second waits for nothing and says so, and
+    /// each install gets a new private folder. Folders an install left behind go.
+    #[test]
+    fn installs_run_1_at_a_time_each_in_its_own_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        let (lock, first) = install_folder(&run).unwrap();
+        assert!(first.starts_with(&run) && first.is_dir());
+        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::write(first.join("macfuse-5.5.0.dmg"), b"half a download").unwrap();
+        assert_eq!(install_folder(&run).unwrap_err().code, ErrorCode::ItemBusy, "another install runs");
+        assert!(first.join("macfuse-5.5.0.dmg").exists(), "its folder is left alone");
+        drop(lock);
+        let other = run.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (_lock, second) = install_folder(&run).unwrap();
+        assert_ne!(second, first);
+        assert!(!first.exists(), "a folder left behind is removed");
+        assert!(other.exists() && run.join(INSTALL_LOCK).is_file(), "nothing else is");
     }
 
     #[test]
@@ -446,7 +584,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        check_sha256(&image).unwrap();
+        check_sha256(&image, SHA256).unwrap();
         let mount = tmp.path().join("image");
         std::fs::create_dir(&mount).unwrap();
         assert!(
@@ -469,7 +607,11 @@ mod tests {
         let flat = std::fs::symlink_metadata(mount.join(PACKAGE)).unwrap().is_file();
         let report =
             Command::new("/usr/sbin/pkgutil").arg("--check-signature").arg(mount.join(PACKAGE)).output().unwrap();
+        let package_pinned = check_sha256(&mount.join(PACKAGE), PACKAGE_SHA256);
+        let package_pinned_by_script = pinned_by_script(&mount.join(PACKAGE), PACKAGE_SHA256);
         let _ = Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount).status();
+        package_pinned.unwrap();
+        assert!(package_pinned_by_script);
         assert!(trusted_installer(&format!(
             "{}{}",
             String::from_utf8_lossy(&verdict.stdout),

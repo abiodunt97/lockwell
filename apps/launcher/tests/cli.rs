@@ -61,14 +61,29 @@ impl Run {
         code
     }
 
-    /// Check the documented error output and return the code and the action shown with it.
-    fn error_and_action(&self) -> (ErrorCode, String) {
+    /// Check the documented output of a usage error that clap couldn't see (exit code 2), and
+    /// return its action, which is about the arguments.
+    fn usage_error(&self) -> String {
+        assert_eq!(self.code, Some(2), "a usage error\n{self:?}");
+        let (_, action) = self.error_line();
+        action
+    }
+
+    /// The code and the action of the `Error CODE: action` line, after checking that a
+    /// `Details:` line follows.
+    fn error_line(&self) -> (ErrorCode, String) {
         let mut lines = self.stderr.lines().filter(|line| line.starts_with("Error ") || line.starts_with("Details: "));
         let first = lines.next().unwrap_or_else(|| panic!("no error line\n{self:?}"));
         let (code, action) = first["Error ".len()..].split_once(": ").expect("Error CODE: action");
         let code = *ErrorCode::ALL.iter().find(|c| c.as_str() == code).unwrap_or_else(|| panic!("unknown code {code}"));
         let details = lines.next().unwrap_or_else(|| panic!("no Details line\n{self:?}"));
         assert!(details.len() > "Details: ".len(), "{self:?}");
+        (code, action.to_owned())
+    }
+
+    /// Check the documented error output and return the code and the action shown with it.
+    fn error_and_action(&self) -> (ErrorCode, String) {
+        let (code, action) = self.error_line();
         let expected = if matches!(
             code,
             ErrorCode::RecoveryRequired | ErrorCode::PlaintextCleanupIncomplete | ErrorCode::WriteOutcomeUnknown
@@ -78,7 +93,7 @@ impl Run {
             1
         };
         assert_eq!(self.code, Some(expected), "exit code for {code}\n{self:?}");
-        (code, action.to_owned())
+        (code, action)
     }
 }
 
@@ -336,6 +351,9 @@ fn help_documents_the_automation_flags_and_exit_codes() {
     for text in ["--password-stdin", "--yes", "automation", "LOCKWELL_HOME", "Exit codes", "3 recovery needed"] {
         assert!(run.stdout.contains(text), "--help doesn't mention {text}\n{}", run.stdout);
     }
+    // Audit 2026-12-09: it says what Lockwell does, not that it's for development.
+    assert!(run.stdout.starts_with("Lock folders and files with a password"), "{}", run.stdout);
+    assert!(!run.stdout.to_lowercase().contains("development"), "{}", run.stdout);
     assert!(
         !run.stdout.lines().any(|line| line.trim_start().starts_with("controller")),
         "the controller subcommand stays hidden\n{}",
@@ -362,7 +380,7 @@ fn help_documents_the_automation_flags_and_exit_codes() {
     );
     assert!(run.stdout.contains("Originals:") && run.stdout.contains("exit code 2"), "{}", run.stdout);
     let settings = home.run(&["settings", "--help"]);
-    for text in ["--keep-original", "--idle-timeout", "--lock-on-session-lock", "on|off"] {
+    for text in ["--keep-original", "--idle-timeout", "--lock-after-sleep", "on|off"] {
         assert!(settings.ok().stdout.contains(text), "settings --help doesn't mention {text}\n{settings:?}");
     }
     let open = home.run(&["open", "--help"]);
@@ -387,6 +405,11 @@ fn usage_errors_exit_with_2() {
         &["settings", "--keep-original", "maybe"],
         &["settings", "--idle-timeout", "59"],
         &["settings", "--lock-on-session-lock"],
+        &["settings", "--lock-after-sleep"],
+        // Audit 2026-12-09: what clap can't check is a usage error too, before anything starts.
+        &["restore", "x.lwfolder"],
+        &["recover", "not-an-operation-id"],
+        &["recover-password-change", "not-an-operation-id"],
         &["open", "x", "--no-launch=yes"],
         &["open", "x", "--password", "secret value"],
         &["restore", "x", "--delete-package"],
@@ -411,12 +434,11 @@ fn settings_show_and_change_the_keep_original_default() {
     let _controller = Controller::start(&home, None);
     let run = home.run(&["settings"]);
     assert!(run.ok().stdout.starts_with("Keep the original after locking: off\n"), "{run:?}");
-    let run =
-        home.run(&["settings", "--keep-original", "on", "--idle-timeout", "600", "--lock-on-session-lock", "off"]);
+    let run = home.run(&["settings", "--keep-original", "on", "--idle-timeout", "600", "--lock-after-sleep", "off"]);
     for line in [
         "Keep the original after locking: on",
         "Idle timeout: 600 seconds",
-        "Lock on session lock: off",
+        "Lock items after the computer sleeps: off",
         // The warning the desktop app shows under the same setting, word for word.
         "Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can \
          read your files until you delete it yourself.",
@@ -429,6 +451,9 @@ fn settings_show_and_change_the_keep_original_default() {
     let run = home.run(&["settings", "--keep-original", "off"]);
     assert!(run.ok().stdout.contains("Keep the original after locking: off"), "{run:?}");
     assert!(run.stdout.contains("Idle timeout: 600 seconds"), "the other settings keep their value\n{run:?}");
+    // The setting's older flag still works.
+    let run = home.run(&["settings", "--lock-on-session-lock", "on"]);
+    assert!(run.ok().stdout.contains("Lock items after the computer sleeps: on"), "{run:?}");
 }
 
 /// Without a flag, protect follows the setting, and a flag wins over it. The policy line
@@ -467,6 +492,70 @@ fn protect_says_which_original_policy_applies_before_the_password() {
     assert_eq!(std::fs::read_dir(&home.work).unwrap().count(), 2, "nothing may be created next to the items");
 }
 
+/// Audit 2026-12-08: settings that can't be read never fall back to deleting the original
+/// without a word. Keep the original is on, and both `settings` and `protect` say why.
+#[test]
+fn lost_settings_keep_the_original_and_say_why() {
+    let home = Home::new();
+    // A folder where the catalogue file belongs: only a temporary catalogue can be used.
+    std::fs::create_dir_all(AppDirs::under_base(&home.home).unwrap().catalogue_path).unwrap();
+    let _controller = Controller::start(&home, None);
+    let run = home.run(&["settings"]);
+    assert!(run.ok().stdout.starts_with("Keep the original after locking: on\n"), "{run:?}");
+    assert!(run.stdout.contains("can't open its local catalogue"), "{run:?}");
+    let source = home.work.join("Unsure");
+    write_fixture(&source);
+    let run = home.run_with(
+        &["protect", &home.path("Unsure"), "--yes", "--password-stdin"],
+        b"only 1 password line\n",
+        QUICK,
+    );
+    assert_eq!(run.error(), ErrorCode::Cancelled, "{run:?}");
+    assert!(run.stderr.contains(KEPT_POLICY) && run.stderr.contains("can't open its local catalogue"), "{run:?}");
+}
+
+/// Audit 2026-12-08 finding 11: a termination signal (logout, shutdown) makes the controller
+/// lock what it can and exit cleanly, instead of dying with its items unlocked.
+#[cfg(unix)]
+#[test]
+fn a_termination_signal_stops_the_controller_cleanly() {
+    let home = Home::new();
+    let mut controller = Controller::start(&home, None);
+    let pid = controller.child.as_ref().unwrap().id() as libc::pid_t;
+    // SAFETY: a plain signal to the controller this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(controller.exit_code(QUICK), Some(0), "a clean exit");
+    assert!(!home.listening());
+    let log = std::fs::read_to_string(AppDirs::under_base(&home.home).unwrap().log_dir.join("controller.log")).unwrap();
+    assert!(log.contains("the controller was asked to stop"), "{log}");
+}
+
+/// Audit 2026-12-08: started through a link, Lockwell looks for its runtime and worker next to
+/// the real program, never next to the link, where someone else may have put them.
+#[cfg(unix)]
+#[test]
+fn a_linked_program_looks_for_its_worker_next_to_the_real_program() {
+    let home = Home::new();
+    let elsewhere = home.work.join("elsewhere");
+    for planted in ["runtime/bin/java", "engine/lockwell-worker.jar"] {
+        let path = elsewhere.join(planted);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    }
+    let link = elsewhere.join("lockwell");
+    std::os::unix::fs::symlink(BIN, &link).unwrap();
+    let mut command = Command::new(&link);
+    command
+        .arg("doctor")
+        .env("LOCKWELL_HOME", &home.home)
+        .env_remove("LOCKWELL_JAVA")
+        .env_remove("LOCKWELL_WORKER_JAR")
+        .current_dir(&home.work);
+    let run = run_command(&mut command, b"", QUICK);
+    assert_eq!(run.error(), ErrorCode::DependencyMissing, "{run:?}");
+    assert!(run.stderr.contains("wasn't found next to Lockwell"), "the planted runtime was used\n{run:?}");
+}
+
 #[test]
 fn shutdown_without_a_controller_succeeds_and_starts_nothing() {
     let home = Home::new();
@@ -484,11 +573,15 @@ fn errors_show_the_code_the_action_and_the_details() {
     let run = home.run(&["inspect", &missing]);
     let code = run.error();
     assert_ne!(code, ErrorCode::Internal, "{run:?}");
+    // Audit 2026-12-09: usage mistakes get an action about the arguments and exit code 2,
+    // never the action about picking a folder.
     let run = home.run(&["restore", &missing]);
-    assert_eq!(run.error(), ErrorCode::InvalidSelection);
-    assert!(run.stderr.contains("--acknowledge-plaintext"), "{run:?}");
+    let action = run.usage_error();
+    assert!(action.contains("--acknowledge-plaintext"), "{run:?}");
     let run = home.run(&["recover", "not-an-operation-id"]);
-    assert_eq!(run.error(), ErrorCode::InvalidSelection);
+    let action = run.usage_error();
+    assert!(action.contains("lockwell pending"), "{run:?}");
+    assert_ne!(action, ErrorCode::InvalidSelection.user_action());
 }
 
 /// `lock` of something this computer hasn't unlocked says exactly that, not the general
@@ -526,10 +619,9 @@ fn recover_claim_with_a_folder_clears_a_protect_claim_left_behind() {
     assert!(claim.is_dir());
     backdate(&claim);
 
-    // No terminal and no --yes: shown, then refused. Nothing is cleared.
+    // No terminal and no --yes: shown, then refused as a usage error. Nothing is cleared.
     let run = home.run(&["recover-claim", &folder]);
-    let (code, action) = run.error_and_action();
-    assert_eq!(code, ErrorCode::InvalidSelection, "{run:?}");
+    let action = run.usage_error();
     assert!(action.contains("no device is protecting anything in the folder") && action.contains("--yes"), "{run:?}");
     assert!(run.stdout.contains(&format!("Folder: {folder}")), "{run:?}");
     assert!(run.stdout.contains("Protect claim: a claim exists but its record is missing"), "{run:?}");
@@ -586,10 +678,12 @@ fn missing_password_lines_stop_protect_before_anything_changes() {
     let source = home.work.join("Unchanged");
     let expected = write_fixture(&source);
     let path = home.path("Unchanged");
-    // Without --yes, a non-interactive protect refuses before asking for passwords.
+    // Without --yes, a non-interactive protect refuses before asking for passwords: a usage
+    // error with an action about the confirmation.
     let run = home.run_with(&["protect", &path, "--password-stdin"], b"long enough password\n", QUICK);
-    assert_eq!(run.error(), ErrorCode::InvalidSelection);
-    assert!(run.stderr.contains("--yes"), "{run:?}");
+    let action = run.usage_error();
+    assert!(action.contains("--yes"), "{run:?}");
+    assert!(!run.stderr.contains("source writers"), "{run:?}");
     // Only 1 of the 2 lines: cancelled.
     let run = home.run_with(&["--yes", "--password-stdin", "protect", &path], b"long enough password\n", QUICK);
     assert_eq!(run.error(), ErrorCode::Cancelled);
@@ -685,10 +779,9 @@ fn pending_lists_unreadable_journal_records_next_to_the_readable_ones() {
     run.ok();
     let lines: Vec<&str> = run.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{run:?}");
-    assert!(
-        lines[0].starts_with(&format!("{}  Folder conversion stopped at phase copying", readable.operation_id)),
-        "{run:?}"
-    );
+    // The description is the operations' own text: only its place is checked here.
+    let readable_line = format!("{}  ", readable.operation_id);
+    assert!(lines[0].starts_with(&readable_line) && lines[0].len() > readable_line.len(), "{run:?}");
     let unreadable = format!("Unreadable journal record {} (RECOVERY_REQUIRED): ", corrupt.display());
     assert!(lines[1].starts_with(&unreadable), "{run:?}");
     assert!(corrupt.exists(), "an unreadable record is never deleted");
@@ -825,14 +918,16 @@ fn clear_a_claim_left_by_another_device(home: &Home, launcher: &str, package_id:
         "5a".repeat(32)
     );
     std::fs::write(claim_dir.join("claim.json"), record).unwrap();
+    // Left an hour ago: a claim written in the last 3 minutes is never cleared.
+    backdate(&claim_dir.join("claim.json"));
+    backdate(&claim_dir);
     let run =
         home.run_with(&["open", launcher, "--no-launch", "--password-stdin"], format!("{password}\n").as_bytes(), SLOW);
     assert_eq!(run.error(), ErrorCode::ItemBusy);
 
-    // No terminal and no --yes: shown, then refused. Nothing is cleared.
+    // No terminal and no --yes: shown, then refused as a usage error. Nothing is cleared.
     let run = home.run(&["recover-claim", launcher]);
-    let (code, action) = run.error_and_action();
-    assert_eq!(code, ErrorCode::InvalidSelection, "{run:?}");
+    let action = run.usage_error();
     assert!(action.contains("no other device has the item open") && action.contains("--yes"), "{run:?}");
     for shown in [
         "Fixture Folder (",
@@ -992,8 +1087,10 @@ fn protect_file_open_lock_change_password_and_restore_with_the_real_worker() {
     let first_pw = "synthetic first file pass phrase";
     let second_pw = "synthetic second file pass phrase";
 
+    // Sizes in units people read (audit 2026-12-09): 50,019 bytes are 48.8 KiB.
     let run = home.run(&["preflight", &path]);
-    assert!(run.ok().stdout.contains(&format!("is a file of {} bytes", bytes.len())), "{run:?}");
+    assert!(run.ok().stdout.contains("is a file of 48.8 KiB"), "{run:?}");
+    assert!(run.stdout.contains(" of free space there, a safety margin included ("), "{run:?}");
     // protect, the folder command, refuses a file and changes nothing.
     let lines = format!("{first_pw}\n{first_pw}\n");
     let run = home.run_with(&["protect", &path, "--yes", "--password-stdin"], lines.as_bytes(), SLOW);
@@ -1006,7 +1103,7 @@ fn protect_file_open_lock_change_password_and_restore_with_the_real_worker() {
         SLOW,
     );
     run.ok();
-    assert!(run.stdout.contains(&format!("is a file of {} bytes", bytes.len())), "{run:?}");
+    assert!(run.stdout.contains("is a file of 48.8 KiB"), "{run:?}");
     let launcher = line_after(&run.stdout, "Encrypted package launcher: ").to_owned();
     assert_eq!(PathBuf::from(&launcher), home.work.join(format!("{name}.lwfile")));
     assert!(!source.exists(), "--delete-original removes the verified original");

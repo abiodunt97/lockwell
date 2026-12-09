@@ -152,6 +152,8 @@ pub struct EngineCapabilities {
     /// Unmounts and mount activity count the files whose changes failed to reach storage, and
     /// an unmount says whether the mount is still there (protocol section 4.11).
     pub failed_writes: bool,
+    /// `set_read_only` (protocol section 4.19).
+    pub read_only_switch: bool,
     /// True only when at least one local, single-user mount provider is available.
     pub mount: bool,
     pub mount_providers: Vec<String>,
@@ -227,6 +229,31 @@ pub struct VaultAudit {
     /// Items in the storage that no listing shows (names that don't decrypt, damaged folder
     /// records, folders no item points to). Only 0 means every item can be read and copied.
     pub hidden_items: u64,
+}
+
+/// One key file of a password change, compared byte for byte with the live key file
+/// (protocol section 4.10, `rewrapStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyFileState {
+    Missing,
+    /// The same bytes as the live key file.
+    SameAsLive,
+    /// Different bytes, or there's no live key file to compare with.
+    Differs,
+}
+
+/// The key files of one password change, as [`VaultEngine::rewrap_status`] found them.
+/// Whether a change was committed is decided from these, never from which password opens
+/// the vault: a vault opens with whichever password its live key file has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RewrapStatus {
+    /// `masterkey.cryptomator` exists.
+    pub live: bool,
+    /// `masterkey.cryptomator.lockwell-new-<op>`.
+    pub staged: KeyFileState,
+    /// `masterkey.cryptomator.lockwell-old-<op>`.
+    pub backup: KeyFileState,
 }
 
 /// Outcome of a graceful unmount (plan section 12.1). Anything but `Clean` means the mount
@@ -384,12 +411,27 @@ pub trait VaultEngine: Send {
     fn rewrap_commit(&mut self, vault_dir: &Path, op: OperationId, new: &Secret) -> LwResult<()>;
 
     /// Check that the live key file accepts `new` and rejects `old`, then delete the backup
-    /// and any leftover staged file. Returns whether `old` is now rejected.
+    /// and any leftover staged file. Returns whether `old` is now rejected. Refuses with
+    /// `RECOVERY_REQUIRED`, changing nothing, when the key files show the commit didn't happen
+    /// (a staged file that differs from the live one, or a backup equal to it). With no live
+    /// key file and only the staged one left, that one is put at the live name first.
     fn rewrap_finish(&mut self, vault_dir: &Path, op: OperationId, new: &Secret, old: &Secret) -> LwResult<bool>;
 
     /// Delete the staged file for `op` if the commit didn't happen (the live file still
-    /// equals the backup, or no backup exists). Never touches the live key file.
+    /// equals the backup, or no backup exists). With no live key file, the backup is put back
+    /// at the live name first. Refuses with `RECOVERY_REQUIRED`, deleting nothing, when the
+    /// commit happened or no key file could be the live one.
     fn rewrap_abort(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<()>;
+
+    /// Which key files of password change `op` exist and how they compare with the live key
+    /// file, byte for byte (protocol section 4.10). Reads only, needs no password.
+    ///
+    /// The default implementation refuses with `INTERNAL`, so recovery fails closed with an
+    /// engine that can't tell. Wrappers must forward this method.
+    fn rewrap_status(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<RewrapStatus> {
+        let _ = (vault_dir, op);
+        Err(not_implemented("reporting a password change's key files"))
+    }
 
     /// Mount the decrypted view. `DEPENDENCY_MISSING` without a local mount provider,
     /// `MOUNT_FAILED` if mounting fails.
@@ -538,6 +580,17 @@ pub trait VaultEngine: Send {
     fn mount_activity(&mut self, vault: &VaultHandle) -> LwResult<MountActivity> {
         let _ = vault;
         Err(not_implemented("reporting mount activity"))
+    }
+
+    /// Make the mount of `vault` refuse every change from now on, until it's unmounted
+    /// (protocol section 4.19). Reading still works. A change refused because of it counts as
+    /// a failed write. The controller uses it when another device took the item over while it
+    /// was unlocked here.
+    ///
+    /// The default implementation refuses with `INTERNAL`. Wrappers must forward this method.
+    fn set_read_only(&mut self, vault: &VaultHandle) -> LwResult<()> {
+        let _ = vault;
+        Err(not_implemented("switching a mount to read-only"))
     }
 
     /// True when the engine's process has exited (it crashed or was killed). Every mount it

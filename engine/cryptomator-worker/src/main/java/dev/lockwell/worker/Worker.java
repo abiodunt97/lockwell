@@ -178,7 +178,7 @@ final class Worker {
             out.ok(request.id, result);
             exitAfter = request.op.equals("shutdown");
         } catch (WorkerException e) {
-            out.error(request.id, e.code(), e.getMessage());
+            out.error(request.id, e.code(), e.getMessage(), e.path());
             // shutdown closed every handle and has nothing left to retry.
             exitAfter = request.op.equals("shutdown") && e.code() == ErrorCode.WRITE_OUTCOME_UNKNOWN;
         } catch (Exception e) {
@@ -220,9 +220,11 @@ final class Worker {
             case "rewrapCommit" -> rewrapCommit(r);
             case "rewrapFinish" -> rewrapFinish(r);
             case "rewrapAbort" -> rewrapAbort(r);
+            case "rewrapStatus" -> rewrapStatus(r);
             case "mount" -> mount(r);
             case "unmount" -> unmount(r);
             case "mountActivity" -> MountOps.activity(session(r));
+            case "setReadOnly" -> MountOps.setReadOnly(session(r));
             case "auditVault" -> new VaultAudit(ctx).audit(session(r));
             case "shutdown" -> shutdown();
             default -> throw WorkerException.protocol("unknown op");
@@ -251,6 +253,7 @@ final class Worker {
         caps.put("auditVault", true);
         caps.put("mountActivity", true);
         caps.put("failedWrites", true);
+        caps.put("readOnlySwitch", true);
         caps.put("mount", !names.isEmpty());
         caps.put("mountProviders", names);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -403,6 +406,13 @@ final class Worker {
         VaultOps.requireOperationId(operationId);
         vaults.rewrapAbort(vaultDir, operationId);
         return Map.of();
+    }
+
+    private Map<String, Object> rewrapStatus(Request r) throws WorkerException {
+        Path vaultDir = Fs.absolute(r.string("vaultDir"), "vaultDir");
+        String operationId = r.string("operationId");
+        VaultOps.requireOperationId(operationId);
+        return vaults.rewrapStatus(vaultDir, operationId);
     }
 
     private Map<String, Object> mount(Request r) throws WorkerException {

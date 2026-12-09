@@ -15,10 +15,14 @@ import java.nio.channels.FileLock;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.util.Iterator;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntSupplier;
 
@@ -28,10 +32,19 @@ import java.util.function.IntSupplier;
  * when the wrapped close throws.
  *
  * <p>A handle that could change a file and whose changes then fail to reach storage adds that
- * file to the view's failed writes (protocol section 4.11), so each file counts once. cryptofs 2.8.0
- * holds back the error of a chunk it failed to write until the next flush, force or close, and
- * the mount providers ignore an error from closing a file, so without the count nobody would
- * hear about it.
+ * file to the view's failed writes (protocol section 4.11), so each file counts once: a failed
+ * write, truncation, transfer into the file or writable mapping, and a failed force or close.
+ * cryptofs 2.8.0 holds back the error of a chunk it failed to write until the next flush, force
+ * or close, and the mount providers ignore an error from closing a file, so without the count
+ * nobody would hear about it. A write can also fail on its own, when cryptofs can't load the
+ * chunk it changes (a share that went away for a moment). The kernel may already have told the
+ * program it worked (macOS and Windows cache writes), and the next force can then succeed.
+ *
+ * <p>Once the mount is switched to read-only (protocol section 4.19), a handle that could change
+ * a file refuses every further change with access denied. A refused write or truncation counts
+ * its file as a failed write: the program meant to save it. A refused writable mapping doesn't
+ * count, as nothing was written through it yet. What the handle wrote before the switch is still
+ * forced and closed as usual.
  */
 final class CountingChannels {
 
@@ -76,6 +89,28 @@ final class CountingChannels {
                 total.failed(file);
             }
         }
+
+        /**
+         * Refuses a change through a handle that was open when the mount was switched to
+         * read-only (protocol section 4.19), and counts the file as a failed write.
+         */
+        void requireWritable() throws AccessDeniedException {
+            if (total.refusesChanges()) {
+                failed();
+                throw switched();
+            }
+        }
+
+        /** Like {@link #requireWritable}, without counting: for a change that writes nothing yet. */
+        void refuseIfSwitched() throws AccessDeniedException {
+            if (total.refusesChanges()) {
+                throw switched();
+            }
+        }
+    }
+
+    private static AccessDeniedException switched() {
+        return new AccessDeniedException("item", null, "the item was switched to read-only");
     }
 
     /**
@@ -85,7 +120,8 @@ final class CountingChannels {
      * storage before it closes, so a file a program saved and closed is on storage, not only in
      * a cache, by the time the mount reports nothing open and a lock can go ahead.
      *
-     * <p>A force or close of a channel opened for writing that fails counts as a failed write.
+     * <p>A write, truncation, transfer into the file, writable mapping, force or close of a channel
+     * opened for writing that fails counts as a failed write.
      */
     static final class File extends FileChannel {
         private final FileChannel inner;
@@ -117,16 +153,41 @@ final class CountingChannels {
             return inner.read(dsts, offset, length);
         }
 
+        /** {@link FailureCount#requireWritable} for a channel opened for writing. */
+        private void beforeChange() throws AccessDeniedException {
+            if (writable) {
+                failure.requireWritable();
+            }
+        }
+
+        /** Counts {@code e}, the failure of a change, for a channel opened for writing, and returns it. */
+        private IOException failedChange(IOException e) {
+            if (writable) {
+                failure.failed();
+            }
+            return e;
+        }
+
         @Override
         public int write(ByteBuffer src) throws IOException {
+            beforeChange();
             changed = true;
-            return inner.write(src);
+            try {
+                return inner.write(src);
+            } catch (IOException e) {
+                throw failedChange(e);
+            }
         }
 
         @Override
         public long write(ByteBuffer[] srcs, int offset, int length) throws IOException {
+            beforeChange();
             changed = true;
-            return inner.write(srcs, offset, length);
+            try {
+                return inner.write(srcs, offset, length);
+            } catch (IOException e) {
+                throw failedChange(e);
+            }
         }
 
         @Override
@@ -147,8 +208,13 @@ final class CountingChannels {
 
         @Override
         public FileChannel truncate(long size) throws IOException {
+            beforeChange();
             changed = true;
-            inner.truncate(size);
+            try {
+                inner.truncate(size);
+            } catch (IOException e) {
+                throw failedChange(e);
+            }
             return this;
         }
 
@@ -183,10 +249,19 @@ final class CountingChannels {
             return inner.transferTo(position, count, target);
         }
 
+        /**
+         * A failure reading {@code src} counts too: what the program meant to save didn't reach
+         * the file either way.
+         */
         @Override
         public long transferFrom(ReadableByteChannel src, long position, long count) throws IOException {
+            beforeChange();
             changed = true;
-            return inner.transferFrom(src, position, count);
+            try {
+                return inner.transferFrom(src, position, count);
+            } catch (IOException e) {
+                throw failedChange(e);
+            }
         }
 
         @Override
@@ -196,20 +271,43 @@ final class CountingChannels {
 
         @Override
         public int write(ByteBuffer src, long position) throws IOException {
+            beforeChange();
             changed = true;
-            return inner.write(src, position);
+            try {
+                return inner.write(src, position);
+            } catch (IOException e) {
+                throw failedChange(e);
+            }
+        }
+
+        /** Before a writable mapping after the switch to read-only: refused, not counted. */
+        private void beforeMap(MapMode mode) throws AccessDeniedException {
+            if (mode != MapMode.READ_ONLY) {
+                if (writable) {
+                    failure.refuseIfSwitched();
+                }
+                changed = true;
+            }
         }
 
         @Override
         public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
-            changed |= mode != MapMode.READ_ONLY;
-            return inner.map(mode, position, size);
+            beforeMap(mode);
+            try {
+                return inner.map(mode, position, size);
+            } catch (IOException e) {
+                throw mode != MapMode.READ_ONLY ? failedChange(e) : e;
+            }
         }
 
         @Override
         public MemorySegment map(MapMode mode, long offset, long size, Arena arena) throws IOException {
-            changed |= mode != MapMode.READ_ONLY;
-            return inner.map(mode, offset, size, arena);
+            beforeMap(mode);
+            try {
+                return inner.map(mode, offset, size, arena);
+            } catch (IOException e) {
+                throw mode != MapMode.READ_ONLY ? failedChange(e) : e;
+            }
         }
 
         @Override
@@ -254,7 +352,10 @@ final class CountingChannels {
         }
     }
 
-    /** A byte channel that isn't a file channel. A failed close of a writable one counts as a failed write. */
+    /**
+     * A byte channel that isn't a file channel. A failed write, truncation or close of a writable
+     * one counts as a failed write.
+     */
     static final class Seekable implements SeekableByteChannel {
         private final SeekableByteChannel inner;
         private final OpenHandles.Ticket ticket;
@@ -278,7 +379,14 @@ final class CountingChannels {
 
         @Override
         public int write(ByteBuffer src) throws IOException {
-            return inner.write(src);
+            if (failure != null) {
+                failure.requireWritable();
+            }
+            try {
+                return inner.write(src);
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
         }
 
         @Override
@@ -299,7 +407,14 @@ final class CountingChannels {
 
         @Override
         public SeekableByteChannel truncate(long size) throws IOException {
-            inner.truncate(size);
+            if (failure != null) {
+                failure.requireWritable();
+            }
+            try {
+                inner.truncate(size);
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
             return this;
         }
 
@@ -312,6 +427,14 @@ final class CountingChannels {
         public void close() throws IOException {
             closeCounted(inner, ticket, failure);
         }
+    }
+
+    /** Counts {@code e}, the failure of a change, when {@code failure} isn't null, and returns it. */
+    private static IOException counted(IOException e, FailureCount failure) {
+        if (failure != null) {
+            failure.failed();
+        }
+        return e;
     }
 
     /**
@@ -332,7 +455,11 @@ final class CountingChannels {
         }
     }
 
-    /** An asynchronous file channel. A failed close of a writable one counts as a failed write. */
+    /**
+     * An asynchronous file channel. A failed write, truncation, force or close of a writable one
+     * counts as a failed write. A write that fails counts when its handler hears of it, or when
+     * its result is asked for.
+     */
     static final class Async extends AsynchronousFileChannel {
         private final AsynchronousFileChannel inner;
         private final OpenHandles.Ticket ticket;
@@ -356,13 +483,36 @@ final class CountingChannels {
 
         @Override
         public AsynchronousFileChannel truncate(long size) throws IOException {
-            inner.truncate(size);
+            if (failure != null) {
+                failure.requireWritable();
+            }
+            try {
+                inner.truncate(size);
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
             return this;
+        }
+
+        /** The refusal of a write after the switch to read-only, or null to go ahead. */
+        private AccessDeniedException refusal() {
+            try {
+                if (failure != null) {
+                    failure.requireWritable();
+                }
+                return null;
+            } catch (AccessDeniedException e) {
+                return e;
+            }
         }
 
         @Override
         public void force(boolean metaData) throws IOException {
-            inner.force(metaData);
+            try {
+                inner.force(metaData);
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
         }
 
         @Override
@@ -393,12 +543,39 @@ final class CountingChannels {
 
         @Override
         public <A> void write(ByteBuffer src, long position, A attachment, CompletionHandler<Integer, ? super A> handler) {
-            inner.write(src, position, attachment, handler);
+            AccessDeniedException refused = refusal();
+            if (refused != null) {
+                handler.failed(refused, attachment);
+                return;
+            }
+            if (failure == null) {
+                inner.write(src, position, attachment, handler);
+                return;
+            }
+            inner.write(src, position, attachment, new CompletionHandler<Integer, A>() {
+                @Override
+                public void completed(Integer result, A a) {
+                    handler.completed(result, a);
+                }
+
+                @Override
+                public void failed(Throwable exc, A a) {
+                    if (exc instanceof IOException) {
+                        failure.failed();
+                    }
+                    handler.failed(exc, a);
+                }
+            });
         }
 
         @Override
         public Future<Integer> write(ByteBuffer src, long position) {
-            return inner.write(src, position);
+            AccessDeniedException refused = refusal();
+            if (refused != null) {
+                return java.util.concurrent.CompletableFuture.failedFuture(refused);
+            }
+            Future<Integer> written = inner.write(src, position);
+            return failure == null ? written : new CountedWrite(written, failure);
         }
 
         @Override
@@ -409,6 +586,51 @@ final class CountingChannels {
         @Override
         public void close() throws IOException {
             closeCounted(inner, ticket, failure);
+        }
+    }
+
+    /** The result of an asynchronous write. A write that failed counts when its result is asked for. */
+    private record CountedWrite(Future<Integer> inner, FailureCount failure) implements Future<Integer> {
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return inner.cancel(mayInterruptIfRunning);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return inner.isCancelled();
+        }
+
+        @Override
+        public boolean isDone() {
+            return inner.isDone();
+        }
+
+        @Override
+        public Integer get() throws InterruptedException, ExecutionException {
+            try {
+                return inner.get();
+            } catch (ExecutionException e) {
+                throw counted(e);
+            }
+        }
+
+        @Override
+        public Integer get(long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            try {
+                return inner.get(timeout, unit);
+            } catch (ExecutionException e) {
+                throw counted(e);
+            }
+        }
+
+        private ExecutionException counted(ExecutionException e) {
+            if (e.getCause() instanceof IOException) {
+                failure.failed();
+            }
+            return e;
         }
     }
 
@@ -467,7 +689,7 @@ final class CountingChannels {
         }
     }
 
-    /** An output stream. A failed close counts as a failed write. */
+    /** An output stream. A failed write, flush or close counts as a failed write. */
     static final class Output extends OutputStream {
         private final OutputStream inner;
         private final OpenHandles.Ticket ticket;
@@ -485,17 +707,31 @@ final class CountingChannels {
 
         @Override
         public void write(int b) throws IOException {
-            inner.write(b);
+            failure.requireWritable();
+            try {
+                inner.write(b);
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
         }
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            inner.write(b, off, len);
+            failure.requireWritable();
+            try {
+                inner.write(b, off, len);
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
         }
 
         @Override
         public void flush() throws IOException {
-            inner.flush();
+            try {
+                inner.flush();
+            } catch (IOException e) {
+                throw counted(e, failure);
+            }
         }
 
         @Override

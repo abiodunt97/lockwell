@@ -121,6 +121,69 @@ pub(crate) fn is_link_or_reparse(md: &Metadata) -> bool {
     md.file_type().is_symlink() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Volume serial number and file ID of the file or folder `path` leads to, links and
+/// junctions followed, so 2 spellings of 1 folder give the same value. The 128-bit ID where
+/// the file system has one (ReFS), else the 64-bit file index. `None` when it can't be
+/// opened or read.
+pub(crate) fn file_id(path: &Path) -> Option<(u64, u128)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateFileW and is closed exactly once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    let wide = to_wide(path.as_os_str()).ok()?;
+    // SAFETY: `wide` is NUL-terminated. No security attributes or template. Backup
+    // semantics let a folder be opened. The handle is owned by the guard.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let handle = Handle(raw);
+    // SAFETY: FILE_ID_INFO is a C struct for which all-zero bytes are valid.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle.0` is open, `info` is a writable FILE_ID_INFO of the size passed, as
+    // FileIdInfo requires.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileIdInfo,
+            (&raw mut info).cast::<c_void>(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Some((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)));
+    }
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a C struct for which all-zero bytes are valid.
+    let mut by_handle: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle.0` is open and `by_handle` is writable.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut by_handle) } == 0 {
+        return None;
+    }
+    let index = (u128::from(by_handle.nFileIndexHigh) << 32) | u128::from(by_handle.nFileIndexLow);
+    Some((u64::from(by_handle.dwVolumeSerialNumber), index))
+}
+
 /// Give the directory at `path` a protected DACL that allows only the current user and
 /// SYSTEM, inherited by everything created inside it. The Windows counterpart of mode
 /// `0700`: the parent's ACL no longer applies, whatever it grants.

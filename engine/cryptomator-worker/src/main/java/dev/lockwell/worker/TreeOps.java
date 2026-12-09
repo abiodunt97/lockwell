@@ -77,40 +77,48 @@ final class TreeOps {
         Errors.Step readStep = direction == Direction.IMPORT ? Errors.Step.READ_SOURCE : Errors.Step.READ_VAULT;
         try {
             Deque<Frame> stack = new ArrayDeque<>();
-            stack.push(new Frame(srcRoot, dstRoot, "", null, listChildren(srcRoot, readStep, srcProbe)));
+            stack.push(new Frame(srcRoot, dstRoot, "", null, listChildren(srcRoot, readStep, srcProbe, "")));
             while (!stack.isEmpty()) {
                 Frame frame = stack.peek();
                 if (!frame.children().hasNext()) {
                     stack.pop();
                     if (frame.mtime() != null) {
-                        setMtime(frame.dst(), frame.mtime(), dstProbe);
+                        try {
+                            setMtime(frame.dst(), frame.mtime(), dstProbe);
+                        } catch (WorkerException e) {
+                            throw named(e, frame.rel());
+                        }
                     }
                     continue;
                 }
                 ctx.checkCancelled();
                 Child child = frame.children().next();
-                Path src = resolve(frame.src(), child.sourceName());
-                Path dst = resolve(frame.dst(), child.nfcName());
                 String rel = frame.rel().isEmpty() ? child.nfcName() : frame.rel() + "/" + child.nfcName();
-                BasicFileAttributes attrs = readAttributes(src, readStep, srcProbe);
-                if (Fs.isLinkOrSpecial(attrs)) {
-                    throw linkRefused();
-                }
-                if (attrs.isDirectory()) {
-                    createDirectory(dst, direction, dstProbe);
-                    dirs++;
-                    FileTime mtime = attrs.lastModifiedTime();
-                    emitEntry(rel, "dir", null, mtime, null);
-                    stack.push(new Frame(src, dst, rel, mtime, listChildren(src, readStep, srcProbe)));
-                } else {
-                    FileTime mtime = attrs.lastModifiedTime();
-                    MessageDigest md = MasterkeyFiles.sha256();
-                    long size = copyFile(src, dst, md, direction, readStep, srcProbe, dstProbe);
-                    setMtime(dst, mtime, dstProbe);
-                    files++;
-                    bytes += size;
-                    emitEntry(rel, "file", size, mtime, HEX.formatHex(md.digest()));
-                    ctx.progress(files, bytes);
+                try {
+                    Path src = resolve(frame.src(), child.sourceName());
+                    Path dst = resolve(frame.dst(), child.nfcName());
+                    BasicFileAttributes attrs = readAttributes(src, readStep, srcProbe);
+                    if (Fs.isLinkOrSpecial(attrs)) {
+                        throw linkRefused();
+                    }
+                    if (attrs.isDirectory()) {
+                        createDirectory(dst, direction, dstProbe);
+                        dirs++;
+                        FileTime mtime = attrs.lastModifiedTime();
+                        emitEntry(rel, "dir", null, mtime, null);
+                        stack.push(new Frame(src, dst, rel, mtime, listChildren(src, readStep, srcProbe, rel)));
+                    } else {
+                        FileTime mtime = attrs.lastModifiedTime();
+                        MessageDigest md = MasterkeyFiles.sha256();
+                        long size = copyFile(src, dst, md, direction, readStep, srcProbe, dstProbe);
+                        setMtime(dst, mtime, dstProbe);
+                        files++;
+                        bytes += size;
+                        emitEntry(rel, "file", size, mtime, HEX.formatHex(md.digest()));
+                        ctx.progress(files, bytes);
+                    }
+                } catch (WorkerException e) {
+                    throw named(e, rel);
                 }
             }
             return totals();
@@ -206,24 +214,55 @@ final class TreeOps {
         return result;
     }
 
-    /** Lists, sorts and checks a directory's names for a copy. */
-    private Iterator<Child> listChildren(Path dir, Errors.Step readStep, Path probe) throws WorkerException {
+    /**
+     * Lists, sorts and checks the names of {@code dir}, the folder at {@code rel}, for a copy. A
+     * name that isn't portable, or the second of 2 names that differ only in letter case or
+     * Unicode form (either key of {@link Names}), is {@link ErrorCode#PATH_UNSAFE} with that
+     * entry's path, if the path grammar can carry it.
+     */
+    private Iterator<Child> listChildren(Path dir, Errors.Step readStep, Path probe, String rel) throws WorkerException {
         List<String> names = readNames(dir, readStep, probe);
         List<Child> children = new ArrayList<>(names.size());
         Set<String> keys = new HashSet<>();
+        Set<String> folds = new HashSet<>();
         for (String name : names) {
             String nfc = Names.nfc(name);
             String problem = Names.problem(nfc);
             if (problem != null) {
-                throw new WorkerException(ErrorCode.PATH_UNSAFE, problem);
+                throw named(new WorkerException(ErrorCode.PATH_UNSAFE, problem), rel, nfc);
             }
-            if (!keys.add(Names.collisionKey(nfc))) {
-                throw new WorkerException(ErrorCode.PATH_UNSAFE,
-                        "two names in one folder differ only in letter case or Unicode form");
+            boolean newKey = keys.add(Names.collisionKey(nfc));
+            boolean newFold = folds.add(Names.foldKey(nfc));
+            if (!newKey || !newFold) {
+                throw named(new WorkerException(ErrorCode.PATH_UNSAFE,
+                        "two names in one folder differ only in letter case or Unicode form"), rel, nfc);
             }
             children.add(new Child(name, nfc));
         }
         return children.iterator();
+    }
+
+    /**
+     * {@code e} about the entry {@code name} in the folder at {@code rel}. A name the path
+     * grammar can't carry (a control character) names its folder instead, or nothing in the root.
+     */
+    private static WorkerException named(WorkerException e, String rel, String name) {
+        if (Names.reportProblem(name) == null) {
+            return e.at(rel.isEmpty() ? name : rel + "/" + name);
+        }
+        return rel.isEmpty() ? e : e.at(rel);
+    }
+
+    /**
+     * {@code e} about the entry at {@code rel}, the entry the walk stopped at, unless it's about
+     * an entry already or it's {@link ErrorCode#CANCELLED}. So the user knows which item to
+     * rename, move or delete, and which file couldn't be read or written: an encrypted file
+     * whose permissions don't let Lockwell read it, for example, or one that fails its integrity
+     * check. The names in {@code rel} passed the portable name rule, so the path grammar can
+     * carry it.
+     */
+    private static WorkerException named(WorkerException e, String rel) {
+        return e.code() != ErrorCode.CANCELLED && e.path() == null && !rel.isEmpty() ? e.at(rel) : e;
     }
 
     /**

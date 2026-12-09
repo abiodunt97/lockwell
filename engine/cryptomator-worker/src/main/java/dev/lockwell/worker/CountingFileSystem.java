@@ -35,6 +35,7 @@ import java.nio.file.attribute.UserPrincipalLookupService;
 import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +73,23 @@ import java.util.concurrent.ExecutorService;
  * writing, creating, deleting, moving, copying to, and setting attributes, also through an
  * attribute view. Reading works as usual. The mount provider's own read-only switch isn't relied
  * on: WinFsp's lets everyone read, and the Linux provider has none.
+ *
+ * <p>A new name that remove protection couldn't restore is refused on every mount
+ * ({@link NameGuard}): creating a file or folder, and renaming or copying to a name that isn't
+ * there yet.
+ *
+ * <p>A read-write view can be switched to read-only while it's mounted ({@code setReadOnly},
+ * protocol section 4.19, through {@link FailedWrites#refuseChanges}). From then on it refuses the
+ * same changes, and handles open from before refuse further writes (see
+ * {@link CountingChannels}). A refused change that would have saved data counts as a failed write
+ * of its file: an open that truncates or creates a file, and a copy. Other refusals don't count:
+ * programs open files for writing without writing, and a refused delete, move, new folder or
+ * time change loses no data the program doesn't hear about.
+ *
+ * <p>A new file or folder always gets read and write permission for its owner (and a folder
+ * search permission), whatever mode the program asked for. The mode reaches the encrypted file,
+ * and a vault keeps no permissions: {@code 0444} (git's objects) made later opens for writing
+ * fail, and {@code 0200} or {@code 0000} left an encrypted file remove protection couldn't read.
  */
 final class CountingFileSystem extends FileSystem {
 
@@ -84,6 +102,8 @@ final class CountingFileSystem extends FileSystem {
     private final Path root;
     /** True when nothing may change through this view. */
     private final boolean readOnly;
+    /** Refuses new names remove protection couldn't restore. */
+    private final NameGuard names;
 
     CountingFileSystem(FileSystem delegate) {
         this(delegate, null);
@@ -108,6 +128,7 @@ final class CountingFileSystem extends FileSystem {
         this.failedWrites = Objects.requireNonNull(failedWrites);
         this.delegate = Objects.requireNonNull(delegate);
         this.provider = new Provider(this, delegate.provider());
+        this.names = new NameGuard(delegate.provider());
         if (root == null) {
             this.root = null;
         } else {
@@ -131,7 +152,7 @@ final class CountingFileSystem extends FileSystem {
 
     /** A new failure count for 1 handle of {@code inner}, a path of the wrapped filesystem. */
     private CountingChannels.FailureCount failureCount(Path inner) {
-        return new CountingChannels.FailureCount(failedWrites, inner.toAbsolutePath().normalize().toString());
+        return new CountingChannels.FailureCount(failedWrites, fileName(inner));
     }
 
     /** True if {@code options} open a channel that can change the file. */
@@ -142,6 +163,14 @@ final class CountingFileSystem extends FileSystem {
     /** True when nothing can be changed through this view. */
     boolean refusesChanges() {
         return readOnly;
+    }
+
+    /**
+     * Checks that the view path {@code path} may get its name, without changing anything
+     * ({@link NameGuard#check}). {@code source} is the view path a rename moves there, or null.
+     */
+    void checkNewName(Path path, Path source) throws IOException {
+        names.check(inside(path), source == null ? null : inside(source));
     }
 
     /** True when the view is confined to a folder. */
@@ -203,20 +232,112 @@ final class CountingFileSystem extends FileSystem {
             StandardOpenOption.CREATE, StandardOpenOption.CREATE_NEW, StandardOpenOption.TRUNCATE_EXISTING,
             StandardOpenOption.DELETE_ON_CLOSE);
 
-    /** {@link AccessDeniedException} in a read-only view. */
+    /**
+     * {@link AccessDeniedException} in a read-only view, and once the handle was switched to
+     * read-only (protocol section 4.19). Nothing is counted: this is for changes that save no
+     * data.
+     */
     void requireWritable() throws AccessDeniedException {
         if (readOnly) {
             throw refused("the item is open read-only");
         }
+        if (failedWrites.refusesChanges()) {
+            throw refused("the item was switched to read-only");
+        }
     }
 
-    /** {@link #requireWritable} when {@code options} would change the file. */
-    void requireWritable(Set<? extends OpenOption> options) throws AccessDeniedException {
+    /**
+     * {@link #requireWritable} for a change that saves data in {@code inner}, a path of the wrapped
+     * filesystem. Refused because of the switch to read-only, it was meant to be saved, so it
+     * counts as a failed write of that file.
+     */
+    void requireWritableSaving(Path inner) throws AccessDeniedException {
+        if (!readOnly && failedWrites.refusesChanges()) {
+            failedWrites.failed(fileName(inner));
+        }
+        requireWritable();
+    }
+
+    /**
+     * {@link #requireWritable} when {@code options} would change the file {@code inner}. After the
+     * switch to read-only, an open that would truncate or create the file counts as a failed
+     * write. One that only asks for write access doesn't: programs do that without writing.
+     */
+    void requireWritable(Path inner, Set<? extends OpenOption> options) throws AccessDeniedException {
+        boolean changes = false;
         for (OpenOption option : options) {
-            if (CHANGING_OPENS.contains(option)) {
-                requireWritable();
+            changes |= CHANGING_OPENS.contains(option);
+        }
+        if (!changes) {
+            return;
+        }
+        if (!readOnly && failedWrites.refusesChanges() && savesData(inner, options)) {
+            failedWrites.failed(fileName(inner));
+        }
+        requireWritable();
+    }
+
+    /** True if opening {@code inner} with {@code options} would truncate the file or create it. */
+    private boolean savesData(Path inner, Set<? extends OpenOption> options) {
+        if (options.contains(StandardOpenOption.TRUNCATE_EXISTING) && options.contains(StandardOpenOption.WRITE)) {
+            return true;
+        }
+        if (!NameGuard.creates(options)) {
+            return false;
+        }
+        try {
+            return delegate.provider().readAttributesIfExists(inner, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS) == null;
+        } catch (IOException | RuntimeException e) {
+            // Unknown, so counted: the program may have meant to save a new file.
+            return true;
+        }
+    }
+
+    /** The options an output stream opens with: none means create, truncate and write. */
+    private static Set<OpenOption> outputOptions(OpenOption... options) {
+        if (options.length == 0) {
+            return Set.of(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+        }
+        Set<OpenOption> out = new HashSet<>(Arrays.asList(options));
+        out.add(StandardOpenOption.WRITE);
+        return out;
+    }
+
+    /** How a file is known in the failed writes: its normalised absolute path in the vault. */
+    private static String fileName(Path inner) {
+        return inner.toAbsolutePath().normalize().toString();
+    }
+
+    /** The attribute names that set a new item's permissions. */
+    private static final Set<String> PERMISSION_ATTRIBUTES = Set.of("posix:permissions", "unix:permissions");
+
+    /** A permissions attribute with its own name. */
+    private record Permissions(String name, Set<PosixFilePermission> value) implements FileAttribute<Set<PosixFilePermission>> {
+    }
+
+    /**
+     * {@code attrs} for a new item, where a permissions attribute also gets read and write
+     * permission for the owner, and search permission for a {@code folder}. Upstream passes the
+     * mode a program asked for, and it reaches the encrypted file in storage.
+     */
+    static FileAttribute<?>[] usable(FileAttribute<?>[] attrs, boolean folder) {
+        FileAttribute<?>[] out = attrs.clone();
+        for (int i = 0; i < out.length; i++) {
+            FileAttribute<?> attr = out[i];
+            if (attr != null && PERMISSION_ATTRIBUTES.contains(attr.name()) && attr.value() instanceof Set<?> asked) {
+                Set<PosixFilePermission> permissions = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+                if (folder) {
+                    permissions.add(PosixFilePermission.OWNER_EXECUTE);
+                }
+                for (Object permission : asked) {
+                    if (permission instanceof PosixFilePermission p) {
+                        permissions.add(p);
+                    }
+                }
+                out[i] = new Permissions(attr.name(), Set.copyOf(permissions));
             }
         }
+        return out;
     }
 
     /**
@@ -226,13 +347,13 @@ final class CountingFileSystem extends FileSystem {
      */
     @SuppressWarnings("unchecked")
     <V extends FileAttributeView> V readOnlyView(V view, Class<V> type) {
-        if (!readOnly || view == null || !type.isInterface()) {
+        if (!readOnly && !failedWrites.refusesChanges() || view == null || !type.isInterface()) {
             return view;
         }
         return (V) java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
             String name = method.getName();
             if (name.startsWith("set") || name.equals("write") || name.equals("delete")) {
-                throw refused("the item is open read-only");
+                requireWritable();
             }
             try {
                 return method.invoke(view, args);
@@ -556,12 +677,15 @@ final class CountingFileSystem extends FileSystem {
         public SeekableByteChannel newByteChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs)
                 throws IOException {
             Path inner = fs.inside(path);
-            fs.requireWritable(options);
+            fs.requireWritable(inner, options);
             Set<? extends OpenOption> opts = fs.opens(options);
+            FileAttribute<?>[] usable = usable(attrs, false);
             OpenHandles.Ticket ticket = fs.handles.open();
             SeekableByteChannel channel;
             try {
-                channel = delegate.newByteChannel(inner, opts, attrs);
+                channel = NameGuard.creates(options)
+                        ? fs.names.creating(inner, null, () -> delegate.newByteChannel(inner, opts, usable))
+                        : delegate.newByteChannel(inner, opts, usable);
             } catch (Throwable t) {
                 ticket.release();
                 throw t;
@@ -577,12 +701,15 @@ final class CountingFileSystem extends FileSystem {
         public FileChannel newFileChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs)
                 throws IOException {
             Path inner = fs.inside(path);
-            fs.requireWritable(options);
+            fs.requireWritable(inner, options);
             Set<? extends OpenOption> opts = fs.opens(options);
+            FileAttribute<?>[] usable = usable(attrs, false);
             OpenHandles.Ticket ticket = fs.handles.open();
             FileChannel channel;
             try {
-                channel = delegate.newFileChannel(inner, opts, attrs);
+                channel = NameGuard.creates(options)
+                        ? fs.names.creating(inner, null, () -> delegate.newFileChannel(inner, opts, usable))
+                        : delegate.newFileChannel(inner, opts, usable);
             } catch (Throwable t) {
                 ticket.release();
                 throw t;
@@ -595,12 +722,15 @@ final class CountingFileSystem extends FileSystem {
                                                                   ExecutorService executor, FileAttribute<?>... attrs)
                 throws IOException {
             Path inner = fs.inside(path);
-            fs.requireWritable(options);
+            fs.requireWritable(inner, options);
             Set<? extends OpenOption> opts = fs.opens(options);
+            FileAttribute<?>[] usable = usable(attrs, false);
             OpenHandles.Ticket ticket = fs.handles.open();
             AsynchronousFileChannel channel;
             try {
-                channel = delegate.newAsynchronousFileChannel(inner, opts, executor, attrs);
+                channel = NameGuard.creates(options)
+                        ? fs.names.creating(inner, null, () -> delegate.newAsynchronousFileChannel(inner, opts, executor, usable))
+                        : delegate.newAsynchronousFileChannel(inner, opts, executor, usable);
             } catch (Throwable t) {
                 ticket.release();
                 throw t;
@@ -626,12 +756,14 @@ final class CountingFileSystem extends FileSystem {
         @Override
         public OutputStream newOutputStream(Path path, OpenOption... options) throws IOException {
             Path inner = fs.inside(path);
-            fs.requireWritable();
+            fs.requireWritable(inner, outputOptions(options));
             OpenOption[] opts = fs.streamOpens(options, true);
             OpenHandles.Ticket ticket = fs.handles.open();
             OutputStream stream;
             try {
-                stream = delegate.newOutputStream(inner, opts);
+                stream = NameGuard.creates(options)
+                        ? fs.names.creating(inner, null, () -> delegate.newOutputStream(inner, opts))
+                        : delegate.newOutputStream(inner, opts);
             } catch (Throwable t) {
                 ticket.release();
                 throw t;
@@ -662,7 +794,11 @@ final class CountingFileSystem extends FileSystem {
         public void createDirectory(Path dir, FileAttribute<?>... attrs) throws IOException {
             Path inner = fs.inside(dir);
             fs.requireWritable();
-            delegate.createDirectory(inner, attrs);
+            FileAttribute<?>[] usable = usable(attrs, true);
+            fs.names.creating(inner, null, () -> {
+                delegate.createDirectory(inner, usable);
+                return null;
+            });
         }
 
         /**
@@ -690,7 +826,10 @@ final class CountingFileSystem extends FileSystem {
             if (fs.isRoot(inner)) {
                 throw refused("the mount root can't be deleted");
             }
-            delegate.delete(inner);
+            fs.names.removing(inner, () -> {
+                delegate.delete(inner);
+                return true;
+            });
         }
 
         @Override
@@ -700,7 +839,7 @@ final class CountingFileSystem extends FileSystem {
             if (fs.isRoot(inner)) {
                 throw refused("the mount root can't be deleted");
             }
-            return delegate.deleteIfExists(inner);
+            return fs.names.removing(inner, () -> delegate.deleteIfExists(inner));
         }
 
         @Override
@@ -713,11 +852,14 @@ final class CountingFileSystem extends FileSystem {
         public void copy(Path source, Path target, CopyOption... options) throws IOException {
             Path from = fs.inside(source);
             Path to = fs.inside(target);
-            fs.requireWritable();
+            fs.requireWritableSaving(to);
             if (fs.isRoot(to)) {
                 throw refused("the mount root can't be replaced");
             }
-            delegate.copy(from, to, fs.copies(options));
+            fs.names.creating(to, null, () -> {
+                delegate.copy(from, to, fs.copies(options));
+                return null;
+            });
         }
 
         @Override
@@ -728,7 +870,10 @@ final class CountingFileSystem extends FileSystem {
             if (fs.isRoot(from) || fs.isRoot(to)) {
                 throw refused("the mount root can't be moved or replaced");
             }
-            delegate.move(from, to, options);
+            fs.names.creating(to, from, () -> {
+                delegate.move(from, to, options);
+                return null;
+            });
         }
 
         @Override

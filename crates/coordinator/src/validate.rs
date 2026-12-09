@@ -32,21 +32,53 @@ pub fn validate_device_label(label: &str) -> Result<(), String> {
 }
 
 /// True for a character that text shown to people on other devices must not hold: control
-/// characters, and the invisible and bidirectional formatting characters that can make text
-/// look like something else. Device labels and password reminders use it.
+/// characters, line and paragraph separators, every format character (Unicode general
+/// category Cf: the invisible and bidirectional formatting characters that can make text look
+/// like something else, such as U+061C, U+200E and U+2066 to U+206F, and the tag characters),
+/// and the Hangul filler letters, which show as nothing. Device labels and password
+/// reminders use it.
 pub fn is_disallowed_display_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
+            // Soft hyphen.
+            '\u{00AD}'
+            // Arabic number signs, the Arabic letter mark, end of ayah, Syriac abbreviation
+            // mark, Arabic pound and piastre marks, the Arabic disputed end of ayah.
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            // Hangul choseong and jungseong fillers.
+            | '\u{115F}'..='\u{1160}'
+            // Mongolian vowel separator.
+            | '\u{180E}'
             // Zero width characters and directional marks.
-            '\u{200B}'..='\u{200F}'
+            | '\u{200B}'..='\u{200F}'
             // Line and paragraph separators, bidirectional embeddings and overrides.
             | '\u{2028}'..='\u{202E}'
-            // Word joiner, invisible operators, bidirectional isolates.
-            | '\u{2060}'..='\u{2069}'
-            // Byte order mark and interlinear annotation controls.
+            // Word joiner, invisible operators, bidirectional isolates, deprecated formatting
+            // characters (symmetric swapping, Arabic form shaping, digit shapes).
+            | '\u{2060}'..='\u{206F}'
+            // Hangul filler.
+            | '\u{3164}'
+            // Byte order mark.
             | '\u{FEFF}'
+            // Halfwidth Hangul filler.
+            | '\u{FFA0}'
+            // Interlinear annotation controls.
             | '\u{FFF9}'..='\u{FFFB}'
+            // Kaithi number signs, Egyptian hieroglyph format controls, shorthand format
+            // controls, musical symbol formatting.
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            // Tag characters (language tag and the tag block).
+            | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -108,6 +140,15 @@ mod tests {
         assert!(validate_device_label("evil\u{202E}txt.exe").is_err());
         assert!(validate_device_label("zero\u{200B}width").is_err());
         assert!(validate_device_label("\u{FEFF}bom").is_err());
+        // Other format characters, tag characters and the Hangul fillers show as nothing or
+        // change how the text around them looks.
+        for c in ['\u{00AD}', '\u{061C}', '\u{206A}', '\u{206F}', '\u{E0001}', '\u{E0041}', '\u{3164}', '\u{115F}'] {
+            assert!(validate_device_label(&format!("a{c}b")).is_err(), "U+{:04X}", u32::from(c));
+        }
+        // Ordinary letters next to them still pass, including Hangul and Arabic.
+        for ok in ["한국 노트북", "حاسوب المكتب", "Laptop 💻"] {
+            assert!(validate_device_label(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]

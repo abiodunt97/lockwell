@@ -34,11 +34,11 @@
       "maximum": 18446744073709551615
     },
     "deviceLabel": {
-      "description": "Optional user-chosen, non-secret label of the device holding the claim. No control characters, zero width characters, bidirectional controls or byte order marks.",
+      "description": "Optional user-chosen, non-secret label of the device holding the claim. No control characters, line or paragraph separators, format characters (Unicode category Cf: zero width characters, bidirectional controls, byte order marks, tag characters and the like) or Hangul fillers. The pattern is for a regular expression engine in Unicode mode (the ECMA-262 u flag), for its \\u{...} escapes.",
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
-      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F\\u200B-\\u200F\\u2028-\\u202E\\u2060-\\u2069\\uFEFF\\uFFF9-\\uFFFB]+$"
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u115F-\\u1160\\u180E\\u200B-\\u200F\\u2028-\\u202E\\u2060-\\u206F\\u3164\\uFEFF\\uFFA0\\uFFF9-\\uFFFB\\u{110BD}\\u{110CD}\\u{13430}-\\u{1343F}\\u{1BCA0}-\\u{1BCA3}\\u{1D173}-\\u{1D17A}\\u{E0000}-\\u{E007F}]+$"
     },
     "sessionId": {
       "description": "Optional ID of the local unlock session. A session claim usually has it. Never proves ownership.",

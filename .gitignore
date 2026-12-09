@@ -8,6 +8,14 @@ apps/desktop/playwright-report/
 *.log
 .DS_Store
 Thumbs.db
+# AppleDouble files macOS leaves on FAT, exFAT and SMB volumes, and in archives it makes
+._*
+# Editor and tool backups
+*.bak
+
+# SBOMs: cargo cyclonedx writes <crate>.cdx.json next to each Cargo.toml, CI collects them in sbom/
+*.cdx.json
+/sbom/
 # Never commit local test output or real data
 /tests/output/
 /scratch/

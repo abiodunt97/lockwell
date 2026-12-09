@@ -35,12 +35,19 @@ pub struct EntryInfo {
     /// Size in bytes for files. 0 for directories.
     pub len: u64,
     pub modified: Option<SystemTime>,
+    /// The change time: Unix `st_ctime`, Windows `ChangeTime`. Any write or metadata
+    /// change sets it, and programs can't set it back.
+    pub changed: Option<SystemTime>,
+    /// The creation time, where the platform reports it.
+    pub created: Option<SystemTime>,
     pub readonly: bool,
     /// Windows hidden attribute, or a dot-prefixed name on Unix.
     pub hidden: bool,
     /// Hard link count when the platform reports it.
     pub nlink: Option<u64>,
-    /// Volume serial plus file index on Windows, device plus inode on Unix.
+    /// Volume serial plus file index on Windows, device plus inode on Unix. On Linux FAT,
+    /// exFAT and CIFS with `noserverino` the inode number changes when the kernel loads the
+    /// item again ([`file_ids_kept`]).
     pub file_id: Option<(u64, u128)>,
     /// Windows cloud files placeholder (OneDrive and similar), offline or recall-on-access.
     pub cloud_placeholder: bool,
@@ -127,6 +134,14 @@ pub fn map_io_error(fallback: ErrorCode, context: &str, err: &io::Error) -> LwEr
 /// `std::fs::symlink_metadata` plus `MetadataExt::file_attributes` where that is enough.
 pub fn lstat(path: &Path) -> io::Result<EntryInfo> {
     sys::lstat(path)
+}
+
+/// Whether the file system that holds `path` keeps an item's file ID
+/// ([`EntryInfo::file_id`]) for as long as the item exists. Linux FAT, exFAT and CIFS
+/// mounted with `noserverino` give an item a new inode number each time the kernel loads
+/// it, so a file ID read there proves nothing later. `true` when that can't be told.
+pub fn file_ids_kept(path: &Path) -> bool {
+    sys::persistent_facts(path).map_or(true, |kept| kept.file_ids)
 }
 
 /// Windows: the `\\?\` verbatim form of `path` (absolute, long-path safe, no Win32 name

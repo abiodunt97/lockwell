@@ -24,8 +24,23 @@ pub const LINUX_ICON_NAME: &str = "lockwell";
 pub const LINUX_DESKTOP_FILE_NAME: &str = "lockwell.desktop";
 /// File name of the shared MIME info package.
 pub const LINUX_MIME_PACKAGE_FILE_NAME: &str = "lockwell.xml";
-/// The Nautilus script's file name, which is also its menu label (right-click, Scripts).
-pub const NAUTILUS_SCRIPT_NAME: &str = "Lock with Lockwell";
+/// Nautilus scripts: each file name is its menu label (right-click, Scripts), with the
+/// [file manager action](FILE_MANAGER_ACTIONS) it runs. Nautilus shows every script for
+/// every item, so each name says what it does, and the action refuses items of the wrong
+/// kind with a message ([`file_manager_action_script`]).
+pub const NAUTILUS_SCRIPTS: [(&str, &str); 3] = [
+    ("Lock with Lockwell\u{2026}", ACTION_PROTECT),
+    ("Unlock with Lockwell", CMD_OPEN),
+    ("Lock now with Lockwell", CMD_LOCK),
+];
+/// Nautilus scripts older builds wrote, removed on registration and unregistration. "Lock
+/// with Lockwell" locked a protected item now, which its name didn't say.
+pub const LEGACY_NAUTILUS_SCRIPTS: [&str; 1] = ["Lock with Lockwell"];
+/// The file manager action that protects: Lock folder for a folder, Lock file for a file.
+pub const ACTION_PROTECT: &str = "protect";
+/// The actions [`file_manager_action_script`] takes: [`ACTION_PROTECT`], and the desktop
+/// app's verbs for a protected item.
+pub const FILE_MANAGER_ACTIONS: [&str; 5] = [ACTION_PROTECT, CMD_OPEN, CMD_LOCK, CMD_CHANGE_PASSWORD, CMD_RESTORE];
 /// Prefix of the macOS uniform type identifiers. A placeholder until the bundle ID is chosen.
 pub const UTI_PREFIX: &str = "app.lockwell";
 /// The URL scheme of the macOS app. Its Finder extension sends `lockwell://<verb>?path=<path>`
@@ -240,7 +255,20 @@ pub fn windows_registration(exe: &Path) -> LwResult<Vec<RegistryValue>> {
         v.push(RegistryValue::string(key, Some("MultiSelectModel"), "Single"));
         v.push(RegistryValue::string(format!(r"{key}\command"), None, windows_command(&q, cmd)));
     }
+    v.push(RegistryValue::string(WINDOWS_FILE_VERB_KEY, Some("AppliesTo"), windows_not_a_launcher_query()));
     Ok(v)
+}
+
+/// The Advanced Query Syntax condition (`AppliesTo`, Windows 7 and later) that keeps "Lock
+/// file…" off protected items: their own verbs are Unlock and Lock now, and protecting a
+/// launcher is refused anyway. `NOT System.FileExtension:=.lwfolder AND NOT …`, the form
+/// Microsoft documents. The extension compares without case.
+pub fn windows_not_a_launcher_query() -> String {
+    DOCUMENT_TYPES
+        .iter()
+        .map(|d| format!("NOT System.FileExtension:=.{}", d.extension))
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
 /// Legacy Explorer registration for the desktop dialogs, for folders and single files.
@@ -346,20 +374,11 @@ pub fn linux_mime_xml() -> String {
     s
 }
 
-/// The Nautilus script ([`NAUTILUS_SCRIPT_NAME`]) for the desktop app at the absolute path
-/// `exe`: right-click, Scripts, Lock with Lockwell. A folder gets [`CMD_PROTECT_FOLDER`], a
-/// protected item [`CMD_LOCK`] (lock it now) and any other file [`CMD_PROTECT_FILE`]. More than
-/// 1 selected item does nothing: multi-selection isn't supported (plan section 9.1).
-///
-/// Nautilus runs it in the current folder with the selected names as arguments. The script
-/// passes the name on as 1 quoted argument and never builds a command from it. The program
-/// path is in single quotes. `PATH_UNSAFE` for a path [`quote_desktop_exec`] refuses.
-pub fn nautilus_script(exe: &Path) -> LwResult<String> {
-    quote_desktop_exec(exe)?;
-    let s = exe.to_str().unwrap_or_default().replace('\'', r"'\''");
+/// `*.lwfolder | *.lwfile` in any case, like [`ItemKind::from_extension`], as a shell `case`
+/// pattern: `*.[lL][wW]...` for each letter.
+fn launcher_case_pattern() -> String {
     let mut patterns = String::new();
     for d in &DOCUMENT_TYPES {
-        // Any case, like ItemKind::from_extension: *.[lL][wW]... for each letter.
         let glob: String = d
             .extension
             .chars()
@@ -376,18 +395,202 @@ pub fn nautilus_script(exe: &Path) -> LwResult<String> {
         }
         let _ = write!(patterns, "*.{glob}");
     }
-    let mut out = String::new();
-    out.push_str("#!/bin/sh\n");
-    let _ = writeln!(
-        out,
-        "# {NAUTILUS_SCRIPT_NAME}. Written by \"lockwell register-shell\", removed by \"lockwell unregister-shell\"."
-    );
-    out.push_str("[ \"$#\" -eq 1 ] || exit 0\n");
-    out.push_str("case \"$1\" in\n");
-    let _ = writeln!(out, "  {patterns}) verb={CMD_LOCK} ;;");
-    let _ = writeln!(out, "  *) if [ -d \"$1\" ]; then verb={CMD_PROTECT_FOLDER}; else verb={CMD_PROTECT_FILE}; fi ;;");
-    out.push_str("esac\n");
-    let _ = writeln!(out, "exec '{s}' \"$verb\" \"$1\"");
+    patterns
+}
+
+/// `text` in single quotes for a shell, any character allowed.
+fn shell_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The script every Linux file manager entry runs: `<script> <action> <item>`, with 1 of
+/// [`FILE_MANAGER_ACTIONS`]. It runs the desktop app at the absolute path `exe` with the
+/// verb for the item:
+///
+/// * [`ACTION_PROTECT`]: a folder gets [`CMD_PROTECT_FOLDER`], any other file
+///   [`CMD_PROTECT_FILE`]. A protected item (a `.lwfolder` or `.lwfile` file) is refused.
+/// * The other actions: only a protected item, which gets that verb.
+///
+/// No item (a remote location Nautilus or Nemo opened itself passes none), more than 1
+/// (multi-selection isn't supported, plan section 9.1), a missing item and an item of the
+/// wrong kind each show a message that says why: with zenity, kdialog or notify-send,
+/// whichever is installed, or else as the desktop app's page for a request it can't use. A
+/// relative name (Nautilus passes those) is taken in the current folder.
+///
+/// The item is passed on as 1 quoted argument, after a `/`, and never built into a command.
+/// The messages hold no part of it. `PATH_UNSAFE` for a path [`quote_desktop_exec`] refuses.
+pub fn file_manager_action_script(exe: &Path) -> LwResult<String> {
+    quote_desktop_exec(exe)?;
+    let app = shell_single_quote(exe.to_str().unwrap_or_default());
+    let launchers = launcher_case_pattern();
+    let protected = FILE_MANAGER_ACTIONS[1..].join("|");
+    Ok(format!(
+        r#"#!/bin/sh
+# Lockwell's entries in Nautilus, Dolphin and Nemo run this. Written by "lockwell register-shell",
+# removed by "lockwell unregister-shell".
+# Usage: <this script> {actions} ITEM
+app={app}
+action="$1"
+[ "$#" -gt 0 ] && shift
+# Say why nothing else happens: in a dialog when a tool for one is installed, else in the
+# app's own page for a request it can't use.
+fail() {{
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --title=Lockwell --text="$1"
+  elif command -v kdialog >/dev/null 2>&1; then
+    kdialog --title Lockwell --error "$1"
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send --icon=lockwell Lockwell "$1"
+  else
+    exec "$app" invalid-request "$action"
+  fi
+  exit 0
+}}
+if [ "$#" -eq 0 ]; then
+  fail "Lockwell got no item. It works on folders and files on this computer or on a share mounted as a folder, not in a remote location the file manager opened itself."
+fi
+if [ "$#" -gt 1 ]; then
+  fail "Lockwell works on 1 item at a time. Select 1 folder or file and try again."
+fi
+case "$1" in
+  /*) item="$1" ;;
+  *) item="$PWD/$1" ;;
+esac
+if [ ! -e "$item" ]; then
+  fail "The selected item wasn't found. It may have been moved or renamed."
+fi
+launcher=
+if [ ! -d "$item" ]; then
+  case "$item" in
+    {launchers}) launcher=yes ;;
+  esac
+fi
+case "$action" in
+  {protect})
+    if [ -n "$launcher" ]; then
+      fail "This item is already protected by Lockwell. To open it, choose Unlock. To lock it again after unlocking, choose Lock now."
+    fi
+    if [ -d "$item" ]; then verb={protect_folder}; else verb={protect_file}; fi ;;
+  {protected})
+    if [ -z "$launcher" ]; then
+      fail "Unlock, Lock now, Change password and Remove protection work on an item Lockwell protects, a .lwfolder or .lwfile file. To protect this folder or file, choose Lock."
+    fi
+    verb="$action" ;;
+  *)
+    fail "Lockwell got a request it doesn't know." ;;
+esac
+exec "$app" "$verb" "$item"
+"#,
+        actions = FILE_MANAGER_ACTIONS.join("|"),
+        protect = ACTION_PROTECT,
+        protect_folder = CMD_PROTECT_FOLDER,
+        protect_file = CMD_PROTECT_FILE,
+    ))
+}
+
+/// A Nautilus script ([`NAUTILUS_SCRIPTS`]): it runs the [`file_manager_action_script`] at
+/// the absolute path `helper` with `action` and the selection as it is. The path is in single
+/// quotes, so any character works. `PATH_UNSAFE` for a relative or non-Unicode path.
+pub fn nautilus_script(name: &str, helper: &Path, action: &str) -> LwResult<String> {
+    let text = helper
+        .to_str()
+        .filter(|_| helper.is_absolute())
+        .ok_or_else(|| LwError::new(ErrorCode::PathUnsafe, "the script's path must be absolute and valid Unicode"))?;
+    let helper = shell_single_quote(text);
+    Ok(format!(
+        "#!/bin/sh\n# {name}: Nautilus, right-click, Scripts. Written by \"lockwell register-shell\", removed by \
+         \"lockwell unregister-shell\".\nexec {helper} {action} \"$@\"\n"
+    ))
+}
+
+/// The verbs Dolphin and Nemo show on a protected item, with their labels: the Windows
+/// Explorer and Finder ones.
+const PROTECTED_ITEM_ENTRIES: [(&str, &str, &str); 4] = [
+    (CMD_OPEN, "Unlock", "lockwellUnlock"),
+    (CMD_LOCK, "Lock now", "lockwellLockNow"),
+    (CMD_CHANGE_PASSWORD, "Change password\u{2026}", "lockwellChangePassword"),
+    (CMD_RESTORE, "Remove protection\u{2026}", "lockwellRemoveProtection"),
+];
+
+/// Dolphin's service menus (KDE, KIO 5.85 and later), as `(file name, contents)` for
+/// `$XDG_DATA_HOME/kio/servicemenus`. Each runs the [`file_manager_action_script`] at the
+/// absolute path `helper`:
+///
+/// * folders get "Lock folder…" (`inode/directory`),
+/// * other files "Lock file…" (`application/octet-stream`, which KIO matches for every
+///   file, with the 2 protected item types excluded through `ExcludeServiceTypes`),
+/// * protected items Unlock, Lock now, Change password… and Remove protection….
+///
+/// Only for local items (`X-KDE-Protocols=file`) and 1 at a time (`X-KDE-MaxNumberOfUrls`).
+/// KIO needs these files to be executable. `PATH_UNSAFE` for a path [`quote_desktop_exec`]
+/// refuses.
+pub fn dolphin_service_menus(helper: &Path) -> LwResult<Vec<(&'static str, String)>> {
+    let exec = quote_desktop_exec(helper)?;
+    let launcher_types: Vec<&str> = DOCUMENT_TYPES.iter().map(|d| d.mime_type).collect();
+    let menu = |mime: &str, exclude: Option<String>, actions: &[(&str, &str, &str)]| {
+        let mut s = String::new();
+        s.push_str("[Desktop Entry]\nType=Service\n");
+        let _ = writeln!(s, "MimeType={mime}");
+        if let Some(exclude) = exclude {
+            let _ = writeln!(s, "ExcludeServiceTypes={exclude}");
+        }
+        let ids: Vec<&str> = actions.iter().map(|(_, _, id)| *id).collect();
+        let _ = writeln!(s, "Actions={};", ids.join(";"));
+        s.push_str("X-KDE-Protocols=file\nX-KDE-MaxNumberOfUrls=1\n");
+        for (action, label, id) in actions {
+            let _ =
+                write!(s, "\n[Desktop Action {id}]\nName={label}\nIcon={LINUX_ICON_NAME}\nExec={exec} {action} %F\n");
+        }
+        s
+    };
+    let item_types: String = launcher_types.iter().map(|t| format!("{t};")).collect();
+    Ok(vec![
+        (
+            "lockwell-folder.desktop",
+            menu("inode/directory;", None, &[(ACTION_PROTECT, "Lock folder\u{2026}", "lockwellLockFolder")]),
+        ),
+        (
+            "lockwell-file.desktop",
+            menu(
+                "application/octet-stream;",
+                Some(launcher_types.join(",")),
+                &[(ACTION_PROTECT, "Lock file\u{2026}", "lockwellLockFile")],
+            ),
+        ),
+        ("lockwell-item.desktop", menu(&item_types, None, &PROTECTED_ITEM_ENTRIES)),
+    ])
+}
+
+/// Nemo's actions (Cinnamon), as `(file name, contents)` for `$XDG_DATA_HOME/nemo/actions`:
+/// "Lock folder…" on folders, "Lock file…" on other files, and Unlock, Lock now, Change
+/// password… and Remove protection… on protected items, each for 1 selected item. Each runs
+/// the [`file_manager_action_script`] at the absolute path `helper`. Nemo can't leave the
+/// protected item types out of "Lock file…", so the script refuses them with a message.
+/// Nemo splits `Exec` into arguments itself, without a shell, and escapes each path.
+/// `PATH_UNSAFE` for a path [`quote_desktop_exec`] refuses.
+pub fn nemo_actions(helper: &Path) -> LwResult<Vec<(&'static str, String)>> {
+    let exec = quote_desktop_exec(helper)?;
+    let item_types: String = DOCUMENT_TYPES.iter().map(|d| format!("{};", d.mime_type)).collect();
+    let action = |label: &str, verb: &str, selects: &str| {
+        format!(
+            "[Nemo Action]\nName={label}\nComment=Lockwell\nExec={exec} {verb} %F\nIcon-Name={LINUX_ICON_NAME}\nSelection=s\n{selects}\n"
+        )
+    };
+    let mut out = vec![
+        ("lockwell-lock-folder.nemo_action", action("Lock folder\u{2026}", ACTION_PROTECT, "Extensions=dir;")),
+        ("lockwell-lock-file.nemo_action", action("Lock file\u{2026}", ACTION_PROTECT, "Extensions=nodirs;")),
+    ];
+    for (file, (verb, label, _)) in [
+        "lockwell-unlock.nemo_action",
+        "lockwell-lock-now.nemo_action",
+        "lockwell-change-password.nemo_action",
+        "lockwell-remove-protection.nemo_action",
+    ]
+    .into_iter()
+    .zip(PROTECTED_ITEM_ENTRIES)
+    {
+        out.push((file, action(label, verb, &format!("Mimetypes={item_types}"))));
+    }
     Ok(out)
 }
 
@@ -564,6 +767,14 @@ mod tests {
             &s(r#""C:\Program Files\Lockwell\lockwell.exe" protect-file "%1""#)
         );
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", Some("MultiSelectModel")), &s("Single"));
+        // Protected items never get "Lock file…": their verbs are Unlock and Lock now.
+        assert_eq!(
+            find(&v, r"*\shell\Lockwell.LockFile", Some("AppliesTo")),
+            &s("NOT System.FileExtension:=.lwfolder AND NOT System.FileExtension:=.lwfile")
+        );
+        assert!(
+            v.iter().all(|value| value.key != WINDOWS_FOLDER_VERB_KEY || value.name.as_deref() != Some("AppliesTo"))
+        );
 
         for value in &v {
             assert!(!value.key.to_lowercase().contains("userchoice"), "UserChoice must never be written");
@@ -606,23 +817,197 @@ mod tests {
         assert!(d.contains("\nTryExec=/home/sam/Lockwell apps/lockwell-desktop\n"), "{d}");
         for bad in ["relative/lockwell-desktop", "/a\"b", "/a`b", "/a$b", "/a\\b", "/a%fb", "/a\nb"] {
             assert_eq!(quote_desktop_exec(Path::new(bad)).unwrap_err().code, ErrorCode::PathUnsafe, "{bad}");
-            assert!(nautilus_script(Path::new(bad)).is_err(), "{bad}");
+            assert!(file_manager_action_script(Path::new(bad)).is_err(), "{bad}");
+            assert!(dolphin_service_menus(Path::new(bad)).is_err(), "{bad}");
+            assert!(nemo_actions(Path::new(bad)).is_err(), "{bad}");
         }
     }
 
+    /// The script every Linux file manager entry runs passes the item as 1 quoted argument
+    /// and never builds a command from it.
     #[test]
-    fn the_nautilus_script_passes_the_selection_as_1_argument() {
-        let script = nautilus_script(Path::new("/opt/Sam's apps/lockwell-desktop")).unwrap();
+    fn the_file_manager_script_passes_the_item_as_1_argument() {
+        let script = file_manager_action_script(Path::new("/opt/Sam's apps/lockwell-desktop")).unwrap();
         assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(script.contains("[ \"$#\" -eq 1 ] || exit 0\n"), "one item only");
+        assert!(script.contains("\napp='/opt/Sam'\\''s apps/lockwell-desktop'\n"), "{script}");
         assert!(
-            script.contains("*.[lL][wW][fF][oO][lL][dD][eE][rR] | *.[lL][wW][fF][iI][lL][eE]) verb=lock ;;"),
+            script.contains("*.[lL][wW][fF][oO][lL][dD][eE][rR] | *.[lL][wW][fF][iI][lL][eE]) launcher=yes ;;"),
             "{script}"
         );
-        assert!(script.contains("verb=protect-folder") && script.contains("verb=protect-file"));
-        assert!(script.ends_with("exec '/opt/Sam'\\''s apps/lockwell-desktop' \"$verb\" \"$1\"\n"), "{script}");
-        // The selection only ever appears as "$1", never unquoted.
-        assert_eq!(script.matches("$1").count(), script.matches("\"$1\"").count());
+        assert!(script.contains("verb=protect-folder; else verb=protect-file;"), "{script}");
+        assert!(script.contains("\n  open|lock|change-password|restore)\n"), "{script}");
+        assert!(script.ends_with("exec \"$app\" \"$verb\" \"$item\"\n"), "{script}");
+        // Every expansion of the selection is quoted.
+        for unquoted in [" $1", "=$1", " $item", "=$item", "$@"] {
+            assert!(!script.contains(unquoted), "{unquoted} in {script}");
+        }
+        // The messages follow the writing rules and hold nothing of the item.
+        let messages: Vec<&str> = script
+            .lines()
+            .filter_map(|line| line.split_once("fail \"")?.1.split_once('"').map(|(message, _)| message))
+            .collect();
+        assert_eq!(messages.len(), 6, "{messages:?}");
+        for message in messages {
+            assert!(!message.contains('$') && !message.contains(';') && !message.contains('\u{2014}'), "{message}");
+        }
+    }
+
+    /// Runs the script with a stand-in for the desktop app that writes down its arguments:
+    /// each kind of item gets its verb, and everything else a message instead of silence.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_manager_script_sends_each_item_its_verb() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let out = root.join("out");
+        let executable = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let app = root.join("lockwell-desktop");
+        executable(&app, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$LOCKWELL_TEST_OUT\"\n");
+        let helper = root.join("file-manager-action");
+        executable(&helper, &file_manager_action_script(&app).unwrap());
+        let (bin, tools) = (root.join("bin"), root.join("tools"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        executable(&tools.join("notify-send"), "#!/bin/sh\nprintf 'notify %s\\n' \"$@\" > \"$LOCKWELL_TEST_OUT\"\n");
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("Finance")).unwrap();
+        std::fs::create_dir_all(work.join("Odd.lwfolder")).unwrap();
+        for file in ["Tax return.pdf", "Taxes.LWFOLDER", "Scan.pdf.lwfile", "-rf", "$(touch pwned).txt"] {
+            std::fs::write(work.join(file), b"").unwrap();
+        }
+        let run = |path: &Path, args: &[&str]| -> String {
+            let _ = std::fs::remove_file(&out);
+            let status = std::process::Command::new(&helper)
+                .args(args)
+                .current_dir(&work)
+                .env_clear()
+                .env("PATH", path)
+                .env("LOCKWELL_TEST_OUT", &out)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+            std::fs::read_to_string(&out).unwrap_or_default()
+        };
+        let sent = |verb: &str, item: &Path| format!("{verb}\n{}\n", item.display());
+        let refused = |action: &str| format!("invalid-request\n{action}\n");
+        for (args, expected) in [
+            (vec!["protect", "Finance"], sent("protect-folder", &work.join("Finance"))),
+            (vec!["protect", "Tax return.pdf"], sent("protect-file", &work.join("Tax return.pdf"))),
+            (vec!["protect", work.join("Finance").to_str().unwrap()], sent("protect-folder", &work.join("Finance"))),
+            // A folder named like a protected item is a folder.
+            (vec!["protect", "Odd.lwfolder"], sent("protect-folder", &work.join("Odd.lwfolder"))),
+            (vec!["protect", "-rf"], sent("protect-file", &work.join("-rf"))),
+            (vec!["protect", "$(touch pwned).txt"], sent("protect-file", &work.join("$(touch pwned).txt"))),
+            (vec!["open", "Taxes.LWFOLDER"], sent("open", &work.join("Taxes.LWFOLDER"))),
+            (vec!["lock", "Scan.pdf.lwfile"], sent("lock", &work.join("Scan.pdf.lwfile"))),
+            (vec!["restore", "Scan.pdf.lwfile"], sent("restore", &work.join("Scan.pdf.lwfile"))),
+            // Refused: a protected item to protect, a plain item to unlock, 0 or 2 items, a
+            // missing item, an unknown action. Without a dialog tool the app says so.
+            (vec!["protect", "Scan.pdf.lwfile"], refused("protect")),
+            (vec!["open", "Finance"], refused("open")),
+            (vec!["lock", "Tax return.pdf"], refused("lock")),
+            (vec!["lock"], refused("lock")),
+            (vec!["protect", "Finance", "Tax return.pdf"], refused("protect")),
+            (vec!["open", "Gone.lwfolder"], refused("open")),
+            (vec!["format", "Finance"], refused("format")),
+        ] {
+            assert_eq!(run(&bin, &args), expected, "{args:?}");
+        }
+        assert!(!work.join("pwned").exists() && !root.join("pwned").exists(), "a name is never run");
+        // With a dialog tool, the message shows there and the app isn't started.
+        let shown = run(&tools, &["protect", "Finance", "Tax return.pdf"]);
+        assert_eq!(
+            shown,
+            "notify --icon=lockwell\nnotify Lockwell\nnotify Lockwell works on 1 item at a time. Select 1 folder or file and try again.\n"
+        );
+        let shown = run(&tools, &["lock"]);
+        assert!(shown.contains("Lockwell got no item."), "{shown}");
+    }
+
+    #[test]
+    fn nautilus_scripts_run_the_action_script() {
+        let helper = Path::new("/home/sam's/.local/share/lockwell/file-manager-action");
+        let script = nautilus_script("Unlock with Lockwell", helper, CMD_OPEN).unwrap();
+        assert!(script.starts_with("#!/bin/sh\n# Unlock with Lockwell: Nautilus"), "{script}");
+        assert!(
+            script.ends_with("\nexec '/home/sam'\\''s/.local/share/lockwell/file-manager-action' open \"$@\"\n"),
+            "{script}"
+        );
+        assert!(nautilus_script("x", Path::new("relative"), CMD_OPEN).is_err());
+        // Each name says what the script does, the protect one with an ellipsis for its
+        // dialog. None is the old "Lock with Lockwell", which locked a protected item now.
+        let names: Vec<&str> = NAUTILUS_SCRIPTS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["Lock with Lockwell\u{2026}", "Unlock with Lockwell", "Lock now with Lockwell"]);
+        assert!(NAUTILUS_SCRIPTS.iter().all(|(name, _)| !LEGACY_NAUTILUS_SCRIPTS.contains(name)));
+        for (_, action) in NAUTILUS_SCRIPTS {
+            assert!(FILE_MANAGER_ACTIONS.contains(&action));
+        }
+    }
+
+    /// Dolphin: folders get Lock folder, other files Lock file with the protected item
+    /// types left out, and protected items the 4 verbs of the other platforms.
+    #[test]
+    fn dolphin_menus_offer_each_kind_its_own_entries() {
+        let helper = Path::new("/home/sam/.local/share/lockwell/file-manager-action");
+        let menus = dolphin_service_menus(helper).unwrap();
+        let exec = |verb: &str| format!("\nExec=\"{}\" {verb} %F\n", helper.display());
+        let (_, folder) = &menus[0];
+        assert!(folder.starts_with("[Desktop Entry]\nType=Service\nMimeType=inode/directory;\n"), "{folder}");
+        assert!(folder.contains("\nName=Lock folder\u{2026}\n") && folder.contains(&exec("protect")), "{folder}");
+        let (_, file) = &menus[1];
+        assert!(file.contains("\nMimeType=application/octet-stream;\n"), "{file}");
+        assert!(
+            file.contains("\nExcludeServiceTypes=application/x-lockwell-folder,application/x-lockwell-file\n"),
+            "{file}"
+        );
+        assert!(file.contains("\nName=Lock file\u{2026}\n") && file.contains(&exec("protect")), "{file}");
+        let (_, item) = &menus[2];
+        assert!(item.contains("\nMimeType=application/x-lockwell-folder;application/x-lockwell-file;\n"), "{item}");
+        for (verb, label) in [
+            ("open", "Unlock"),
+            ("lock", "Lock now"),
+            ("change-password", "Change password\u{2026}"),
+            ("restore", "Remove protection\u{2026}"),
+        ] {
+            assert!(item.contains(&format!("\nName={label}\n")) && item.contains(&exec(verb)), "{verb} in {item}");
+        }
+        for (_, menu) in &menus {
+            assert!(
+                menu.contains("\nX-KDE-Protocols=file\n") && menu.contains("\nX-KDE-MaxNumberOfUrls=1\n"),
+                "{menu}"
+            );
+            assert!(!menu.contains("Lock with Lockwell"));
+        }
+        assert!(
+            !item.contains("Lock folder") && !item.contains("Lock file"),
+            "protected items never get the protect verbs"
+        );
+    }
+
+    #[test]
+    fn nemo_actions_offer_each_kind_its_own_entries() {
+        let helper = Path::new("/home/sam/.local/share/lockwell/file-manager-action");
+        let actions = nemo_actions(helper).unwrap();
+        assert_eq!(actions.len(), 6);
+        let by_name =
+            |name: &str| actions.iter().find(|(file, _)| *file == name).map(|(_, text)| text.as_str()).unwrap();
+        let folder = by_name("lockwell-lock-folder.nemo_action");
+        assert!(folder.contains("\nName=Lock folder\u{2026}\n") && folder.contains("\nExtensions=dir;\n"), "{folder}");
+        let file = by_name("lockwell-lock-file.nemo_action");
+        assert!(file.contains("\nExtensions=nodirs;\n"), "{file}");
+        let unlock = by_name("lockwell-unlock.nemo_action");
+        assert!(
+            unlock.contains("\nMimetypes=application/x-lockwell-folder;application/x-lockwell-file;\n"),
+            "{unlock}"
+        );
+        assert!(unlock.contains(&format!("\nExec=\"{}\" open %F\n", helper.display())), "{unlock}");
+        for (_, text) in &actions {
+            assert!(text.starts_with("[Nemo Action]\n") && text.contains("\nSelection=s\n"), "{text}");
+        }
     }
 
     #[test]
@@ -674,6 +1059,7 @@ mod tests {
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", None), &s("Lock file\u{2026}"));
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile\command", None), &command("protect-file"));
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", Some("MultiSelectModel")), &s("Single"));
+        assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", Some("AppliesTo")), &s(&windows_not_a_launcher_query()));
         assert_eq!(find(&v, r"Directory\shell\Lockwell.Lock\command", None), &command("protect-folder"));
         for d in &DOCUMENT_TYPES {
             let p = d.prog_id;

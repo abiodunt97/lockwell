@@ -36,6 +36,11 @@ jobs:
         os: [windows-2025, macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # GitHub's Windows runners run every program as administrator with User Account Control
+    # off, which Lockwell refuses (threat model T9). Debug builds, which the tests are, accept
+    # this override. Release builds ignore it.
+    env:
+      LOCKWELL_TEST_ALLOW_ADMINISTRATOR: ${{ startsWith(matrix.os, 'windows') && '1' || '' }}
     defaults:
       run:
         shell: bash
@@ -106,6 +111,37 @@ jobs:
             unshare --user --map-root-user --mount -- mount -t tmpfs tmpfs "$probe"
           fi
 
+      # WinFsp, so the Windows job mounts drives the way the Ubuntu one does: the worker then
+      # reports a mount provider (scripts/worker_hello.py below), and the real mount tests run,
+      # MountIT in the Maven step and the Rust tests with LOCKWELL_EXPECT_MOUNT=1. The pinned
+      # release (v2.2, published 2026-11-19) is checked against its SHA-256, from the release
+      # page and checked against the download on 2026-12-08, before the silent install. To go
+      # back to tests without mounts on Windows, delete this step. macOS runners have no
+      # macFUSE: it needs a user's approval, so their mount tests skip.
+      - name: Install WinFsp (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+          WINFSP_MSI_SHA256: 36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $msi = Join-Path $env:RUNNER_TEMP 'winfsp.msi'
+          Invoke-WebRequest -Uri $env:WINFSP_MSI_URL -OutFile $msi
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
+          if ($sha256 -ne $env:WINFSP_MSI_SHA256) {
+            Write-Output "::error::the WinFsp download has SHA-256 $sha256, not the pinned $env:WINFSP_MSI_SHA256"
+            exit 1
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'winfsp-install.log'
+          $install = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$log`"") -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            Get-Content -LiteralPath $log -Tail 40
+            Write-Output "::error::the WinFsp install ended with exit code $($install.ExitCode)"
+            exit 1
+          }
+
       # The desktop crate embeds apps/desktop/dist at compile time, and tauri-codegen
       # panics when it's missing (it's gitignored). So this must run before every cargo
       # step below, on every OS.
@@ -161,9 +197,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      # "mvn -B -ntp verify" with every Maven artifact checked against its pinned SHA-256
+      # (engine/cryptomator-worker/.mvn/checksums, docs/dev-setup.md section 2b).
       - name: Build and test the Java worker
-        working-directory: engine/cryptomator-worker
-        run: mvn -B -ntp verify
+        run: bash scripts/build-worker.sh
 
       # Absolute native paths to the JDK and the jar Maven just built. On Windows they're
       # converted to backslash form, because the Rust side starts java with them directly.
@@ -188,8 +225,9 @@ jobs:
 
       # The real-worker tests check that the worker's hello reports a mount provider
       # exactly when LOCKWELL_EXPECT_MOUNT=1. Whether a runner image ships one isn't up
-      # to us (the Linux provider counts as available as soon as fusermount3 runs), so
-      # ask the worker itself. When it finds a provider, the worker tests exercise real mounts.
+      # to us (the Linux provider counts as available as soon as fusermount3 runs, and
+      # Windows has the WinFsp installed above), so ask the worker itself. When it finds a
+      # provider, the worker tests exercise real mounts.
       - name: Ask the worker for its mount providers
         id: mount
         env:
@@ -316,10 +354,12 @@ jobs:
             -not -path './engine/*' -exec cp --parents {} sbom/rust/ \;
           find sbom/rust -type f | grep -q . || { echo "::warning::cargo cyclonedx wrote no SBOM files"; exit 1; }
 
+      # The plugin's version is pinned in pom.xml, and every Maven artifact the SBOM resolves is
+      # checked against its pinned SHA-256, as in the build (engine/cryptomator-worker/.mvn/checksums,
+      # docs/dev-setup.md section 2b). Writes engine/cryptomator-worker/target/bom.json.
       - name: Java worker SBOM (CycloneDX Maven plugin)
         continue-on-error: true
-        working-directory: engine/cryptomator-worker
-        run: mvn -B -ntp org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeBom -DoutputFormat=json
+        run: bash scripts/build-worker.sh --sbom
 
       - name: Upload SBOMs
         if: always()

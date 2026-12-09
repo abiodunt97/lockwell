@@ -35,9 +35,9 @@ use lockwell_engine_api::protocol::{
     AuthenticateResult, EmptyResult, Event, HelloResult, InitializeResult, MountResult, RequestOp, SecretStr,
 };
 use lockwell_engine_api::{
-    ClientState, ClientTimings, CloseReport, FILE_CONTENT_DIR, ITEM_METADATA_PATH, MASTERKEY_FILE, MountTarget,
-    ProtocolClient, TreeEntry, TreeEntryKind, TreeSummary, UnmountOutcome, VAULT_CONFIG_FILE, VaultEngine, VaultHandle,
-    WorkerConfig, WorkerEngine, rewrap_backup_name, rewrap_staged_name,
+    ClientState, ClientTimings, CloseReport, FILE_CONTENT_DIR, ITEM_METADATA_PATH, KeyFileState, MASTERKEY_FILE,
+    MountTarget, ProtocolClient, RewrapStatus, TreeEntry, TreeEntryKind, TreeSummary, UnmountOutcome,
+    VAULT_CONFIG_FILE, VaultEngine, VaultHandle, WorkerConfig, WorkerEngine, rewrap_backup_name, rewrap_staged_name,
 };
 use sha2::{Digest, Sha256};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
@@ -475,8 +475,17 @@ fn conformance(engine: &mut dyn VaultEngine, root: &Path) {
     assert!(!staged.exists());
     engine.rewrap_stage(&vault, op, &a, &b).unwrap();
     assert_eq!(code(engine.rewrap_stage(&vault, op, &a, &b)), ErrorCode::DestinationExists);
+    // What recovery decides from: the change's own key files against the live one. Before
+    // the commit, a finish with the passwords the other way round is refused and deletes
+    // nothing, although the live file accepts the one given as new.
+    let before = RewrapStatus { live: true, staged: KeyFileState::Differs, backup: KeyFileState::Missing };
+    assert_eq!(engine.rewrap_status(&vault, op).unwrap(), before);
+    assert_eq!(code(engine.rewrap_finish(&vault, op, &a, &b)), ErrorCode::RecoveryRequired);
+    assert!(staged.is_file(), "a refused finish deletes nothing");
     assert_eq!(code(engine.rewrap_commit(&vault, op, &c)), ErrorCode::AuthFailedOrKeyMetadataInvalid);
     engine.rewrap_commit(&vault, op, &b).unwrap();
+    let after = RewrapStatus { live: true, staged: KeyFileState::Missing, backup: KeyFileState::Differs };
+    assert_eq!(engine.rewrap_status(&vault, op).unwrap(), after);
     engine.rewrap_commit(&vault, op, &b).unwrap();
     // The commit moved the staged file, so none is left. An abort must still not report
     // success: the old password no longer opens the vault, and the backup shows it.

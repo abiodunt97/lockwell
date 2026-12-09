@@ -12,7 +12,7 @@ use std::fmt;
 use std::io::{self, Write};
 
 use lockwell_core::layout::WORKER_MAX_LINE_BYTES;
-use lockwell_core::{EngineVaultId, ErrorCode, LwError, LwResult, OperationId, Secret};
+use lockwell_core::{EngineVaultId, ErrorCode, InnerPath, LwError, LwResult, OperationId, Secret};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use unicode_normalization::is_nfc;
@@ -139,6 +139,10 @@ pub enum RequestOp<'a> {
         vault_dir: &'a str,
         operation_id: OperationId,
     },
+    RewrapStatus {
+        vault_dir: &'a str,
+        operation_id: OperationId,
+    },
     Mount {
         handle: &'a str,
         mount_point: &'a str,
@@ -152,6 +156,10 @@ pub enum RequestOp<'a> {
         handle: &'a str,
     },
     MountActivity {
+        handle: &'a str,
+    },
+    /// Make the handle's mount refuse every change from now on (protocol section 4.19).
+    SetReadOnly {
         handle: &'a str,
     },
     AuditVault {
@@ -182,9 +190,11 @@ impl RequestOp<'_> {
             RequestOp::RewrapCommit { .. } => "rewrapCommit",
             RequestOp::RewrapFinish { .. } => "rewrapFinish",
             RequestOp::RewrapAbort { .. } => "rewrapAbort",
+            RequestOp::RewrapStatus { .. } => "rewrapStatus",
             RequestOp::Mount { .. } => "mount",
             RequestOp::Unmount { .. } => "unmount",
             RequestOp::MountActivity { .. } => "mountActivity",
+            RequestOp::SetReadOnly { .. } => "setReadOnly",
             RequestOp::AuditVault { .. } => "auditVault",
             RequestOp::Cancel { .. } => "cancel",
             RequestOp::Shutdown => "shutdown",
@@ -295,11 +305,15 @@ impl Write for WipingLineBuf {
     }
 }
 
-/// The `error` object of a failed response.
+/// The `error` object of a failed response. `path` names the entry of a tree walk the error
+/// is about (section 2): it may hold decrypted names, so it's an [`InnerPath`], which is
+/// shown to the user and never logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<InnerPath>,
 }
 
 /// A final response line.
@@ -483,6 +497,9 @@ pub struct WireCapabilities {
     /// (protocol section 4.11).
     #[serde(default)]
     pub failed_writes: bool,
+    /// `setReadOnly` (protocol section 4.19).
+    #[serde(default)]
+    pub read_only_switch: bool,
     #[serde(default)]
     pub mount: bool,
     #[serde(default)]
@@ -542,6 +559,15 @@ impl fmt::Debug for ReadMetadataResult {
 #[serde(rename_all = "camelCase")]
 pub struct RewrapFinishResult {
     pub old_password_rejected: bool,
+}
+
+/// Result of `rewrapStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RewrapStatusResult {
+    pub live: bool,
+    pub staged: crate::engine::KeyFileState,
+    pub backup: crate::engine::KeyFileState,
 }
 
 /// Result of `mountActivity`.
@@ -623,7 +649,12 @@ pub fn error_from_body(body: &ErrorBody) -> LwError {
         }
         message.push(if ch.is_control() { ' ' } else { ch });
     }
-    LwError::new(code, message)
+    let error = LwError::new(code, message);
+    match &body.path {
+        // Rebuilt, so its length limit and control-character check apply.
+        Some(path) => error.with_entry(InnerPath::new(path.as_str())),
+        None => error,
+    }
 }
 
 /// True for a valid worker handle: exactly 32 lowercase hexadecimal characters.
@@ -755,6 +786,10 @@ mod tests {
             (
                 Request::new(10, RequestOp::RewrapAbort { vault_dir: "/v", operation_id: op_id() }),
                 json!({"v":1,"id":10,"op":"rewrapAbort","vaultDir":"/v","operationId":"11111111-2222-4333-8444-555555555555"}),
+            ),
+            (
+                Request::new(10, RequestOp::RewrapStatus { vault_dir: "/v", operation_id: op_id() }),
+                json!({"v":1,"id":10,"op":"rewrapStatus","vaultDir":"/v","operationId":"11111111-2222-4333-8444-555555555555"}),
             ),
             (
                 Request::new(
@@ -1014,6 +1049,16 @@ mod tests {
         let _: EmptyResult = serde_json::from_str("{}").unwrap();
         let fin: RewrapFinishResult = serde_json::from_str(r#"{"oldPasswordRejected": true}"#).unwrap();
         assert!(fin.old_password_rejected);
+        let status: RewrapStatusResult =
+            serde_json::from_str(r#"{"live": false, "staged": "missing", "backup": "differs"}"#).unwrap();
+        assert!(!status.live);
+        assert_eq!(status.staged, crate::engine::KeyFileState::Missing);
+        assert_eq!(status.backup, crate::engine::KeyFileState::Differs);
+        let same: RewrapStatusResult =
+            serde_json::from_str(r#"{"live": true, "staged": "sameAsLive", "backup": "missing"}"#).unwrap();
+        assert_eq!(same.staged, crate::engine::KeyFileState::SameAsLive);
+        let unknown = r#"{"live": true, "staged": "gone", "backup": "missing"}"#;
+        assert!(serde_json::from_str::<RewrapStatusResult>(unknown).is_err());
         let mount: MountResult = serde_json::from_str(r#"{"mountPoint": "V:\\", "provider": "WinFsp"}"#).unwrap();
         assert_eq!(mount.mount_point, "V:\\");
         for (text, status) in [
@@ -1046,6 +1091,18 @@ mod tests {
         let caps: WireCapabilities = serde_json::from_str(r#"{"failedWrites":true}"#).unwrap();
         assert!(caps.failed_writes);
         assert!(!serde_json::from_str::<WireCapabilities>("{}").unwrap().failed_writes);
+    }
+
+    /// `setReadOnly` (protocol section 4.19): its wire name, and a worker from before it has no
+    /// switch.
+    #[test]
+    fn the_read_only_switch_has_its_own_op_and_capability() {
+        let op = RequestOp::SetReadOnly { handle: "0123456789abcdef0123456789abcdef" };
+        assert_eq!(op.name(), "setReadOnly");
+        assert!(!op.writes_data());
+        let caps: WireCapabilities = serde_json::from_str(r#"{"readOnlySwitch":true}"#).unwrap();
+        assert!(caps.read_only_switch);
+        assert!(!serde_json::from_str::<WireCapabilities>("{}").unwrap().read_only_switch);
     }
 
     #[test]
@@ -1093,14 +1150,31 @@ mod tests {
         assert_eq!(map_error_code("PROTOCOL"), ErrorCode::Internal);
         assert_eq!(map_error_code("SOMETHING_NEW"), ErrorCode::Internal);
         assert_eq!(map_error_code("cancelled"), ErrorCode::Internal);
-        let e = error_from_body(&ErrorBody { code: "PROTOCOL".into(), message: "unknown handle".into() });
+        let e = error_from_body(&ErrorBody { code: "PROTOCOL".into(), message: "unknown handle".into(), path: None });
         assert_eq!(e.code, ErrorCode::Internal);
         assert!(e.message.contains("malformed"));
-        let long = ErrorBody { code: "ITEM_BUSY".into(), message: format!("line1\nline2{}", "y".repeat(1000)) };
+        let long =
+            ErrorBody { code: "ITEM_BUSY".into(), message: format!("line1\nline2{}", "y".repeat(1000)), path: None };
         let e = error_from_body(&long);
         assert_eq!(e.code, ErrorCode::ItemBusy);
         assert!(!e.message.contains('\n'));
         assert!(e.message.chars().count() < 340);
+    }
+
+    /// `importTree` and `exportTree` name the entry of a `PATH_UNSAFE` in `path`. It reaches
+    /// the error as its entry, for the user, and never its message or its `Debug` form.
+    #[test]
+    fn the_entry_an_error_names_is_kept_apart_from_its_message() {
+        let line = r#"{"v":1,"id":9,"ok":false,"error":{"code":"PATH_UNSAFE","message":"a name contains a character that isn't allowed on every platform","path":"Minutes/Meeting 12:08.txt"}}"#;
+        let response: Response = serde_json::from_str(line).unwrap();
+        let body = response.error.unwrap();
+        assert!(!format!("{body:?}").contains("Meeting"));
+        let error = error_from_body(&body);
+        assert_eq!(error.code, ErrorCode::PathUnsafe);
+        assert_eq!(error.entry().map(InnerPath::as_str), Some("Minutes/Meeting 12:08.txt"));
+        assert!(!error.message.contains("Meeting") && !format!("{error:?}").contains("Meeting"));
+        let without = error_from_body(&ErrorBody { code: "PATH_UNSAFE".into(), message: "m".into(), path: None });
+        assert!(without.entry().is_none());
     }
 
     #[test]

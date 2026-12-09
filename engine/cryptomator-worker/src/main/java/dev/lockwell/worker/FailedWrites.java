@@ -13,10 +13,25 @@ import java.util.concurrent.ConcurrentHashMap;
 final class FailedWrites {
 
     private final Set<String> files = ConcurrentHashMap.newKeySet();
+    /** Set by {@code setReadOnly} (protocol section 4.19), never cleared. */
+    private volatile boolean refusing;
 
     /** {@code file}, a path inside the vault, lost changes. */
     void failed(String file) {
         files.add(file);
+    }
+
+    /**
+     * From now on the handle's mounts refuse every change, also through handles that are open
+     * already (protocol section 4.19). Each file whose change is refused counts here.
+     */
+    void refuseChanges() {
+        refusing = true;
+    }
+
+    /** True once {@link #refuseChanges} was called. */
+    boolean refusesChanges() {
+        return refusing;
     }
 
     /** How many different files lost changes so far. */
