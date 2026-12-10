@@ -571,9 +571,11 @@ class MountUnmountTest {
     /**
      * macFUSE's library runs inside the worker, which gets every password. It's loaded only when
      * the file and every folder above it, as named and as resolved, belong to root or this user
-     * and only administrators can change them otherwise.
+     * and only administrators can change them otherwise. The paths are macOS paths, and on Windows
+     * {@code /usr} has no drive, so it isn't absolute.
      */
     @Test
+    @DisabledOnOs(OS.WINDOWS)
     void macFuseLibraryMustBeReplaceableOnlyByAdministrators() {
         int me = 501;
         Path lib = Path.of("/usr/local/lib/libfuse.2.dylib");
