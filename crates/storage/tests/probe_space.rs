@@ -71,7 +71,11 @@ fn required_bytes_for_a_tree_use_the_real_unit_and_count_folders() {
         required_bytes_with_unit(MIB, 3, 2, unit),
         "the temp folder's volume"
     );
-    assert!(allocation_unit(&t.path().join("missing")).is_err());
+    // `path` must exist. Windows asks the root of the volume a missing path would be on, so
+    // only Unix fails for one.
+    if cfg!(unix) {
+        assert!(allocation_unit(&t.path().join("missing")).is_err());
+    }
 }
 
 /// Sizes read like the desktop app's: bytes below 1 KiB, then 1 decimal at most. Rounding

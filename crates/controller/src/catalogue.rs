@@ -1614,7 +1614,9 @@ mod tests {
         assert_eq!((s.keep_original, s.problem, s.idle_timeout_secs), (false, None, 600));
         assert_eq!(Catalogue::open(&path).read_settings().unwrap().problem, None);
 
-        // Damage found while running is the same.
+        // Damage found while running is the same. Only 1 catalogue has the file open, as in
+        // the controller: Windows doesn't delete a file that's still open.
+        drop(cat);
         let cat = Catalogue::open(&path);
         cat.lock().execute_batch("DROP TABLE known_items;").unwrap();
         cat.reset_locked(&mut cat.lock());

@@ -928,6 +928,8 @@ mod tests {
         assert!(shown.contains("Lockwell got no item."), "{shown}");
     }
 
+    /// Nautilus is Linux only, and `/home/…` isn't absolute on Windows.
+    #[cfg(unix)]
     #[test]
     fn nautilus_scripts_run_the_action_script() {
         let helper = Path::new("/home/sam's/.local/share/lockwell/file-manager-action");

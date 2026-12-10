@@ -3104,8 +3104,12 @@ mod tests {
         fx.vanished.lock().unwrap().push(session.mount_point.clone());
         fx.backend.maintain_claims();
         assert!(fx.backend.list_sessions().is_empty(), "the session ended");
-        assert!(!session.mount_point.exists(), "its folder is gone");
-        if cfg!(unix) {
+        if cfg!(windows) {
+            // Windows never reports a vanished drive: a drive letter that went away leaves no
+            // folder. If it did, the folder and what was saved there would stay.
+            assert_eq!(std::fs::read(session.mount_point.join("Saved by path.txt")).unwrap(), b"synthetic plaintext");
+        } else {
+            assert!(!session.mount_point.exists(), "its folder is gone");
             let unsaved = crate::mounts::unsaved_folder(&session.mount_point);
             assert_eq!(std::fs::read(unsaved.join("Saved by path.txt")).unwrap(), b"synthetic plaintext");
             let notices = fx.backend.catalogue.lock_notices().unwrap();

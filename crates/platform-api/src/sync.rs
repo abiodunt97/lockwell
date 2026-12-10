@@ -697,7 +697,8 @@ mod tests {
     }
 
     /// The OneDrive client for Linux: `sync_dir` in its settings, `~` and `$HOME` replaced,
-    /// the last one winning, comments skipped.
+    /// the last one winning, comments skipped. Unix only: `/home/…` isn't absolute on Windows.
+    #[cfg(unix)]
     #[test]
     fn the_linux_onedrive_settings_are_read() {
         let home = Path::new("/home/sam");
