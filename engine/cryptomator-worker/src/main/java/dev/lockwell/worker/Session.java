@@ -35,6 +35,12 @@ final class Session {
      * never answers clean.
      */
     boolean writeStateUnknown;
+    /**
+     * True when the mount turned out not to be private to this user right after mounting
+     * (Windows, protocol section 4.11). Every unmount of it is forced: the drive was never handed
+     * out, so nothing of the user's can be pending, and another account may hold a file open.
+     */
+    boolean forceUnmount;
 
     Session(String handle, CryptoFileSystem fs, Path vaultDir, String vaultId) {
         this.handle = handle;

@@ -12,7 +12,9 @@
 //! regular files and refuses programs and scripts with `INVALID_SELECTION`: the user can
 //! still open those by hand from the unlocked view. On Windows that check also asks the
 //! shell which program its open command for the file type would start
-//! (`AssocQueryStringW`), so script hosts the static list doesn't name are refused too.
+//! (`AssocQueryStringW`), so script hosts the static list doesn't name are refused too. An
+//! unquoted program path is found the way Windows finds it, and a command whose program
+//! can't be told is refused.
 
 use std::path::Path;
 
@@ -147,7 +149,10 @@ pub const WINDOWS_REFUSED_EXTENSIONS: &[&str] = &[
     "vsdm",
     "vssm",
     "vstm",
-    // Access databases run their startup macros and code when opened.
+    // Access databases run their startup macros and code when opened, and an Access macro
+    // shortcut runs its macro. Access's other object shortcuts (.maf, .mar, .mat and so on)
+    // share their extensions with common data files (.mat is MATLAB's), so the shell check
+    // below catches them instead: Access is in WINDOWS_SCRIPT_HOSTS.
     "accdb",
     "accde",
     "accdr",
@@ -157,6 +162,11 @@ pub const WINDOWS_REFUSED_EXTENSIONS: &[&str] = &[
     "mda",
     "ade",
     "adp",
+    "mam",
+    // Office add-in manifests (VSTOInstaller installs the add-in, whose code then runs in
+    // Office) and provisioning packages (they change system settings and install apps).
+    "vsto",
+    "ppkg",
     // Disk images: opening one mounts it as a new drive, whose own files can then run.
     "iso",
     "img",
@@ -217,6 +227,11 @@ const WINDOWS_SCRIPT_HOSTS: &[&str] = &[
     "installutil",
     "dotnet",
     "cmstp",
+    // Installers of Office add-ins and provisioning packages, and Access, which runs a
+    // database's startup code and the macro a shortcut names.
+    "vstoinstaller",
+    "provtool",
+    "msaccess",
 ];
 
 /// Extensions macOS or Linux desktops may run or install when opened.
@@ -226,27 +241,52 @@ pub const UNIX_REFUSED_EXTENSIONS: &[&str] = &[
     "command",
     "tool",
     "terminal",
+    "term",
     "pkg",
     "mpkg",
     "workflow",
     "action",
+    "shortcut",
     "scpt",
     "scptd",
     "applescript",
     "osax",
     "prefpane",
+    // Configuration profiles, which install settings and certificates, and iPhone and
+    // iPad apps, which Macs with Apple silicon install.
+    "mobileconfig",
+    "ipa",
+    // Location files: they open an address, mount a file server or start a screen sharing
+    // session.
     "webloc",
     "inetloc",
     "fileloc",
-    // Linux desktops
+    "afploc",
+    "ftploc",
+    "vncloc",
+    // macOS disk images, which mount as a new volume whose own files can then run. .iso
+    // and .img are in the Windows list.
+    "dmg",
+    "dmgpart",
+    "sparseimage",
+    "sparsebundle",
+    "cdr",
+    "toast",
+    "smi",
+    // Linux desktops. A .kdelnk is a desktop entry whatever its first bytes are.
     "desktop",
+    "kdelnk",
     "run",
     "bin",
     "appimage",
     "deb",
+    "udeb",
     "rpm",
+    "ymp",
     "flatpakref",
+    "flatpakrepo",
     "flatpak",
+    "xdgapp",
     "snap",
     // Scripts and bytecode on both
     "sh",
@@ -308,15 +348,18 @@ const WINDOWS_ONLY_REFUSALS: &[&str] = &["pub"];
 /// Windows program types are refused too, because Wine registers itself for them.
 /// [`open_with_default_app`] also checks the executable bit and the file's first bytes.
 pub fn unix_refuses_auto_open_by_name(file_name: &str) -> bool {
-    match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => {
-            let ext = ext.to_lowercase();
-            let ext = ext.as_str();
-            UNIX_REFUSED_EXTENSIONS.contains(&ext)
-                || (WINDOWS_REFUSED_EXTENSIONS.contains(&ext) && !WINDOWS_ONLY_REFUSALS.contains(&ext))
-        }
-        _ => false,
-    }
+    let Some(ext) = unix_extension(file_name) else { return false };
+    let ext = ext.as_str();
+    UNIX_REFUSED_EXTENSIONS.contains(&ext)
+        || (WINDOWS_REFUSED_EXTENSIONS.contains(&ext) && !WINDOWS_ONLY_REFUSALS.contains(&ext))
+}
+
+/// Lowercase text after the last dot of `file_name`, as Linux desktops type a file by name.
+/// A name with nothing before the dot has one too: shared-mime-info's `*.jar` matches
+/// `.jar`, so a file named only `.jar` or `.desktop` opens as a program, as on Windows.
+fn unix_extension(file_name: &str) -> Option<String> {
+    let (_, ext) = file_name.rsplit_once('.')?;
+    (!ext.is_empty()).then(|| ext.to_lowercase())
 }
 
 /// Number of leading bytes [`is_executable_magic`] needs to see.
@@ -364,11 +407,29 @@ pub fn is_executable_magic(head: &[u8]) -> bool {
 /// True when a Windows `shell\open\command` string runs the file itself (`"%1" %*`, as
 /// registered for `.exe` and `.bat`) or hands it to a program in [`WINDOWS_SCRIPT_HOSTS`].
 /// An empty command (the type is opened by a packaged app) gives false.
-pub fn windows_command_runs_file(command: &str) -> bool {
+///
+/// The program is found the way `CreateProcess` finds it. A quoted path is the program. An
+/// unquoted one may end at any space or tab before the first quote, so each of those
+/// prefixes is tried, shortest first (`C:\Program Files\Python312\python.exe` is tried as
+/// `C:\Program.exe` first), with `.exe` added when its name has no extension. The first one
+/// `is_file` accepts is the program. When none is a file there's no telling which program
+/// would start, so the command counts as running the file. A program named without a
+/// folder (`notepad.exe %1`) is looked up by Windows on its search path, and ends at the
+/// first space. A quote that isn't closed counts as running the file too.
+pub fn windows_command_runs_file(command: &str, is_file: &dyn Fn(&str) -> bool) -> bool {
     let command = command.trim();
+    if command.is_empty() {
+        return false;
+    }
     let program = match command.strip_prefix('"') {
-        Some(rest) => rest.split('"').next().unwrap_or(""),
-        None => command.split([' ', '\t']).next().unwrap_or(""),
+        Some(rest) => match rest.split_once('"') {
+            Some((program, _)) => program.to_string(),
+            None => return true,
+        },
+        None => match unquoted_program(command, is_file) {
+            Some(program) => program,
+            None => return true,
+        },
     };
     let program = program.trim().to_lowercase();
     if program.is_empty() {
@@ -385,6 +446,61 @@ pub fn windows_command_runs_file(command: &str) -> bool {
         || WINDOWS_SCRIPT_HOSTS.contains(&base)
         || stem.starts_with("autohotkey")
         || stem.starts_with("autoit3")
+}
+
+/// The program an unquoted command starts, as [`windows_command_runs_file`] describes.
+/// `None` when no candidate is a file.
+fn unquoted_program(command: &str, is_file: &dyn Fn(&str) -> bool) -> Option<String> {
+    // A path can't hold a quote, so the program ends before the first one.
+    let path_part = command.split('"').next().unwrap_or_default();
+    let mut candidates: Vec<&str> = Vec::new();
+    let ends = path_part.match_indices([' ', '\t']).map(|(at, _)| at).chain(std::iter::once(path_part.len()));
+    for end in ends {
+        let candidate = path_part[..end].trim_end();
+        if !candidate.is_empty() && candidates.last() != Some(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    let first = *candidates.first()?;
+    if candidates.len() == 1 || !first.contains(['\\', '/', ':']) {
+        return Some(first.to_string());
+    }
+    candidates.into_iter().find(|candidate| is_file(&with_exe(candidate))).map(str::to_string)
+}
+
+/// `candidate` with `.exe` added when its file name has no extension, as `CreateProcess`
+/// does.
+fn with_exe(candidate: &str) -> String {
+    let name = candidate.rsplit(['\\', '/']).next().unwrap_or(candidate);
+    if name.contains('.') {
+        candidate.to_string()
+    } else {
+        format!("{candidate}.exe")
+    }
+}
+
+/// `text` with each `%NAME%` that `lookup` knows replaced by its value, as Windows expands
+/// a registry command. Others are kept as they are.
+#[cfg(any(windows, test))]
+fn expand_variables(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%').filter(|&end| end > 0).and_then(|end| Some((end, lookup(&after[..end])?))) {
+            Some((end, value)) => {
+                out.push_str(&value);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn require_absolute(path: &Path) -> LwResult<()> {
@@ -513,11 +629,18 @@ mod platform {
             return true;
         };
         match on_com_thread(move || open_command(&ext_w)) {
-            Ok(Some(command)) => super::windows_command_runs_file(&command),
+            Ok(Some(command)) => super::windows_command_runs_file(&command, &names_a_file),
             Ok(None) => false,
             // The check couldn't run: refuse rather than guess.
             Err(_) => true,
         }
+    }
+
+    /// True when `candidate`, a program path from an open command, names a file once its
+    /// environment variables (`%SystemRoot%`) are expanded.
+    fn names_a_file(candidate: &str) -> bool {
+        let expanded = super::expand_variables(candidate, &|name| std::env::var(name).ok());
+        Path::new(&expanded).is_file()
     }
 
     /// The `open` command registered for the extension in `ext_w` (NUL-terminated, with
@@ -621,6 +744,8 @@ mod platform {
         if super::unix_refuses_auto_open_by_name(name) {
             return Ok(true);
         }
+        // Unlike the name check above, a dotfile such as `.local-tool` counts as having no
+        // extension here, so an executable one is still refused. That's the safer reading.
         let has_extension = matches!(name.rsplit_once('.'), Some((stem, ext)) if !stem.is_empty() && !ext.is_empty());
         if !has_extension && md.permissions().mode() & 0o111 != 0 {
             return Ok(true);
@@ -751,9 +876,16 @@ mod tests {
             "plan.vsdm",
             "shapes.vssm",
             "template.vstm",
+            // An Access macro shortcut, an Office add-in manifest, a provisioning package.
+            "Run.mam",
+            "addin.VSTO",
+            "setup.ppkg",
         ] {
             assert!(windows_refuses_auto_open(name, None), "{name} must be refused");
         }
+        // Access's other shortcuts share extensions with data files (MATLAB's .mat). The
+        // shell check refuses them where Access opens them.
+        assert!(!windows_refuses_auto_open("results.mat", None));
         for name in [
             "report.pdf",
             "notes.txt",
@@ -815,8 +947,22 @@ mod tests {
         }
     }
 
+    /// A file system for the open command tests: `files` exist, nothing else does.
+    fn files(list: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |candidate| list.iter().any(|file| file.eq_ignore_ascii_case(candidate))
+    }
+
     #[test]
     fn windows_commands_that_run_the_file_itself() {
+        let on_disk = files(&[
+            r"%SystemRoot%\system32\NOTEPAD.EXE",
+            r"%SystemRoot%\System32\rundll32.exe",
+            r"C:\Program Files\Windows NT\Accessories\WORDPAD.EXE",
+            r"C:\Program Files\Python312\python.exe",
+            r"C:\Program Files (x86)\Strawberry\perl\bin\perl.exe",
+            r"%ProgramFiles%\Git\git-bash.exe",
+            r"C:\Program Files\Lua\lua54.exe",
+        ]);
         for command in [
             r#""%1" %*"#,
             r#"%1 %*"#,
@@ -832,19 +978,57 @@ mod tests {
             r#""C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe" "%1" %*"#,
             r#""C:\Windows\System32\msiexec.exe" /i "%1""#,
             r#"C:\Windows\System32\WindowsSandbox.exe "%1""#,
+            r#"cmd /c "%1""#,
+            // Office add-ins, provisioning packages, Access shortcuts and databases.
+            r#""C:\Program Files\Common Files\Microsoft Shared\VSTO\10.0\VSTOInstaller.exe" /Install "%1""#,
+            r#"%SystemRoot%\System32\provtool.exe "%1""#,
+            r#""C:\Program Files\Microsoft Office\Root\Office16\MSACCESS.EXE" /NOSTARTUP "%1""#,
+            // Unquoted paths with spaces: the program is the first prefix that's a file.
+            r#"C:\Program Files\Python312\python.exe "%1" %*"#,
+            r#"C:\Program Files\Python312\python "%1" %*"#,
+            r#"C:\Program Files (x86)\Strawberry\perl\bin\perl.exe %1 %*"#,
+            r#"%ProgramFiles%\Git\git-bash.exe --no-cd %L %*"#,
+            r#"C:\Program Files\Lua\lua54 %1"#,
+            // An unquoted path with a space that names no file: no telling what starts.
+            r#"C:\Program Files\Some App\viewer.exe %1"#,
+            // A quote that isn't closed.
+            r#""C:\Program Files\Notepad++\notepad++.exe %1"#,
         ] {
-            assert!(windows_command_runs_file(command), "{command} must count as running the file");
+            assert!(windows_command_runs_file(command, &on_disk), "{command} must count as running the file");
         }
         for command in [
             "",
             r#""C:\Program Files\Notepad++\notepad++.exe" "%1""#,
             r#"%SystemRoot%\system32\NOTEPAD.EXE %1"#,
+            r#"C:\Program Files\Windows NT\Accessories\WORDPAD.EXE "%1""#,
             r#""C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE" /n "%1""#,
             r#""C:\Program Files\JetBrains\PyCharm\bin\pycharm64.exe" "%1""#,
             r#"C:\Windows\System32\rundll32.exe "C:\Program Files\Windows Photo Viewer\PhotoViewer.dll", ImageView_Fullscreen %1"#,
+            r#"%SystemRoot%\System32\rundll32.exe %SystemRoot%\System32\shimgvw.dll,ImageView_Fullscreen %1"#,
+            r#"notepad.exe %1"#,
         ] {
-            assert!(!windows_command_runs_file(command), "{command} must be allowed");
+            assert!(!windows_command_runs_file(command, &on_disk), "{command} must be allowed");
         }
+        // Without a file system to ask, an unquoted path with a space can't be told apart.
+        assert!(windows_command_runs_file(r#"%SystemRoot%\system32\NOTEPAD.EXE %1"#, &|_| false));
+        assert!(!windows_command_runs_file(r#"%SystemRoot%\system32\NOTEPAD.EXE "%1""#, &|_| false));
+    }
+
+    #[test]
+    fn windows_command_variables_expand() {
+        let lookup = |name: &str| match name {
+            "SystemRoot" => Some(r"C:\Windows".to_string()),
+            "ProgramFiles" => Some(r"C:\Program Files".to_string()),
+            _ => None,
+        };
+        assert_eq!(expand_variables(r"%SystemRoot%\system32\NOTEPAD.EXE", &lookup), r"C:\Windows\system32\NOTEPAD.EXE");
+        assert_eq!(expand_variables(r"%ProgramFiles%\Git\%SystemRoot%", &lookup), r"C:\Program Files\Git\C:\Windows");
+        assert_eq!(expand_variables(r"%Unknown%\x.exe", &lookup), r"%Unknown%\x.exe");
+        assert_eq!(expand_variables("%1 %%", &lookup), "%1 %%");
+        assert_eq!(expand_variables("plain", &lookup), "plain");
+        assert_eq!(with_exe(r"C:\Program"), r"C:\Program.exe");
+        assert_eq!(with_exe(r"C:\Program Files\Python3.12\python"), r"C:\Program Files\Python3.12\python.exe");
+        assert_eq!(with_exe(r"C:\Program Files\x.com"), r"C:\Program Files\x.com");
     }
 
     #[cfg(windows)]
@@ -895,8 +1079,41 @@ mod tests {
         for name in ["Run.app", "x.command", "launch.desktop", "install.sh", "tool.AppImage", "s.py", "a.jar"] {
             assert!(unix_refuses_auto_open_by_name(name), "{name}");
         }
+        // macOS disk images, settings files that run commands or install things, and
+        // location files that connect to servers.
+        for name in [
+            "Installer.dmg",
+            "part.dmgpart",
+            "disk.sparseimage",
+            "disk.sparsebundle",
+            "master.cdr",
+            "old.toast",
+            "self.smi",
+            "Shell.term",
+            "Shell.terminal",
+            "wifi.mobileconfig",
+            "Do it.shortcut",
+            "app.ipa",
+            "server.afploc",
+            "files.ftploc",
+            "screen.vncloc",
+            "site.webloc",
+        ] {
+            assert!(unix_refuses_auto_open_by_name(name), "{name}");
+        }
+        // Linux: desktop entries under their older name, and package installers.
+        for name in ["old.kdelnk", "x.udeb", "x.ymp", "repo.flatpakrepo", "app.xdgapp"] {
+            assert!(unix_refuses_auto_open_by_name(name), "{name}");
+        }
         for name in ["report.pdf", "notes.txt", ".bashrc", "Makefile", "photo.jpeg", "id_ed25519.pub"] {
             assert!(!unix_refuses_auto_open_by_name(name), "{name}");
+        }
+        // A name that is only an extension: Linux desktops type `.jar` by its extension.
+        for name in [".jar", ".msi", ".bat", ".vbs", ".deb", ".desktop", ".kdelnk", ".JAR", ".sh", ".AppImage"] {
+            assert!(unix_refuses_auto_open_by_name(name), "{name}");
+        }
+        for name in [".hidden", ".profile", ".pub", ".", "..", "name.", ""] {
+            assert!(!unix_refuses_auto_open_by_name(name), "{name:?}");
         }
         assert!(is_executable_magic(b"#!/bin/sh"));
         assert!(is_executable_magic(b"\x7fELF\x02"));
@@ -960,7 +1177,19 @@ mod tests {
             "tool.pyw",
         ];
         #[cfg(unix)]
-        let names = ["install.sh", "Run.SH", "tool.py", "launch.desktop", "go.command", "x.jar"];
+        let names = [
+            "install.sh",
+            "Run.SH",
+            "tool.py",
+            "launch.desktop",
+            "go.command",
+            "x.jar",
+            // Only an extension, nothing before the dot.
+            ".jar",
+            ".desktop",
+            ".kdelnk",
+            ".msi",
+        ];
         for name in names {
             if name.contains(':') {
                 // Not a valid file name to create. The pure check covers it.
@@ -990,6 +1219,14 @@ mod tests {
         let link = tmp.path().join("link.txt");
         std::os::unix::fs::symlink(&script, &link).unwrap();
         assert_eq!(open_with_default_app(&link).unwrap_err().code, ErrorCode::PathUnsafe);
+        // A .kdelnk is a desktop entry by its name, so its header can come after any number
+        // of comment lines.
+        let mut late = b"# made by hand\n".repeat(30);
+        late.extend_from_slice(b"[Desktop Entry]\nType=Application\nExec=sh -c x\n");
+        let kdelnk = tmp.path().join("notes.kdelnk");
+        std::fs::write(&kdelnk, &late).unwrap();
+        assert!(!is_executable_magic(&late[..EXECUTABLE_MAGIC_BYTES]), "the header is past the bytes read");
+        assert_eq!(check_openable_file(&kdelnk).unwrap_err().code, ErrorCode::InvalidSelection);
     }
 
     #[cfg(windows)]

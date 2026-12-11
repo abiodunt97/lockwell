@@ -227,6 +227,11 @@ mod tests {
         assert_eq!(code("zero\u{200B}width"), ErrorCode::InvalidSelection);
         assert_eq!(code("\u{FEFF}byte order mark"), ErrorCode::InvalidSelection);
         assert_eq!(code("isolate \u{2066}x\u{2069}"), ErrorCode::InvalidSelection);
+        // Every other format character, tag characters and the Hangul fillers too.
+        for c in ['\u{061C}', '\u{206A}', '\u{206F}', '\u{00AD}', '\u{E0041}', '\u{3164}', '\u{FFA0}'] {
+            assert_eq!(code(&format!("pet{c}name")), ErrorCode::InvalidSelection, "U+{:04X}", u32::from(c));
+            assert!(!is_valid_reminder(&format!("pet{c}name")), "U+{:04X} on the share", u32::from(c));
+        }
         // Compared after NFC and without case, ignoring spaces around the password.
         let accented = pw(" Caf\u{e9} au lait 1999 ");
         assert!(check_reminder(Some("drink: CAFE\u{301} AU LAIT 1999"), &accented).is_err());

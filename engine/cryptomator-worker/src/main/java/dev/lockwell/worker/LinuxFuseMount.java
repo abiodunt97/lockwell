@@ -45,8 +45,9 @@ final class LinuxFuseMount extends LockwellFuseMount {
         Path library = libFuse3().orElseThrow(() -> new MountFailedException("libfuse 3 isn't installed"));
         FuseBuilder builder = Fuse.builder();
         builder.setLibraryPath(library.toString());
+        FileNameTranscoder names = FileNameTranscoder.transcoder();
         FuseNioAdapter adapter = new LinuxFuseAdapter(
-                ReadWriteAdapter.create(builder.errno(), root, MAX_FILENAME_LENGTH, FileNameTranscoder.transcoder(), true));
+                ReadWriteAdapter.create(builder.errno(), root, MAX_FILENAME_LENGTH, names, true), root, names, readOnly);
         Fuse fuse = builder.build(adapter);
         Set<String> args = splitFlags(flags);
         if (readOnly) {

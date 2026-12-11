@@ -194,6 +194,8 @@ fn lstat_reports_files_and_directories() {
     assert_eq!(lstat(&t.path().join("missing")).unwrap_err().kind(), ErrorKind::NotFound);
     // The modification time matches std's view of the same file.
     assert_eq!(info.modified, fs::symlink_metadata(&f).unwrap().modified().ok());
+    // A temp folder is on a disk that keeps file IDs.
+    assert!(fsx::file_ids_kept(t.path()));
 }
 
 #[test]

@@ -108,11 +108,13 @@ impl ErrorCode {
         }
     }
 
-    /// Short action shown to the user. Never mentions secrets.
+    /// Short action shown to the user, in the desktop app and on the command line. Never
+    /// mentions secrets. It names only what exists: the app's Recovery page and the real
+    /// commands, never a feature that's only planned.
     pub const fn user_action(self) -> &'static str {
         match self {
             ErrorCode::InvalidSelection => {
-                "Pick a regular folder or file that isn't a drive root, a system folder or already protected."
+                "Check what you picked. Lockwell protects regular folders and files that aren't a drive root, a system folder or already protected."
             }
             ErrorCode::UnsupportedFs => {
                 "This storage location doesn't support the operations Lockwell needs. Use a local drive or a supported SMB share."
@@ -132,17 +134,15 @@ impl ErrorCode {
             }
             ErrorCode::InvalidDescriptor => "This protected item's launcher file is damaged or not a Lockwell file.",
             ErrorCode::PayloadMissing => {
-                "The encrypted data for this item wasn't found next to it. Use Locate backing data or restore it from a backup."
+                "The encrypted data for this item wasn't found in the .lockwell-data folder next to its launcher. Put the launcher back next to that folder, or restore both from a backup."
             }
             ErrorCode::VaultIdMismatch => {
-                "The encrypted data doesn't belong to this launcher. Use Locate backing data to pick the right one."
+                "The encrypted data next to this launcher belongs to another item. Open the item from its own launcher, or restore the launcher and its .lockwell-data folder together from a backup."
             }
             ErrorCode::UnsupportedFormat => "This item was made by a newer or unknown version. Update Lockwell.",
-            ErrorCode::DependencyMissing => {
-                "A required component isn't installed. Open Lockwell settings to install or repair it."
-            }
+            ErrorCode::DependencyMissing => DEPENDENCY_MISSING_ACTION,
             ErrorCode::AuthFailedOrKeyMetadataInvalid => {
-                "The password is wrong or the item's key file is damaged. Try again or use your recovery key."
+                "The password is wrong or the item's key file is damaged. Try again. If the password is right, restore the item's .lockwell-data folder from a backup."
             }
             ErrorCode::ItemBusy => "This item is in use or being changed on this or another device. Try again later.",
             ErrorCode::SourceChanged => {
@@ -151,16 +151,16 @@ impl ErrorCode {
             ErrorCode::VerificationFailed => {
                 "The encrypted copy didn't match the original. Nothing was deleted. Try again."
             }
-            ErrorCode::MountFailed => "The unlocked view couldn't be opened. Check Lockwell settings and try again.",
+            ErrorCode::MountFailed => MOUNT_FAILED_ACTION,
             ErrorCode::OpenHandles => "Close the files and programs using this item, then lock it again.",
             ErrorCode::WriteOutcomeUnknown => {
-                "Lockwell can't confirm that the last changes were saved. Reconnect the storage and run recovery."
+                "Lockwell can't confirm that the last changes were saved. Reconnect the storage, check the files you changed last and try again. If the operation is listed under Recovery in the Lockwell app or by lockwell pending, finish it there or with lockwell recover."
             }
             ErrorCode::PlaintextCleanupIncomplete => {
-                "The encrypted copy is safe, but some original files are still there. Run recovery to finish the cleanup."
+                "The encrypted copy is safe, but some original files are still there. Finish the cleanup under Recovery in the Lockwell app, or with lockwell pending and lockwell recover."
             }
             ErrorCode::RecoveryRequired => {
-                "This item needs recovery before it can be used. Open Lockwell to run the guided recovery."
+                "This item needs recovery before it can be used. The details say which kind. Finish an interrupted operation under Recovery in the Lockwell app, or with lockwell pending and lockwell recover. Clear a claim left behind with lockwell recover-claim and the item's launcher."
             }
             ErrorCode::Cancelled => "The operation was cancelled.",
             ErrorCode::Internal => "Something unexpected went wrong. No data was deleted. Please report this issue.",
@@ -194,26 +194,114 @@ impl ErrorCode {
     }
 }
 
+/// [`ErrorCode::DependencyMissing`]'s action. A missing driver for showing unlocked files is
+/// the usual cause, so it's named, with where to get it. Only the Mac's desktop app can set one
+/// up itself.
+#[cfg(windows)]
+const DEPENDENCY_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, install WinFsp from https://winfsp.dev/rel/. If it's installed, reinstall Lockwell.";
+#[cfg(target_os = "macos")]
+const DEPENDENCY_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, Lockwell needs macFUSE: unlock the item in the Lockwell app, which offers to set it up. If it's set up, reinstall Lockwell.";
+#[cfg(not(any(windows, target_os = "macos")))]
+const DEPENDENCY_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, install FUSE 3 (the fuse3 package of your distribution). If it's installed, reinstall Lockwell.";
+
+/// [`ErrorCode::MountFailed`]'s action: the driver that shows unlocked files, not Lockwell's
+/// settings, is what can be checked.
+#[cfg(windows)]
+const MOUNT_FAILED_ACTION: &str = "The unlocked view couldn't be opened. Try again. If it keeps failing, reinstall WinFsp from https://winfsp.dev/rel/.";
+#[cfg(target_os = "macos")]
+const MOUNT_FAILED_ACTION: &str = "The unlocked view couldn't be opened. Try again. If it keeps failing, check that macFUSE is turned on in System Settings, General, Login Items & Extensions.";
+#[cfg(not(any(windows, target_os = "macos")))]
+const MOUNT_FAILED_ACTION: &str = "The unlocked view couldn't be opened. Try again. If it keeps failing, check that FUSE 3 (the fuse3 package) is installed and that your account can use /dev/fuse.";
+
+/// The details of a `DEPENDENCY_MISSING` error when this computer has no driver that can
+/// show unlocked files: which one Lockwell needs here and where to get it.
+#[cfg(windows)]
+pub const MOUNT_PROVIDER_NEEDED: &str =
+    "Lockwell needs WinFsp to show unlocked files. Install it from https://winfsp.dev/rel/, then try again";
+#[cfg(target_os = "macos")]
+pub const MOUNT_PROVIDER_NEEDED: &str =
+    "Lockwell needs macFUSE to show unlocked files. Unlock the item in the Lockwell app, which offers to set it up";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const MOUNT_PROVIDER_NEEDED: &str = "Lockwell needs FUSE 3 to show unlocked files. Install the fuse3 package of your \
+     distribution (for example sudo apt install fuse3 or sudo dnf install fuse3), then try again";
+
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// A Lockwell error: a code plus a short, non-secret diagnostic message.
+/// The longest [`InnerPath`] kept, in characters. Longer ones are cut and end in `...`.
+pub const MAX_INNER_PATH_CHARS: usize = 1024;
+
+/// A path inside a protected item that an error is about, such as the file whose name
+/// can't be restored. It may hold decrypted names, so it's only ever shown to the user:
+/// its `Debug` form hides it, it has no `Display`, and [`LwError`] never serializes it, so
+/// it can't reach a log, a journal or an error message by accident. Control characters are
+/// replaced by U+FFFD, so it can't move a terminal's cursor.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InnerPath(String);
+
+impl InnerPath {
+    pub fn new(path: &str) -> Self {
+        let mut kept = String::new();
+        for (count, ch) in path.chars().enumerate() {
+            if count == MAX_INNER_PATH_CHARS {
+                kept.push_str("...");
+                break;
+            }
+            kept.push(if ch.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                ch
+            });
+        }
+        Self(kept)
+    }
+
+    /// The path, for showing to the user only.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for InnerPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InnerPath(<hidden>)")
+    }
+}
+
+/// A Lockwell error: a code plus a short, non-secret diagnostic message, and sometimes the
+/// path inside the item it's about.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{code}: {message}")]
 pub struct LwError {
     pub code: ErrorCode,
     /// Non-secret diagnostic detail. May include outer paths. Never passwords, keys or inner names.
     pub message: String,
+    /// The path inside the item the error is about, when the engine named it (a name that
+    /// can't be restored, for example). Shown to the user, never logged, never serialized.
+    #[serde(skip)]
+    entry: Option<InnerPath>,
 }
 
 pub type LwResult<T> = Result<T, LwError>;
 
 impl LwError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), entry: None }
+    }
+
+    /// The same error, about `entry`, a path inside the item.
+    pub fn with_entry(mut self, entry: InnerPath) -> Self {
+        self.entry = Some(entry);
+        self
+    }
+
+    /// The path inside the item this error is about, if the engine named one.
+    pub fn entry(&self) -> Option<&InnerPath> {
+        self.entry.as_ref()
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -288,6 +376,56 @@ fn describe_io(err: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inner_path_is_shown_but_never_logged_or_serialized() {
+        let error = LwError::new(ErrorCode::PathUnsafe, "a name isn't portable")
+            .with_entry(InnerPath::new("Minutes/Meeting 12:08.txt"));
+        assert_eq!(error.entry().map(InnerPath::as_str), Some("Minutes/Meeting 12:08.txt"));
+        for shown in [format!("{error}"), format!("{error:?}"), serde_json::to_string(&error).unwrap()] {
+            assert!(!shown.contains("Meeting"), "{shown}");
+        }
+        let back: LwError = serde_json::from_str(&serde_json::to_string(&error).unwrap()).unwrap();
+        assert!(back.entry().is_none());
+        assert_eq!(InnerPath::new("a\u{1b}[2Jb\nc").as_str(), "a\u{fffd}[2Jb\u{fffd}c");
+        let long = InnerPath::new(&"x".repeat(MAX_INNER_PATH_CHARS + 10));
+        assert_eq!(long.as_str().chars().count(), MAX_INNER_PATH_CHARS + 3);
+        assert!(long.as_str().ends_with("..."));
+    }
+
+    /// Audit 2026-12-09: no action names a feature that doesn't exist, and every one that
+    /// sends the user to recovery names the real commands.
+    #[test]
+    fn user_actions_name_only_what_exists() {
+        for code in ErrorCode::ALL {
+            let text = code.user_action();
+            for planned in ["Locate backing data", "recovery key", "Open Lockwell settings", "Check Lockwell settings"]
+            {
+                assert!(!text.contains(planned), "{code} names {planned}: {text}");
+            }
+        }
+        for code in [ErrorCode::WriteOutcomeUnknown, ErrorCode::PlaintextCleanupIncomplete, ErrorCode::RecoveryRequired]
+        {
+            let text = code.user_action();
+            assert!(text.contains("lockwell pending") && text.contains("lockwell recover"), "{code}: {text}");
+        }
+        assert!(ErrorCode::RecoveryRequired.user_action().contains("lockwell recover-claim"));
+        let driver = if cfg!(windows) {
+            "WinFsp"
+        } else if cfg!(target_os = "macos") {
+            "macFUSE"
+        } else {
+            "fuse3"
+        };
+        for text in
+            [ErrorCode::DependencyMissing.user_action(), ErrorCode::MountFailed.user_action(), MOUNT_PROVIDER_NEEDED]
+        {
+            assert!(text.contains(driver), "{text}");
+        }
+        if cfg!(windows) {
+            assert!(MOUNT_PROVIDER_NEEDED.contains("https://winfsp.dev/rel/"));
+        }
+    }
 
     #[test]
     fn codes_serialize_as_plan_names() {

@@ -1,11 +1,14 @@
 //! Change password by rewrapping the masterkey (plan section 6.6).
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lockwell_core::secret::{validate_existing_password, validate_new_password};
 use lockwell_core::{
-    CancelToken, ErrorCode, ItemState, LwError, LwResult, OperationId, OperationKind, Progress, ProgressPhase,
-    ProgressSink, Secret,
+    CancelToken, EngineVaultId, ErrorCode, ItemState, LwError, LwResult, OperationId, OperationKind, PackageLayout,
+    Progress, ProgressPhase, ProgressSink, Secret,
 };
+use lockwell_descriptor::ResolvedPackage;
+use lockwell_engine_api::{KeyFileState, RewrapStatus, VaultEngine};
+use lockwell_storage::fsx;
 
 use crate::context::OpContext;
 use crate::journal::{JournalRecord, ReminderChange};
@@ -13,6 +16,7 @@ use crate::maintenance;
 use crate::protect::authenticate;
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
 use crate::reminder::{check_reminder_for_change, journaled_reminder, write_reminder};
+use crate::selection::{check_directory_chain, exists};
 use crate::session::resolve_item;
 use crate::tx::Tx;
 
@@ -130,9 +134,13 @@ pub fn check_request(request: &ChangePasswordRequest) -> LwResult<()> {
     Ok(())
 }
 
-/// Reconcile an interrupted password change. Before commit: abort (remove the staged key
-/// file). After commit: needs the passwords to finish or to tell which one the live key
-/// file accepts. Never deletes the `lockwell-old-` backup unless the live file is verified.
+/// Reconcile an interrupted password change. Whether the commit happened is decided from
+/// this change's own key files ([`commit_happened`]), never from which password opens the
+/// item. Not committed: abort (remove the staged key file), with the password entered as the
+/// current or the new one. Committed: finish, with both passwords in either order. A live key
+/// file a replace that isn't crash-safe left missing is put back from the right one first.
+/// Never deletes the `lockwell-old-` backup unless the live file is verified, and never the
+/// only working key file.
 pub(crate) fn recover(
     ctx: &OpContext,
     record: JournalRecord,
@@ -144,9 +152,11 @@ pub(crate) fn recover(
     resume(ctx, record.operation_id, password, None, decision, progress, cancel)
 }
 
+/// Where a password change stopped, for the pending list: which item, in words a user knows.
+/// The phase is reported on its own.
 pub(crate) fn describe(record: &JournalRecord) -> (String, bool) {
     (
-        format!("Password change stopped at phase {}", record.phase),
+        crate::recovery::interrupted(record),
         !matches!(record.phase.as_str(), "validated" | "claimed" | "complete" | "aborted"),
     )
 }
@@ -180,7 +190,7 @@ fn resume(
     if record.kind != OperationKind::ChangePassword {
         return Err(LwError::new(ErrorCode::InvalidSelection, "the pending operation is not a password change"));
     }
-    let item = maintenance::resolve_record(&record)?;
+    let item = resolve_change(&record)?;
     let held = maintenance::check_claim(&item, &record)?;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     cancel.check()?;
@@ -188,55 +198,76 @@ fn resume(
     let changed = match tx.record().phase.as_str() {
         "complete" => true,
         "aborted" | "validated" | "claimed" => false,
-        "staging" | "staged" | "committing" | "committed" => {
-            let ambiguous = matches!(tx.record().phase.as_str(), "committing" | "committed");
+        "staging" | "staged" | "committing" | "committed" | "aborting" => {
             let vault = &item.layout.vault_dir;
             let id = item.descriptor.engine_vault_id;
             let old =
                 old.ok_or_else(|| maintenance::recovery("enter the current password to recover the password change"))?;
             let mut engine = ctx.engines.spawn()?;
             report(progress, 0);
-            let mut changed = false;
-            if ambiguous {
+            // Whether the commit happened is read from this change's own key files, never from
+            // which password opens the item: the 2 passwords may have been entered the other
+            // way round, and the vault opens with whichever one its live key file has.
+            let status = engine.rewrap_status(vault, op)?;
+            let committed = match commit_happened(&status, tx.record().phase.as_str())? {
+                Some(committed) => committed,
+                // Only a person removing key files by hand leads here: the passwords as they
+                // were entered decide, as before.
+                None => new.is_some_and(|new| opens(engine.as_mut(), vault, new, id).unwrap_or(false)),
+            };
+            let changed = if committed {
+                if decision == RecoveryDecision::RollBack {
+                    return Err(maintenance::recovery("the new password is already active"));
+                }
                 let new = new.ok_or_else(|| {
                     maintenance::recovery(
-                        "both the current and replacement passwords are required after the commit started",
+                        "the change reached the item's key file, so both the current and the new password are \
+                         required (lockwell recover-password-change)",
                     )
                 })?;
-                match authenticate(engine.as_mut(), vault, new, id) {
-                    Ok(handle) => {
-                        engine.close(handle)?;
-                        if decision == RecoveryDecision::RollBack {
-                            return Err(maintenance::recovery("the new password is already active"));
-                        }
-                        require_old_rejected(engine.rewrap_finish(vault, op, new, old)?)?;
-                        changed = true;
-                    }
-                    Err(error) if error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid => {}
-                    Err(error) => return Err(error),
+                // From here a finish that stopped half-way is never taken for a change that
+                // didn't happen, whatever key files it had removed.
+                if tx.record().phase != "committed" {
+                    tx.phase("committed")?;
                 }
-            }
-            if !changed {
+                // The live key file accepts the new password. If it accepts the one entered as
+                // the current one, the 2 were entered the other way round. With no live key
+                // file, the finish puts the committed one in place first.
+                swapped = match engine.rewrap_finish(vault, op, new, old) {
+                    Ok(rejected) => {
+                        require_old_rejected(rejected)?;
+                        false
+                    }
+                    Err(error) if error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid => {
+                        require_old_rejected(engine.rewrap_finish(vault, op, old, new)?)?;
+                        true
+                    }
+                    Err(error) => return Err(error),
+                };
+                let handle = authenticate(engine.as_mut(), vault, if swapped { old } else { new }, id)?;
+                engine.close(handle)?;
+                true
+            } else {
                 if decision == RecoveryDecision::RollForward {
                     return Err(maintenance::recovery("the new password has not been committed"));
                 }
-                let handle = authenticate(engine.as_mut(), vault, old, id)?;
-                engine.close(handle)?;
-                match engine.rewrap_abort(vault, op) {
-                    Ok(()) => {}
-                    // The commit happened, yet the live key file opens with the password given
-                    // as the current one: the 2 passwords were entered the other way round.
-                    // Finishing with them swapped checks that the live file accepts the one it
-                    // opened with and rejects the other, then tidies up as a normal finish does.
-                    Err(error) if error.code == ErrorCode::RecoveryRequired && ambiguous && new.is_some() => {
-                        let new = new.ok_or(error)?;
-                        require_old_rejected(engine.rewrap_finish(vault, op, old, new)?)?;
-                        changed = true;
-                        swapped = true;
-                    }
-                    Err(error) => return Err(error),
+                // Which password opens the item, checked before anything changes. With no live
+                // key file, the abort puts the backup (the key file from before the change)
+                // back first.
+                if status.live {
+                    swapped = current_is_swapped(engine.as_mut(), vault, id, old, new)?;
                 }
-            }
+                // So an abort that stopped after removing the key files is never mistaken for
+                // a finish that did.
+                if tx.record().phase != "aborting" {
+                    tx.phase("aborting")?;
+                }
+                engine.rewrap_abort(vault, op)?;
+                if !status.live {
+                    swapped = current_is_swapped(engine.as_mut(), vault, id, old, new)?;
+                }
+                false
+            };
             engine.shutdown()?;
             report(progress, 1);
             changed
@@ -255,19 +286,136 @@ fn resume(
         tx.phase(if changed { "complete" } else { "aborted" })?;
     }
     maintenance::finish(ctx, &item, tx.record())?;
-    let mut message = if swapped {
-        "The password change had finished. The password you entered as the current one is the new password, and it \
-         opens the item now"
-    } else if changed {
-        "The new password is active"
-    } else {
-        "The original password is still active"
+    let mut message = match (changed, swapped) {
+        (true, true) => {
+            "The password change had finished. The password you entered as the current one is the new password, and \
+             it opens the item now"
+        }
+        (true, false) => "The new password is active",
+        (false, true) => {
+            "The password change didn't happen. The password you entered as the new one is still the item's \
+             password, and it opens the item. Change the password again"
+        }
+        (false, false) => "The original password is still active",
     }
     .to_string();
     if let Some(code) = reminder_failed {
         message.push_str(&format!(", but its reminder couldn't be saved ({code}). {SET_REMINDER_AGAIN}"));
     }
     Ok(RecoveryOutcome { operation_id: op, state: ItemState::Locked, message })
+}
+
+/// Whether the commit of a password change happened, from its own key files
+/// ([`RewrapStatus`]) and, only where they can't tell, its journal phase:
+///
+/// * No live key file (a replace that isn't crash-safe stopped half-way): a backup means the
+///   replace never finished, so it didn't. Only a staged file left means it did: that file
+///   becomes the live one. Neither: `RECOVERY_REQUIRED`.
+/// * A staged file with the live file's bytes: it did (the replace left the name behind).
+/// * A staged file that differs: it didn't, unless a backup differs too, which no step of a
+///   change leaves (`RECOVERY_REQUIRED`, nothing changes).
+/// * A backup that differs from the live file: it did. One equal to it: it didn't.
+/// * Neither file: a finish removed them (phase `committed`, which recovery journals before
+///   it finishes), an abort did (`aborting`, journaled before it aborts), or the commit never
+///   started (`staging`, `staged`). At `committing` only a person removing them by hand leaves
+///   none, and nothing can tell: `None`.
+fn commit_happened(status: &RewrapStatus, phase: &str) -> LwResult<Option<bool>> {
+    use KeyFileState::{Differs, Missing, SameAsLive};
+    let unclear = || {
+        maintenance::recovery(
+            "the password change's key files don't show whether it was committed. Nothing was changed. Follow the \
+             recovery runbook section on interrupted password changes",
+        )
+    };
+    if !status.live {
+        return match (status.backup, status.staged) {
+            (Missing, Missing) => Err(maintenance::recovery(
+                "the item's key file is missing, and this password change left no key file to put in its place",
+            )),
+            (Missing, _) => Ok(Some(true)),
+            _ => Ok(Some(false)),
+        };
+    }
+    Ok(match (status.staged, status.backup) {
+        (SameAsLive, SameAsLive) | (Differs, Differs) => return Err(unclear()),
+        (SameAsLive, _) => Some(true),
+        (Differs, _) => Some(false),
+        (Missing, Differs) => Some(true),
+        (Missing, SameAsLive) => Some(false),
+        (Missing, Missing) => match phase {
+            "committed" => Some(true),
+            "committing" => None,
+            _ => Some(false),
+        },
+    })
+}
+
+/// [`maintenance::resolve_record`] for a password change, which a missing live key file
+/// doesn't stop: a replace that isn't crash-safe can leave none, and recovery puts one of
+/// this change's key files back in its place. Everything else is checked as when an item is
+/// opened.
+fn resolve_change(record: &JournalRecord) -> LwResult<ResolvedPackage> {
+    let error = match maintenance::resolve_record(record) {
+        Err(error) if error.code == ErrorCode::PayloadMissing => error,
+        resolved => return resolved,
+    };
+    let launcher = record.launcher_name.as_deref().ok_or_else(|| maintenance::recovery("journal has no launcher"))?;
+    let classified = lockwell_descriptor::classify(&record.in_parent(launcher)?)?;
+    check_directory_chain(&classified.parent)?;
+    let (launcher, descriptor) = lockwell_descriptor::read_launcher(&classified.path)?;
+    let layout = PackageLayout::new(&launcher.parent, descriptor.package_id);
+    check_directory_chain(&layout.vault_dir)?;
+    fsx::ensure_regular_file(&layout.vault_dir.join(lockwell_engine_api::VAULT_CONFIG_FILE))?;
+    if exists(&layout.vault_dir.join(lockwell_engine_api::MASTERKEY_FILE))? {
+        return Err(error);
+    }
+    if record.package_id != Some(descriptor.package_id)
+        || record.engine_vault_id != Some(descriptor.engine_vault_id)
+        || record.item_kind != Some(descriptor.kind)
+    {
+        return Err(maintenance::recovery("launcher no longer resolves to the package in the journal"));
+    }
+    let coordination_present = exists(&layout.coordination_dir)?;
+    if coordination_present {
+        check_directory_chain(&layout.coordination_dir)?;
+    }
+    Ok(ResolvedPackage { launcher, descriptor, layout, coordination_present })
+}
+
+/// True when `password` opens the vault in `vault` (with the expected vault ID). A wrong
+/// password is `false`. Any other failure is an error.
+fn opens(engine: &mut dyn VaultEngine, vault: &Path, password: &Secret, id: EngineVaultId) -> LwResult<bool> {
+    match authenticate(engine, vault, password, id) {
+        Ok(handle) => {
+            engine.close(handle)?;
+            Ok(true)
+        }
+        Err(error) if error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// For a change that wasn't committed: `false` when the password entered as the current one
+/// opens the item, `true` when only the one entered as the new one does (they were entered
+/// the other way round). Neither: the error for the current one.
+fn current_is_swapped(
+    engine: &mut dyn VaultEngine,
+    vault: &Path,
+    id: EngineVaultId,
+    old: &Secret,
+    new: Option<&Secret>,
+) -> LwResult<bool> {
+    match authenticate(engine, vault, old, id) {
+        Ok(handle) => {
+            engine.close(handle)?;
+            Ok(false)
+        }
+        Err(error) if error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid => match new {
+            Some(new) if opens(engine, vault, new, id)? => Ok(true),
+            _ => Err(error),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 fn require_old_rejected(rejected: bool) -> LwResult<()> {

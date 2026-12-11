@@ -30,6 +30,8 @@ public final class Main {
         Logger log = LoggerFactory.getLogger(Main.class);
         Thread.setDefaultUncaughtExceptionHandler((thread, error) ->
                 log.warn("Uncaught {} in thread {}", error.getClass().getSimpleName(), thread.getName()));
+        // Before the first request: from then on this process holds passwords and keys.
+        Hardening.keepSecretsOutOfDumps(log);
 
         Protocol protocol = new Protocol(stdout);
         if (args.length != 0) {

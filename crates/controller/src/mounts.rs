@@ -16,6 +16,10 @@
 //! A drive or folder that doesn't answer within [`ANSWER_WAIT`] counts as a Lockwell
 //! mount: a worker that stopped answering is exactly what the check is for. The mount
 //! points of this controller's own sessions are skipped, never queried.
+//!
+//! Also what's left at a session's own mount point on macOS and Linux after its volume went
+//! away without Lockwell ([`mount_point_state`]), and making that folder safe
+//! ([`secure_vanished`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +53,87 @@ pub fn lockwell_mounts(skip: &[PathBuf]) -> Vec<PathBuf> {
 /// existing folder that answers within [`ANSWER_WAIT`] is enough.
 pub fn is_lockwell_drive(mount_point: &Path) -> bool {
     platform::is_lockwell_drive(mount_point)
+}
+
+/// What is at a session's mount point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountPointState {
+    /// A volume is on it, or that can't be told (it doesn't answer as a folder would). Always
+    /// on Windows, where a drive letter that went away leaves nothing a program could write to.
+    Mounted,
+    /// The mount point is gone.
+    Gone,
+    /// An ordinary folder on the disk of its parent: the volume went away without Lockwell
+    /// (ejected in the file manager, `diskutil unmount`, `fusermount3 -u`). A program that
+    /// saves by path would write there, unencrypted.
+    Vanished,
+}
+
+/// Looks at a session's mount point ([`MountPointState`]).
+pub type VolumeCheck = Arc<dyn Fn(&Path) -> MountPointState + Send + Sync>;
+
+/// What is at `mount_point`. macOS and Linux: [`MountPointState::Vanished`] when it's a folder
+/// on the same device as its parent, the check the worker makes too. Anything that can't be
+/// read counts as mounted, so a dead or busy volume is never taken for an empty folder.
+pub fn mount_point_state(mount_point: &Path) -> MountPointState {
+    platform::mount_point_state(mount_point)
+}
+
+/// Where the files that programs saved into the folder of a vanished volume are moved:
+/// `<mount point>.unsaved`, next to it in Lockwell's private mount folder.
+pub fn unsaved_folder(mount_point: &Path) -> PathBuf {
+    let mut name = mount_point.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    name.push(".unsaved");
+    mount_point.with_file_name(name)
+}
+
+/// Make the folder of a volume that went away safe: nothing can be made in it any more (no
+/// write permission for anyone), and whatever programs saved there is moved, never deleted, to
+/// [`unsaved_folder`], so the session's folder is empty and the session can end. Returns that
+/// folder and how many entries were moved when there were any. Only call it for
+/// [`MountPointState::Vanished`]: it never touches a mounted volume.
+#[cfg(unix)]
+pub fn secure_vanished(mount_point: &Path) -> std::io::Result<Option<(PathBuf, usize)>> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let closed = std::fs::Permissions::from_mode(0o500);
+    std::fs::set_permissions(mount_point, closed.clone())?;
+    let mut entries = std::fs::read_dir(mount_point)?.peekable();
+    if entries.peek().is_none() {
+        return Ok(None);
+    }
+    let unsaved = unsaved_folder(mount_point);
+    match std::fs::DirBuilder::new().mode(0o700).create(&unsaved) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !std::fs::symlink_metadata(&unsaved)?.is_dir() {
+        return Err(std::io::Error::other("the folder for unsaved files isn't a folder"));
+    }
+    // Moving entries out needs write permission for a moment. Something made in that moment
+    // is moved at the next check.
+    std::fs::set_permissions(mount_point, std::fs::Permissions::from_mode(0o700))?;
+    let mut moved = 0;
+    let result = (|| -> std::io::Result<()> {
+        for entry in entries {
+            let entry = entry?;
+            let mut target = unsaved.join(entry.file_name());
+            let mut n = 1;
+            while std::fs::symlink_metadata(&target).is_ok() {
+                n += 1;
+                let mut name = entry.file_name();
+                name.push(format!(" ({n})"));
+                target = unsaved.join(name);
+            }
+            std::fs::rename(entry.path(), &target)?;
+            moved += 1;
+        }
+        Ok(())
+    })();
+    let restored = std::fs::set_permissions(mount_point, closed);
+    result?;
+    restored?;
+    Ok(Some((unsaved, moved)))
 }
 
 /// `query(arg)` on a thread of its own. `None` when it doesn't answer within
@@ -121,6 +206,11 @@ mod platform {
     /// WinFsp drives are mount manager volumes, or WinFsp devices when they bypass it.
     pub(super) fn could_be_winfsp(device: &str) -> bool {
         device.starts_with(r"\Device\Volume{") || device.to_ascii_lowercase().contains("winfsp")
+    }
+
+    /// A drive letter that went away leaves no folder behind.
+    pub(super) fn mount_point_state(_mount_point: &Path) -> super::MountPointState {
+        super::MountPointState::Mounted
     }
 
     pub(super) fn is_lockwell_volume(label: &str, file_system: &str) -> bool {
@@ -201,6 +291,21 @@ mod platform {
         answered(mount_point.to_path_buf(), is_dir).unwrap_or(false)
     }
 
+    pub(super) fn mount_point_state(mount_point: &std::path::Path) -> super::MountPointState {
+        use std::os::unix::fs::MetadataExt;
+        let here = match std::fs::symlink_metadata(mount_point) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return super::MountPointState::Gone,
+            // A dead FUSE mount, or one that doesn't let this account in.
+            Err(_) => return super::MountPointState::Mounted,
+        };
+        let parent = mount_point.parent().map(std::fs::symlink_metadata);
+        match parent {
+            Some(Ok(parent)) if here.is_dir() && here.dev() == parent.dev() => super::MountPointState::Vanished,
+            _ => super::MountPointState::Mounted,
+        }
+    }
+
     pub(super) fn scan(skip: &[PathBuf]) -> Vec<PathBuf> {
         let Ok(dirs) = AppDirs::resolve() else { return Vec::new() };
         // No mount root: nothing was ever mounted from this home.
@@ -209,6 +314,11 @@ mod platform {
         for entry in entries.flatten() {
             let path = entry.path();
             if skip.contains(&path) {
+                continue;
+            }
+            // Only a session's folder is ever mounted on. Files moved out of the folder of a
+            // volume that went away (`<session>.unsaved`) are the user's, not a mount.
+            if !entry.file_name().to_str().is_some_and(|name| lockwell_core::SessionId::parse(name).is_ok()) {
                 continue;
             }
             match answered((path.clone(), dirs.mount_root.clone()), in_use) {

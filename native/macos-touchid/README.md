@@ -33,5 +33,10 @@ swiftc native/macos-touchid/TouchIdSeal.swift native/macos-touchid/tests/main.sw
 
 The desktop side is `apps/desktop/src-tauri/src/touch_id.rs` (storage and the helper) and the
 `TouchIdFollowUp` in `desktop.rs` (seal after an opted-in unlock, reseal after a password
-change, forget after remove protection or when the setting is turned off). The Touch ID prompt
-itself can only be tested by hand.
+change, forget after remove protection, when the setting is turned off, or when a complete
+list of known items no longer has the item). The desktop app keeps the sealed record with the
+SHA-256 of the item's key file, and forgets a seal whose key file changed (a password changed
+elsewhere) before it starts the helper. It writes the `seal` request and reads the `open`
+answer in buffers made in advance and wiped after use, so the exchange leaves no unwiped copy
+of the password in the app. The helper is a separate process that ends right after each
+request. The Touch ID prompt itself can only be tested by hand.

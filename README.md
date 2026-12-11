@@ -43,12 +43,12 @@ under **Show more options**. You can also open the Lockwell app and click **Lock
 3. Close any apps that use the folder, then tick the box to confirm.
 4. Click **Lock folder**.
 
-<img src="docs/images/lock-folder.png" width="420" alt="The Lock Finance window. It shows the folder's size, 2 password boxes, a choice to keep or delete the original folder, a confirmation box and a Lock folder button.">
+<img src="docs/images/lock-folder.png" width="420" alt="The Lock Finance window. It shows the folder's size and the space it needs, 2 password boxes with the rule of at least 12 characters, an optional password reminder, a choice to keep or delete the original folder, a confirmation box and a Lock folder button.">
 
 Lockwell copies and encrypts every file, then checks the copy. A big folder can take a
 while.
 
-<img src="docs/images/locking-progress.png" width="420" alt="The Locking folder window, encrypting 31 of 48 files, with a progress bar and a Cancel operation button.">
+<img src="docs/images/locking-progress.png" width="420" alt="The Locking folder window, encrypting 31 of 48 files, with a progress bar and a Cancel button.">
 
 When it's done, your folder is replaced by 2 things:
 
@@ -99,15 +99,19 @@ file's drive instead.
 ### The Lockwell app
 
 Open the Lockwell app (`lockwell-desktop.exe`) to see all your locked items in 1 place.
-From here you can open them, lock them, change a password or remove protection.
+From here you can unlock them, lock them, change a password, see a password reminder or
+remove protection. Each item says whether it's locked, unlocked, open on another device or
+waiting for recovery.
 
-<img src="docs/images/protected-items.png" width="720" alt="The Lockwell app's Protected items page. It lists Finance, Passport.pdf and Tax returns, each with Open, Lock now, Change password and Remove protection buttons.">
+<img src="docs/images/protected-items.png" width="720" alt="The Lockwell app's Protected items page. It lists Finance, which is unlocked, and Passport.pdf and Tax returns, which are locked. Each has buttons to unlock or show it, lock it now, change its password, see its password reminder and remove protection.">
 
-**Settings** lets you choose how long Lockwell waits before it locks items by itself, and
-whether it keeps or deletes the original when you lock something. It also shows whether
-Lockwell found everything it needs to run.
+**Settings** lets you choose how many minutes Lockwell waits before it locks an unused item
+by itself, whether it locks items after your computer sleeps, how items in a sync folder
+(OneDrive, Dropbox and others) unlock, and whether it keeps or deletes the original when you
+lock something. Under **What Lockwell uses** it shows whether Lockwell found everything it
+needs to run.
 
-<img src="docs/images/settings.png" width="720" alt="The Settings page with the idle timeout, the keep-the-original option, and a list showing that the worker, Java and WinFsp were found.">
+<img src="docs/images/settings.png" width="720" alt="The Settings page with the minutes before unused items lock, Lock items after my computer sleeps, how items in sync folders unlock, the keep-the-original option, and What Lockwell uses, showing that the encryption engine, the Java runtime and drive support (WinFsp) were found.">
 
 The **Recovery** page lists any task that was cut off, for example by a crash, and helps
 you finish it or undo it safely.
@@ -156,6 +160,10 @@ Lockwell doesn't have an installer yet. For now, [build it from source](#build-f
 and then set it up by hand with the steps below. These steps are for Windows 11 (64-bit).
 For a Mac or Linux, see [Install on macOS](#install-on-macos) or
 [Install on Linux](#install-on-linux).
+
+Run Lockwell from a standard Windows account. With User Account Control turned off, or as
+the built-in Administrator account, every program has full rights, and Lockwell refuses to
+start.
 
 ### 1. Install WinFsp
 
@@ -314,28 +322,36 @@ work, but haven't been tried.
    ~/.local/opt/lockwell/lockwell register-shell
    ```
 
-   This lets you double-click locked items to open them, adds Lockwell to your apps, and
-   adds **Lock with Lockwell** to the Files app's right-click menu, under **Scripts**. It only
-   changes settings for your own account. `lockwell unregister-shell` takes it away again.
+   This lets you double-click locked items to open them and adds Lockwell to your apps. In
+   Files (Nautilus) it adds **Lock with Lockwell…**, **Unlock with Lockwell** and **Lock now
+   with Lockwell** to the right-click menu, under **Scripts**. In Dolphin and Nemo it adds
+   **Lock folder…** and **Lock file…** to the right-click menu, and **Unlock**, **Lock now**,
+   **Change password…** and **Remove protection…** for a locked item. It only changes
+   settings for your own account. `lockwell unregister-shell` removes them again and takes
+   Lockwell out of your default apps.
 5. Check that it works with `~/.local/opt/lockwell/lockwell doctor`. It should list
    **FUSE** as a mount provider.
 
 Your unlocked files appear in a folder inside `$XDG_RUNTIME_DIR/lockwell`, which the Files
-app opens for you. Only your own account can open it, not even root. Lockwell keeps its
-list of items, its settings and its logs in `~/.local/state/lockwell`.
+app opens for you. Only your own account can open it, not even root. If `$XDG_RUNTIME_DIR`
+isn't private to you, Lockwell uses `/run/user/<your user ID>/lockwell` when that one is,
+and otherwise `~/.local/state/lockwell/mounts`. That last one is in your home folder, so
+Lockwell marks it for backup tools that skip cache folders, and refuses to unlock if a sync
+service copies it. Lockwell keeps its list of items, its settings and its logs in
+`~/.local/state/lockwell`.
 
 ## Build from source
 
 You need:
 
 - [Git](https://git-scm.com/)
-- [Rust](https://rustup.rs/). The installer also offers the Visual Studio C++ build tools,
-  which you need too. The right Rust version downloads itself the first time you build.
+- [Rust](https://rustup.rs/). On Windows, also install the Visual Studio build tools with
+  **Desktop development with C++**. Rustup uses the Rust version pinned in this repo.
 - [Node.js 22](https://nodejs.org/)
 - [JDK 25](https://adoptium.net/temurin/releases/) (Eclipse Temurin) and
-  [Maven 3.9.9](https://maven.apache.org/download.cgi), to build the encryption worker.
-  The build script looks for the JDK in `%USERPROFILE%\.jdks` first, then in `JAVA_HOME`.
-  Maven must be on your `PATH`.
+  [Maven 3.9.9](https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/), to build the
+  encryption worker. Put Maven on your `PATH`. The build script looks for a JDK 25 under
+  `%USERPROFILE%\.jdks` on Windows or `~/.jdks` on macOS and Linux, then checks `JAVA_HOME`.
 
 On Windows, open PowerShell and run:
 
@@ -365,8 +381,8 @@ The first build can take 10 minutes or more. When it's done, you have the 3 file
 Copy them into your Lockwell folder as shown in
 [step 3 of Install](#3-put-the-files-in-1-folder).
 
-`-SkipTests` skips the worker's own tests to save time. To build and run every test, see
-the [developer guide](docs/developers.md) and [developer setup](docs/dev-setup.md).
+`-SkipTests` skips the worker's own tests to save time. To run the tests, see
+[Test on your computer](#test-on-your-computer).
 
 On macOS and Linux you need the same tools, minus the Visual Studio build tools. On Linux
 you also need the build libraries from [developer setup](docs/dev-setup.md). The build
@@ -385,6 +401,122 @@ The programs are `target/release/lockwell` and `target/release/lockwell-desktop`
 worker is `engine/cryptomator-worker/target/lockwell-worker.jar`. On a Mac,
 `bash scripts/bundle-macos.sh` does all of this and makes the app.
 
+## Test on your computer
+
+Use a normal user account and disposable files on a local disk. Lockwell deletes the
+original by default after it verifies the encrypted copy. Install the tools in
+[Build from source](#build-from-source) and put Python 3.11 or later on your `PATH`
+as `python` on Windows or `python3` on macOS and Linux. Run the commands from the root
+of your Lockwell checkout.
+
+### Run the tests and build the apps
+
+Use **Git Bash** on Windows or a terminal on macOS and Linux. Run this with your OS's
+mount driver installed.
+
+```bash
+bash scripts/test-and-build.sh --require-mount
+```
+
+This builds and tests the Java worker and the desktop frontend, runs the Rust workspace
+tests with the real worker, tests the fixture generator, and builds the desktop app and
+launcher in `target/debug`. `--require-mount` makes the run fail if the mount tests
+can't run. Leave it off to let the script detect which mount tests your setup supports.
+
+### Windows 11 x64
+
+Install [WinFsp](#1-install-winfsp) to test real unlocks. You can also run the build and
+tests in PowerShell. Use a regular, non-administrator window.
+
+```powershell
+$env:LOCKWELL_EXPECT_MOUNT = '1'
+.\scripts\build-worker.ps1
+. .\scripts\dev-env.ps1 -RequireWorker
+npm.cmd --prefix apps/desktop ci
+npm.cmd --prefix apps/desktop run build
+npm.cmd --prefix apps/desktop test
+cargo test --workspace --all-features --locked --no-fail-fast
+python -B -m unittest discover -s tests/fixtures -v
+cargo build --locked -p lockwell-launcher -p lockwell-desktop
+```
+
+In PowerShell, load the worker paths and run a quick end-to-end test with synthetic
+folders and files. It checks wrong passwords, mounting, editing, relocking and restoring.
+
+```powershell
+. .\scripts\dev-env.ps1 -RequireWorker
+.\tests\e2e\run_e2e.ps1 -Only a,c,p1,p2
+```
+
+Run `.\tests\e2e\run_e2e.ps1` for the full CLI suite, including crash recovery. Allow
+about 22 minutes. The script writes a report to `tests/e2e/RESULTS.md`. See the
+[end-to-end test guide](tests/e2e/README.md).
+
+To try the desktop app, run this in the same PowerShell window.
+
+```powershell
+$testRoot = Join-Path $env:TEMP ("lockwell-test-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path "$testRoot\Sample" -Force | Out-Null
+Set-Content -LiteralPath "$testRoot\Sample\sample.txt" -Value 'Lockwell test'
+$env:LOCKWELL_HOME = "$testRoot\profile"
+Write-Host "Sample folder: $testRoot\Sample"
+.\target\debug\lockwell.exe doctor
+.\target\debug\lockwell-desktop.exe
+```
+
+`doctor` should list **WinFsp**. To test File Explorer after
+[registering Lockwell](#4-add-lockwell-to-file-explorer), look for **Lock folder…** and
+**Lock file…** under **Show more options** and double-click the locked item to unlock it.
+
+### macOS
+
+Install the Xcode command line tools (`xcode-select --install`) and
+[macFUSE](#install-on-macos). On macOS 26, enable macFUSE under **System Settings** >
+**General** > **Login Items & Extensions** > **File System Extensions** before running
+the mount tests. `doctor` should list **macFUSE**. To test Finder, use the app bundle and
+registration steps in [Install on macOS](#install-on-macos).
+
+### Linux
+
+On Ubuntu 24.04, install the desktop build libraries and FUSE 3.
+
+```bash
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+  librsvg2-dev libsoup-3.0-dev fuse3
+```
+
+Run as your own user with access to `/dev/fuse`. The storage tests also need permission
+to mount in a user namespace. If your system blocks that, run
+`LOCKWELL_EXPECT_STORAGE_MOUNT=0 bash scripts/test-and-build.sh --require-mount` to
+require vault mounts and let the separate storage mount tests skip when unavailable.
+See [developer setup](docs/dev-setup.md#7-mount-drivers) for container setup.
+`doctor` should list **FUSE**. To try the file manager menu, follow
+[Install on Linux](#install-on-linux) and look under **Scripts** in GNOME Files, or in the
+right-click menu in Dolphin or Nemo.
+
+### Try the desktop build on macOS or Linux
+
+After running the test-and-build script, load the worker paths and launch the app from
+the same terminal. The short temporary path also gives the controller room for its
+socket on macOS.
+
+```bash
+. scripts/dev-env.sh
+test_root=$(mktemp -d /tmp/lockwell-test.XXXXXX)
+mkdir "$test_root/Sample"
+printf 'Lockwell test\n' > "$test_root/Sample/sample.txt"
+export LOCKWELL_HOME="$test_root/profile"
+printf 'Sample folder: %s\n' "$test_root/Sample"
+target/debug/lockwell doctor
+target/debug/lockwell-desktop
+```
+
+On any OS, select **Lock folder** in the app and choose the sample folder. Try a wrong
+password and check that no unlocked view opens. Then use the right password, edit
+`sample.txt`, close it and click **Lock now**. Check that the unlocked view goes away
+and that the edit survives unlocking again. Use **Remove protection** and check the
+restored file. Repeat with **Lock file** on a disposable file to test `.lwfile` items.
+
 ## What works today
 
 Lockwell is an early build. On a local disk, on Windows 11 with WinFsp, on a Mac with
@@ -392,18 +524,26 @@ macFUSE and on Linux with FUSE, you can lock, unlock, re-lock, change the passwo
 remove protection from folders and single files. If Lockwell is stopped in the middle of a
 task, the Recovery page helps you finish it or undo it.
 
+The full test suite passes with real unlocks on macOS and Linux (2026-12-09). Windows was
+last tested on 2026-12-05, before 4 rounds of fixes, so the current code hasn't run on
+Windows yet.
+
 Not ready yet:
 
 - There's no installer and no signed release.
 - The right-click menu entries exist, but they haven't been tested in File Explorer itself.
   On Windows 11 they only show under **Show more options**.
 - Opening a locked file in its usual app hasn't been tested with real apps yet.
-- Network drives (such as a NAS) and using 1 item from 2 computers haven't been tested.
-- **Lock when I lock my computer** isn't available yet.
+- Network drives (such as a NAS) and using 1 item from 2 computers haven't been tested in
+  everyday use, only with a test Samba server. From a Mac, locking an item on a network
+  drive or an exFAT drive isn't supported yet: Lockwell says so before it changes anything.
+- Lockwell doesn't notice when you only lock the screen or switch to another user. It locks
+  items after your computer sleeps, and by the timer in **Settings**.
 - On a Mac the app is only signed for the Mac that built it. Finder tags and other extended
   attributes can't be set on files in an unlocked item.
-- On Linux the right-click entry is under **Scripts**, and only the Files app (Nautilus)
-  gets one. It hasn't been tried in a real desktop session yet, only in tests.
+- On Linux, the Files app (Nautilus) has Lockwell's entries under **Scripts**, and Dolphin and
+  Nemo have them in the right-click menu. Thunar and Caja get none. None of them has been
+  tried in a real desktop session yet, only in tests.
 - No security review has been done.
 
 ## Get your files back without Lockwell

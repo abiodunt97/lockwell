@@ -11,6 +11,8 @@
 //!   Values are kept on 1 line and cut at [`MAX_VALUE_CHARS`].
 //! * Level: `INFO` and above.
 //! * Best effort: a log that can't be written never stops the controller.
+//! * Panics: once the log is up, every panic is logged with where it happened, never with what
+//!   it said ([`log_panics`]).
 
 use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
@@ -36,7 +38,7 @@ pub const MAX_VALUE_CHARS: usize = 200;
 /// Fields written with their value. Every one holds a code, a number, a path tag or a
 /// generated name, never a path or a secret.
 pub const ALLOWED_FIELDS: &[&str] =
-    &["code", "os_error", "error", "sqlite", "reason", "version", "dir", "file", "tombstone", "idle_secs"];
+    &["code", "os_error", "error", "sqlite", "reason", "version", "dir", "file", "line", "tombstone", "idle_secs"];
 
 /// Send every `INFO` or higher event of this process to `controller.log` in `log_dir`.
 /// Returns false when the file can't be opened or a subscriber is already set. The
@@ -48,8 +50,24 @@ pub fn init(log_dir: &Path) -> bool {
     if tracing::subscriber::set_global_default(LogSubscriber::new(log)).is_err() {
         return false;
     }
+    log_panics();
     tracing::info!(version = lockwell_core::APP_VERSION, "the controller starts");
     true
+}
+
+/// Log every panic of this process from now on: the source file and line, never the panic's
+/// message, which may hold a path, a name from inside a vault or worse. The controller's
+/// standard error goes nowhere, so without this a panic leaves no trace. The hook that was
+/// there before still runs after it.
+pub fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        match info.location() {
+            Some(place) => tracing::error!(file = place.file(), line = place.line(), "a thread panicked"),
+            None => tracing::error!("a thread panicked"),
+        }
+        previous(info);
+    }));
 }
 
 /// A size-capped log file with 1 old file.
@@ -272,6 +290,22 @@ mod tests {
         assert!(read(tmp.path(), LOG_FILE).contains("os_error=199"), "the newest event is in the current file");
         let everything = read(tmp.path(), OLD_LOG_FILE) + &read(tmp.path(), LOG_FILE);
         assert!(!everything.lines().any(|line| line.ends_with(" os_error=0")), "the oldest events are gone");
+    }
+
+    /// Audit 2026-12-09: a panic leaves its place in the log, and never its message.
+    #[test]
+    fn a_panic_is_logged_with_its_place_and_without_its_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let subscriber = LogSubscriber::new(LogFile::open(tmp.path(), MAX_LOG_BYTES).unwrap());
+        log_panics();
+        tracing::subscriber::with_default(subscriber, || {
+            let caught = std::panic::catch_unwind(|| panic!("synthetic payload C:\\Private\\inner name.txt"));
+            assert!(caught.is_err());
+        });
+        let text = read(tmp.path(), LOG_FILE);
+        assert!(text.contains(" ERROR ") && text.contains("a thread panicked"), "{text}");
+        assert!(text.contains("logging.rs") && text.contains(" line="), "{text}");
+        assert!(!text.contains("synthetic payload") && !text.contains("inner name"), "{text}");
     }
 
     #[test]

@@ -36,8 +36,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lockwell_core::layout::ENGINE_CRYPTOMATOR_V8;
 use lockwell_core::{
-    AccessMode, CancelToken, EngineVaultId, ErrorCode, LwError, LwResult, OperationId, Progress, ProgressPhase,
-    ProgressSink, Secret,
+    AccessMode, CancelToken, EngineVaultId, ErrorCode, InnerPath, LwError, LwResult, OperationId, Progress,
+    ProgressPhase, ProgressSink, Secret,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,11 +45,11 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::engine::{
-    CloseReport, EngineCapabilities, EngineInfo, MASTERKEY_FILE, METADATA_MAX_BYTES, MountActivity, MountInfo,
-    MountTarget, REWRAP_BACKUP_PREFIX, REWRAP_STAGED_PREFIX, TreeEntry, TreeEntryKind, TreeSummary, UnmountOutcome,
-    VAULT_CONFIG_FILE, VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path, check_password,
-    check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem, next_engine_instance,
-    portable_name_problem, rewrap_backup_name, rewrap_staged_name,
+    CloseReport, EngineCapabilities, EngineInfo, KeyFileState, MASTERKEY_FILE, METADATA_MAX_BYTES, MountActivity,
+    MountInfo, MountTarget, REWRAP_BACKUP_PREFIX, REWRAP_STAGED_PREFIX, RewrapStatus, TreeEntry, TreeEntryKind,
+    TreeSummary, UnmountOutcome, VAULT_CONFIG_FILE, VaultAudit, VaultEngine, VaultHandle, absolute_utf8,
+    check_metadata_path, check_password, check_portable_vault_path, check_vault_path, check_volume_name,
+    metadata_json_problem, next_engine_instance, portable_name_problem, rewrap_backup_name, rewrap_staged_name,
 };
 use crate::protocol::{PROTOCOL_VERSION, is_valid_vault_path};
 use crate::worker::is_link_or_reparse;
@@ -59,7 +59,7 @@ pub const MOCK_MARKER: &str = "MOCK";
 /// Provider name reported by a fake mount.
 pub const MOCK_MOUNT_PROVIDER: &str = "MockMount";
 /// Operation names accepted by the fault injection API (the protocol `op` names).
-pub const MOCK_OPS: [&str; 20] = [
+pub const MOCK_OPS: [&str; 22] = [
     "hello",
     "initialize",
     "authenticate",
@@ -75,9 +75,11 @@ pub const MOCK_OPS: [&str; 20] = [
     "rewrapCommit",
     "rewrapFinish",
     "rewrapAbort",
+    "rewrapStatus",
     "mount",
     "unmount",
     "mountActivity",
+    "setReadOnly",
     "auditVault",
     "shutdown",
 ];
@@ -377,7 +379,7 @@ fn add_folders(c: &mut Contents, names: &[&str], from: usize) {
 // ---------------------------------------------------------------------------------------
 
 struct ControlState {
-    fail_before: HashMap<&'static str, VecDeque<ErrorCode>>,
+    fail_before: HashMap<&'static str, VecDeque<(ErrorCode, Option<InnerPath>)>>,
     fail_after: HashMap<&'static str, VecDeque<ErrorCode>>,
     corrupt_import: Vec<String>,
     calls: HashMap<&'static str, u64>,
@@ -421,7 +423,14 @@ impl MockController {
     /// The next call of `op_name` (a protocol op name such as `"importTree"`) fails with
     /// `code` before doing anything. Calls queue up. Panics on an unknown name.
     pub fn fail_next(&self, op_name: &str, code: ErrorCode) {
-        lock(&self.0).fail_before.entry(canonical_op(op_name)).or_default().push_back(code);
+        lock(&self.0).fail_before.entry(canonical_op(op_name)).or_default().push_back((code, None));
+    }
+
+    /// Like [`MockController::fail_next`], with the error about `entry`, a path inside the
+    /// item, the way the worker names the entry of a `PATH_UNSAFE` in a tree walk.
+    pub fn fail_next_about(&self, op_name: &str, code: ErrorCode, entry: &str) {
+        let failure = (code, Some(InnerPath::new(entry)));
+        lock(&self.0).fail_before.entry(canonical_op(op_name)).or_default().push_back(failure);
     }
 
     /// The next call of `op_name` does its work and then fails with `code`, like a worker
@@ -491,7 +500,10 @@ impl MockController {
         let mut st = lock(&self.0);
         *st.calls.entry(op).or_default() += 1;
         match st.fail_before.get_mut(op).and_then(VecDeque::pop_front) {
-            Some(code) => Err(LwError::new(code, format!("mock: injected failure in {op}"))),
+            Some((code, None)) => Err(LwError::new(code, format!("mock: injected failure in {op}"))),
+            Some((code, Some(entry))) => {
+                Err(LwError::new(code, format!("mock: injected failure in {op}")).with_entry(entry))
+            }
             None => Ok(()),
         }
     }
@@ -1019,7 +1031,30 @@ impl MockEngine {
         absolute_utf8(vault_dir, "vault directory")?;
         check_password(new)?;
         check_password(old)?;
-        let live = read_bounded(&vault_dir.join(MASTERKEY_FILE), "key file")?;
+        let live_path = vault_dir.join(MASTERKEY_FILE);
+        let staged = read_optional(&vault_dir.join(rewrap_staged_name(op)), "staged key file")?;
+        let backup = read_optional(&vault_dir.join(rewrap_backup_name(op)), "key file backup")?;
+        // Like the worker: with no live key file, only a staged file without a backup can take
+        // its place. A backup means the replace never finished.
+        let live = match read_optional(&live_path, "key file")? {
+            Some(live) => live,
+            None => match (&staged, &backup) {
+                (Some(staged), None) => {
+                    write_new_file(&live_path, staged, "key file")?;
+                    read_bounded(&live_path, "key file")?
+                }
+                _ => {
+                    return Err(LwError::new(
+                        ErrorCode::RecoveryRequired,
+                        "the live key file is missing and the change wasn't committed",
+                    ));
+                }
+            },
+        };
+        // Like the worker: only a change whose files show the commit happened is finished.
+        if staged.as_ref().is_some_and(|staged| *staged != live) || backup.as_ref().is_some_and(|b| *b == live) {
+            return Err(LwError::new(ErrorCode::RecoveryRequired, "the password change wasn't committed"));
+        }
         if !key_accepts(&live, new)? {
             return Err(LwError::new(
                 ErrorCode::AuthFailedOrKeyMetadataInvalid,
@@ -1052,21 +1087,56 @@ impl MockEngine {
 
     fn do_rewrap_abort(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<()> {
         absolute_utf8(vault_dir, "vault directory")?;
+        let live_path = vault_dir.join(MASTERKEY_FILE);
         let staged = vault_dir.join(rewrap_staged_name(op));
-        let staged_exists = read_optional(&staged, "staged key file")?.is_some();
+        let staged_bytes = read_optional(&staged, "staged key file")?;
         let backup = vault_dir.join(rewrap_backup_name(op));
-        if let Some(backup) = read_optional(&backup, "key file backup")? {
-            let live = read_bounded(&vault_dir.join(MASTERKEY_FILE), "key file")?;
-            if live != backup {
-                return Err(LwError::new(ErrorCode::RecoveryRequired, "live key file differs from the backup"));
+        let backup_bytes = read_optional(&backup, "key file backup")?;
+        // Like the worker: with no live key file, the backup (the live file before the
+        // change) is put back first. Without a backup the staged file may be the only key
+        // file, so nothing is deleted.
+        let live = match read_optional(&live_path, "key file")? {
+            Some(live) => live,
+            None => {
+                let Some(backup_bytes) = &backup_bytes else {
+                    return Err(LwError::new(
+                        ErrorCode::RecoveryRequired,
+                        "the live key file is missing and there's no backup to put back",
+                    ));
+                };
+                write_new_file(&live_path, backup_bytes, "key file")?;
+                read_bounded(&live_path, "key file")?
             }
+        };
+        if backup_bytes.as_ref().is_some_and(|backup| *backup != live) {
+            return Err(LwError::new(ErrorCode::RecoveryRequired, "live key file differs from the backup"));
         }
-        if staged_exists {
+        if staged_bytes.as_ref().is_some_and(|staged| *staged == live) {
+            return Err(LwError::new(ErrorCode::RecoveryRequired, "the staged key file is already the live one"));
+        }
+        if staged_bytes.is_some() {
             remove_if_present(&staged, "staged key file")?;
         }
         // Like the worker: a backup equal to the live file is deleted too.
         remove_if_present(&backup, "key file backup")?;
         Ok(())
+    }
+
+    fn do_rewrap_status(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<RewrapStatus> {
+        absolute_utf8(vault_dir, "vault directory")?;
+        let live = read_optional(&vault_dir.join(MASTERKEY_FILE), "key file")?;
+        let state = |path: PathBuf, what: &str| -> LwResult<KeyFileState> {
+            Ok(match read_optional(&path, what)? {
+                None => KeyFileState::Missing,
+                Some(bytes) if live.as_ref() == Some(&bytes) => KeyFileState::SameAsLive,
+                Some(_) => KeyFileState::Differs,
+            })
+        };
+        Ok(RewrapStatus {
+            live: live.is_some(),
+            staged: state(vault_dir.join(rewrap_staged_name(op)), "staged key file")?,
+            backup: state(vault_dir.join(rewrap_backup_name(op)), "key file backup")?,
+        })
     }
 
     fn do_mount(
@@ -1322,6 +1392,16 @@ impl MockEngine {
         Ok(MountActivity { failed_writes: self.ctl.failed_writes(), ..self.ctl.mount_activity() })
     }
 
+    /// Like the worker: only a mounted handle can be switched. A fake mount changes nothing
+    /// by itself, so there's nothing to refuse afterwards.
+    fn do_set_read_only(&mut self, vault: &VaultHandle) -> LwResult<()> {
+        self.vault_id(vault)?;
+        if !self.mounted.contains(vault.wire()) {
+            return Err(LwError::new(ErrorCode::InvalidSelection, "handle isn't mounted"));
+        }
+        Ok(())
+    }
+
     fn do_close(&mut self, vault: VaultHandle) -> LwResult<()> {
         self.vault_id(&vault)?;
         if self.mounted.contains(vault.wire()) {
@@ -1352,6 +1432,7 @@ impl MockEngine {
                 audit_vault: true,
                 failed_writes: true,
                 mount_activity: true,
+                read_only_switch: true,
                 mount: fake_mount,
                 mount_providers: if fake_mount {
                     vec![MOCK_MOUNT_PROVIDER.into()]
@@ -1455,6 +1536,12 @@ impl VaultEngine for MockEngine {
         self.ctl.leave("rewrapAbort", r)
     }
 
+    fn rewrap_status(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<RewrapStatus> {
+        self.ctl.enter("rewrapStatus")?;
+        let r = self.do_rewrap_status(vault_dir, op);
+        self.ctl.leave("rewrapStatus", r)
+    }
+
     fn mount(
         &mut self,
         vault: &VaultHandle,
@@ -1538,6 +1625,12 @@ impl VaultEngine for MockEngine {
         self.ctl.enter("mountActivity")?;
         let r = self.do_mount_activity(vault);
         self.ctl.leave("mountActivity", r)
+    }
+
+    fn set_read_only(&mut self, vault: &VaultHandle) -> LwResult<()> {
+        self.ctl.enter("setReadOnly")?;
+        let r = self.do_set_read_only(vault);
+        self.ctl.leave("setReadOnly", r)
     }
 
     fn has_exited(&mut self) -> bool {
@@ -2559,6 +2652,9 @@ mod tests {
         }
         fn rewrap_abort(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<()> {
             self.0.rewrap_abort(vault_dir, op)
+        }
+        fn rewrap_status(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<crate::engine::RewrapStatus> {
+            self.0.rewrap_status(vault_dir, op)
         }
         fn mount(
             &mut self,

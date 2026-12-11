@@ -12,15 +12,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult, OperationId, PackageId, ProgressSink, SessionId};
 
 use crate::protocol::{
-    ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClearStaleClaimArgs, ConversionClaimClearedView,
-    ConversionClaimView, FailedWrites, ItemView, LockAllView, LongOperation, OpenArgs, PasswordChangedView,
-    PendingView, PreflightView, ProtectArgs, ProtectedView, RecoverArgs, RecoveredView, RemoveProtectionArgs,
-    RemovedView, Reply, SessionView, SetReminderArgs, StillUnlocked, UnreadableRecordView,
+    ChangePasswordArgs, ClaimClearedView, ClaimRecoveryView, ClaimTakenOver, ClearStaleClaimArgs,
+    ConversionClaimClearedView, ConversionClaimView, FailedWrites, ItemView, LockAllView, LongOperation, OpenArgs,
+    PasswordChangedView, PendingView, PreflightView, ProtectArgs, ProtectedView, RecoverArgs, RecoveredView,
+    RemoveProtectionArgs, RemovedView, Reply, SessionView, SetReminderArgs, StillUnlocked, UnreadableRecordView,
 };
 
 /// Result of [`Backend::list_pending`]: the operations that can be recovered, and the
@@ -60,9 +60,9 @@ impl From<OpenOutcome> for Reply {
 pub struct SessionActivity {
     pub session_id: SessionId,
     pub package_id: PackageId,
-    /// The unlock, or the last `openProtectedItem` on this session. The engine reports no
-    /// file activity yet.
-    pub last_activity: Instant,
+    /// Time since the last use the controller knows of (the unlock, an `openProtectedItem`,
+    /// file activity on the drive), time the computer slept included.
+    pub idle: Duration,
     /// A lock attempt is running.
     pub locking: bool,
 }
@@ -157,6 +157,9 @@ pub enum AutoLock {
 pub struct LockReport {
     /// Files whose last changes didn't reach storage ([`crate::protocol::Reply::Locked`]).
     pub failed_writes: u64,
+    /// The claim had been cleared or taken over on another device before the lock
+    /// ([`crate::protocol::Reply::Locked`]).
+    pub claim_taken_over: bool,
 }
 
 /// Everything the controller does with protected items, sessions and operations.
@@ -216,6 +219,23 @@ pub trait Backend: Send + Sync + 'static {
         self.lock_all()
     }
 
+    /// The controller stops because the OS asks it to (logout, shutdown, a termination
+    /// signal), and its rounds of [`Backend::lock_all_unattended`] are over: `last` is the
+    /// last one that ended, if one did. Nobody sees a reply, so a backend that can keeps a
+    /// notice for every item that's still unlocked, or still being unlocked or locked, that
+    /// says what to do next. Locks nothing, so it's quick. Returns how many items it told
+    /// about. The default tells nothing.
+    fn tell_stopping(&self, last: Option<&LockAllView>) -> usize {
+        let _ = last;
+        0
+    }
+
+    /// Unlocks running right now. The controller waits for them before it stops, so it can
+    /// lock what they unlock. The default knows of none.
+    fn unlocks_running(&self) -> usize {
+        0
+    }
+
     /// Try to lock every session. Busy ones stay unlocked and are listed.
     fn lock_all(&self) -> LockAllView {
         let mut view = LockAllView::default();
@@ -223,6 +243,12 @@ pub trait Backend: Send + Sync + 'static {
             match self.lock_with_report(session.session_id) {
                 Ok(report) => {
                     view.locked.push(session.session_id);
+                    if report.claim_taken_over {
+                        view.claim_taken_over.push(ClaimTakenOver {
+                            session_id: session.session_id,
+                            display_name: session.display_name.clone(),
+                        });
+                    }
                     if report.failed_writes > 0 {
                         view.failed_writes.push(FailedWrites {
                             session_id: session.session_id,
@@ -270,11 +296,38 @@ pub trait Backend: Send + Sync + 'static {
         Err(LwError::new(ErrorCode::UnsupportedFormat, "this controller has no password reminders"))
     }
 
-    /// Check that every session still holds its claim and write the claim heartbeats. A
-    /// session whose claim was cleared or taken over on another device is locked (gracefully,
-    /// retried while files are open). Runs with the inactivity check. The default does
+    /// [`Backend::maintain_claim`] for every session, one after another (tests and tools: the
+    /// controller's supervisor checks each session on a task of its own).
+    fn maintain_claims(&self) {
+        for session in self.session_activity() {
+            self.maintain_claim(session.session_id);
+        }
+    }
+
+    /// Check 1 session, at every inactivity check and at once after the computer woke up: a
+    /// session whose engine stopped ends, a drive that went away ends its session, the claim
+    /// heartbeat is written, and a session whose claim was cleared or taken over on another
+    /// device is switched to read-only, reported and locked (gracefully, retried while files
+    /// are open). A session the user wanted locked after sleep is locked. The default does
     /// nothing.
-    fn maintain_claims(&self) {}
+    fn maintain_claim(&self, session_id: SessionId) {
+        let _ = session_id;
+    }
+
+    /// The check of a session ([`Backend::maintain_claim`] or [`Backend::auto_lock`]) has run
+    /// for longer than it should: its storage or its engine doesn't answer. A backend that can
+    /// tells the user once. The default does nothing.
+    fn supervision_stalled(&self, session_id: SessionId) {
+        let _ = session_id;
+    }
+
+    /// The computer woke from sleep. `asleep` is how much longer the wall clock ran than the
+    /// monotonic one since the last look, which on macOS and Linux is the time asleep: idle
+    /// times count it from now on. With `lock`, every session is locked at its next check
+    /// (the setting to lock when the computer sleeps). The default does nothing.
+    fn woke_up(&self, asleep: Duration, lock: bool) {
+        let _ = (asleep, lock);
+    }
 
     /// Plan 6.6: an item this controller has unlocked is locked first (graceful lock, never
     /// forced). Open files stop it with `OPEN_HANDLES` before anything changes.

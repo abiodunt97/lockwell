@@ -1,16 +1,25 @@
-//! 1 desktop app per user on macOS. Windows and Linux use the single-instance plugin, which
-//! talks over a per-user channel there (a named mutex and window message on Windows, the
-//! user's D-Bus session bus on Linux). On macOS the plugin uses a socket with a fixed name in
-//! the shared `/tmp`, which another account can create first: it would then get the item
-//! path of every launch, the controller's warnings before an automatic lock included, and
-//! the app would quit each time.
+//! 1 desktop app per user on macOS, and per user and session on Windows. Linux uses the
+//! single-instance plugin, which talks over the user's own D-Bus session bus there. On macOS
+//! the plugin uses a socket with a fixed name in the shared `/tmp`, which another account can
+//! create first: it would then get the item path of every launch, the controller's warnings
+//! before an automatic lock included, and the app would quit each time. On Windows it sends
+//! the arguments to the first window with its class name, whoever owns it, and takes them from
+//! any process that can send that window a message.
 //!
-//! Here the socket is `desktop.sock` in Lockwell's private (0700) runtime folder, through the
-//! controller's own Unix transport: a stale socket is removed only when it's this user's and
-//! nobody answers, and both sides check that the other runs as this user before anything is
-//! sent. The first launch listens there. A later one sends its working folder and arguments,
-//! waits for the answer and quits. Documents and URLs that macOS opens never start a second
-//! process: they reach the running app as an event (`RunEvent::Opened`).
+//! Here the channel is the controller's own transport, in Lockwell's private runtime folder:
+//!
+//! * macOS: the socket `desktop.sock` in that 0700 folder. A stale socket is removed only
+//!   when it's this user's and nobody answers.
+//! * Windows: a named pipe with a new random name each time the app starts, published in
+//!   `control-desktop-<session>.pipe` in that folder, which only the user and SYSTEM can open.
+//!   The pipe's DACL grants the user only, and remote clients are refused. The session ID in
+//!   the name gives each Windows session of the user its own app.
+//!
+//! Both sides check that the other runs as this user (on Windows also at the same integrity
+//! level or higher) before anything is sent. The first launch listens there. A later one
+//! sends its working folder and arguments, waits for the answer and quits. Documents and URLs
+//! that macOS opens never start a second process: they reach the running app as an event
+//! (`RunEvent::Opened`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,7 +30,8 @@ use lockwell_core::{ErrorCode, LwError, LwResult};
 use lockwell_platform::AppDirs;
 use serde::{Deserialize, Serialize};
 
-/// The socket's name in the runtime folder: `desktop.sock`.
+/// The endpoint's name in the runtime folder: `desktop.sock` on macOS,
+/// `control-desktop-<session>.pipe` on Windows.
 const PROGRAM: &str = "desktop";
 /// How long a launch tries to reach the first one, and how long each message may take.
 const WAIT: Duration = Duration::from_secs(5);
@@ -56,8 +66,38 @@ pub enum Start {
 }
 
 /// The endpoint in `dirs`' runtime folder.
+#[cfg(unix)]
 pub fn endpoint(dirs: &AppDirs) -> LwResult<Endpoint> {
     Endpoint::for_program(dirs, PROGRAM)
+}
+
+/// The endpoint in `dirs`' runtime folder, for this Windows session.
+#[cfg(windows)]
+pub fn endpoint(dirs: &AppDirs) -> LwResult<Endpoint> {
+    Endpoint::for_user_with_suffix(dirs, &session_suffix(current_session()?))
+}
+
+/// The endpoint suffix of 1 Windows session: `desktop-<session ID>`. It never looks like a
+/// controller's (those are hex digests), so the 2 never share a pipe name file.
+#[cfg(any(windows, test))]
+fn session_suffix(session: u32) -> String {
+    format!("{PROGRAM}-{session}")
+}
+
+/// The Windows session this process runs in (Remote Desktop, fast user switching).
+#[cfg(windows)]
+fn current_session() -> LwResult<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut session = 0u32;
+    // SAFETY: a plain query for this process's own ID. Only `session` is written.
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
+        return Err(LwError::internal(format!(
+            "couldn't read this process's session: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(session)
 }
 
 /// Become the first launch, or hand `launch` to the running one. Needs a Tokio runtime.
@@ -115,6 +155,29 @@ pub async fn serve(mut listener: Listener, on_launch: impl Fn(Launch)) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Each Windows session has its own endpoint, never a controller's.
+    #[test]
+    fn each_session_gets_its_own_endpoint_name() {
+        use lockwell_controller::transport::MAX_SUFFIX_CHARS;
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under_base(tmp.path()).unwrap();
+        assert_eq!(session_suffix(0), "desktop-0");
+        assert_eq!(session_suffix(u32::MAX).len(), "desktop-4294967295".len());
+        assert!(session_suffix(u32::MAX).len() <= MAX_SUFFIX_CHARS);
+        let first = Endpoint::for_user_with_suffix(&dirs, &session_suffix(1)).unwrap();
+        let second = Endpoint::for_user_with_suffix(&dirs, &session_suffix(2)).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, Endpoint::for_user(&dirs).unwrap());
+        assert_ne!(first, Endpoint::for_home(&dirs).unwrap());
+        #[cfg(windows)]
+        assert_eq!(first.name_file(), dirs.runtime_dir.join("control-desktop-1.pipe"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::{Arc, Mutex};
 

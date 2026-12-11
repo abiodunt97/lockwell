@@ -32,8 +32,9 @@ const WINDOWS_INVALID: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 /// Check that `name` is a single component valid on Windows, macOS and Linux:
 /// not empty, not `.` or `..`, no `/` or `\`, none of `< > : " | ? *`, no control
 /// characters (U+0000 to U+001F), no trailing dot or space, not a Windows device name
-/// (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, also with superscript digits
-/// and with any extension, case-insensitive), at most 255 UTF-16 units and 255 UTF-8 bytes.
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`, `LPT0`-`LPT9`, also with
+/// superscript digits and with any extension, case-insensitive), at most 255 UTF-16 units and
+/// 255 UTF-8 bytes.
 ///
 /// The length limits apply to the name as given and to its NFC form, because the vault
 /// stores NFC names.
@@ -74,9 +75,11 @@ fn too_long(name: &str) -> bool {
 /// True for `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` and the `COM`/`LPT`
 /// forms with superscript 1, 2 or 3, in any case and with any extension. Windows looks at
 /// the part before the first dot, ignoring trailing spaces, so `con .txt` counts too.
+/// `CONIN$` and `CONOUT$` open the console's input and output, so a file restored on Windows
+/// under either name couldn't be opened as a file. They follow the same rule.
 fn is_windows_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    if ["CON", "PRN", "AUX", "NUL"].iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|r| stem.eq_ignore_ascii_case(r)) {
         return true;
     }
     let mut chars = stem.chars();
@@ -128,5 +131,9 @@ mod tests {
         assert!(!is_windows_device_name("CONSOLE"));
         assert!(!is_windows_device_name("xCON"));
         assert!(!is_windows_device_name("LPT"));
+        assert!(is_windows_device_name("CONIN$"));
+        assert!(is_windows_device_name("conout$ .log"));
+        assert!(!is_windows_device_name("CONIN"));
+        assert!(!is_windows_device_name("CONOUT$x"));
     }
 }

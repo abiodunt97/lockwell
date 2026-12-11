@@ -24,11 +24,17 @@ with merged `META-INF/services` files) and then runs the end-to-end tests (`*IT.
 start that jar as a child process and talk the protocol over pipes.
 `independent.IndependentRecoveryIT` reopens a worker-made vault with upstream APIs only.
 
+`bash scripts/build-worker.sh` from the repository root (what CI runs) does the same, and
+also checks every Maven artifact against its SHA-256 in `.mvn/checksums/checksums.sha256`.
+`--update-pins` writes that file again after a version change
+([docs/dev-setup.md](../../docs/dev-setup.md), section 2b).
+
 ## Layout
 
 | Class | Role |
 | --- | --- |
 | `Main` | Entry point. Keeps a private handle on stdout and points `System.out` at stderr. |
+| `Hardening` | Keeps the worker's memory out of crash dumps: no core file, and on Linux not dumpable. |
 | `Worker` | Reader thread plus one executor thread. Answers `cancel` at once. Cleans up on EOF. |
 | `LineReader` | `\n` framing with a hard 1 MiB limit. Wipes consumed bytes. |
 | `RequestParser`, `Request` | Strict Jackson streaming parse. Passwords copied out as `char[]`. |
@@ -40,6 +46,7 @@ start that jar as a child process and talk the protocol over pipes.
 | `Metadata` | `writeMetadata` and `readMetadata` under `.lockwell/`: the strict JSON rule, atomic replace, bounded read. |
 | `VaultPaths` | The grammar of vault paths in requests, and folder checks that never follow a link. |
 | `Names` | Cross-platform name rules, same as `lockwell_storage::names`. |
+| `NameGuard` | Refuses new names on a mount that remove protection couldn't restore, with a lock per folder. |
 | `MountProviders`, `MountOps` | Allowlisted local mount providers, graceful unmount only. |
 | `CountingFileSystem`, `CountingChannels`, `OpenHandles` | The view of the vault that is mounted. Counts open files, so `unmount` refuses while a program has one open. With a mount `root` it's confined to that folder and never follows a link. |
 | `Errors` | Exception to error code mapping with fixed, secret-free messages. |

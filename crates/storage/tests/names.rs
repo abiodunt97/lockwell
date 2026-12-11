@@ -21,6 +21,11 @@ fn reserved_device_names_are_rejected() {
         "com\u{B2}.txt",
         "LPT\u{B3}",
         "aux .txt",
+        "CONIN$",
+        "conin$",
+        "CONOUT$",
+        "Conout$.txt",
+        "conin$ .log",
     ] {
         assert_eq!(check_portable_name(name), Err(NameProblem::WindowsReservedName), "{name:?}");
     }
@@ -28,7 +33,22 @@ fn reserved_device_names_are_rejected() {
 
 #[test]
 fn near_misses_of_device_names_are_fine() {
-    for name in ["COM10", "LPT", "CONSOLE", "console.txt", "aux_file", "xnul", "COM\u{B4}", "LPT1x.txt", "prn-list"] {
+    for name in [
+        "COM10",
+        "LPT",
+        "CONSOLE",
+        "console.txt",
+        "aux_file",
+        "xnul",
+        "COM\u{B4}",
+        "LPT1x.txt",
+        "prn-list",
+        "CONIN",
+        "CONOUT",
+        "CONIN$x",
+        "xCONOUT$",
+        "$CONIN",
+    ] {
         assert_eq!(check_portable_name(name), Ok(()), "{name:?}");
     }
 }

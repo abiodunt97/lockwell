@@ -43,8 +43,8 @@ use std::path::PathBuf;
 use lockwell_coordinator::{ClaimInfo, ClaimPurpose, ClaimStatus};
 use lockwell_core::{EngineVaultId, layout::DEFAULT_IDLE_TIMEOUT_SECS};
 use lockwell_core::{
-    ErrorCode, ItemKind, ItemState, LwError, OperationId, OperationKind, PackageId, Progress, RetryPolicy, Secret,
-    SessionId,
+    ErrorCode, InnerPath, ItemKind, ItemState, LwError, OperationId, OperationKind, PackageId, Progress, RetryPolicy,
+    Secret, SessionId,
 };
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -293,6 +293,8 @@ pub struct LockArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DismissLockNoticeArgs {
     pub package_id: PackageId,
+    /// The `atUnix` of the notice that was shown. A notice that changed since stays.
+    pub at_unix: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -615,6 +617,11 @@ pub enum Reply {
         /// changes are lost, so tell the user. Left out when 0. Names are never known here.
         #[serde(default, skip_serializing_if = "is_zero")]
         failed_writes: u64,
+        /// The item's claim had been cleared or taken over on another device before this lock,
+        /// so that device may have it open now. Changes saved here after that may conflict
+        /// with its changes, so tell the user. Left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claim_taken_over: bool,
     },
     /// The item stays unlocked, with its idle time started again.
     KeptUnlocked {
@@ -705,9 +712,16 @@ pub struct ErrorReply {
     /// Sessions that couldn't be locked (shutdown).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub still_unlocked: Vec<StillUnlocked>,
-    /// Long operations still running (shutdown).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub running_operations: Vec<OperationId>,
+    /// Long operations still running (shutdown). A boxed slice rather than a `Vec`, so the
+    /// reply stays small enough to return by value.
+    #[serde(default, skip_serializing_if = "<[OperationId]>::is_empty")]
+    pub running_operations: Box<[OperationId]>,
+    /// The path inside the item the error is about, when the engine named one: the file or
+    /// folder whose name can't be restored, for example. It may hold decrypted names, so
+    /// clients show it to the user and never log it.
+    /// Boxed, like `running_operations`, so a reply stays small enough to return by value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Box<InnerPath>>,
 }
 
 impl ErrorReply {
@@ -720,12 +734,13 @@ impl ErrorReply {
             rejection: None,
             operation_id: None,
             still_unlocked: Vec::new(),
-            running_operations: Vec::new(),
+            running_operations: Box::default(),
+            entry: None,
         }
     }
 
     pub fn from_error(err: &LwError) -> Self {
-        Self::new(err.code, err.message.clone())
+        Self { entry: err.entry().cloned().map(Box::new), ..Self::new(err.code, err.message.clone()) }
     }
 
     pub fn rejected(rejection: Rejection, code: ErrorCode, message: impl Into<String>) -> Self {
@@ -737,15 +752,19 @@ impl ErrorReply {
         self
     }
 
-    /// Back to a core error (code and message), for callers that use `LwResult`.
+    /// Back to a core error (code, message and entry), for callers that use `LwResult`.
     pub fn to_lw_error(&self) -> LwError {
-        LwError::new(self.code, self.message.clone())
+        let error = LwError::new(self.code, self.message.clone());
+        match &self.entry {
+            Some(entry) => error.with_entry(InnerPath::new(entry.as_str())),
+            None => error,
+        }
     }
 }
 
 impl From<LwError> for ErrorReply {
     fn from(err: LwError) -> Self {
-        Self::new(err.code, err.message)
+        Self::from_error(&err)
     }
 }
 
@@ -901,6 +920,21 @@ pub struct ConversionClaimView {
     pub claim: ObservedClaim,
     /// Short description of the claim for people.
     pub description: String,
+    /// An unfinished protect in this computer's journal that ran in a folder that's gone,
+    /// with this claim's token: the folder was renamed or moved here. Clearing the claim
+    /// points that protect at this folder, so the user sees it first. Left out otherwise, and
+    /// by older controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_protect: Option<MovedProtectView>,
+}
+
+/// A protect whose folder was renamed or moved ([`ConversionClaimView::moved_protect`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MovedProtectView {
+    pub operation_id: OperationId,
+    /// Where the journal says the protect ran.
+    pub recorded_folder: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -973,6 +1007,10 @@ pub struct SessionView {
     /// The last lock attempt left the item "Still unlocked / needs attention".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_attention: Option<ErrorCode>,
+    /// With `needs_attention`: why, and what to do, for the user. Left out otherwise, and by
+    /// controllers older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_attention_message: Option<String>,
 }
 
 /// A session that stayed unlocked after a lock attempt.
@@ -1012,6 +1050,19 @@ pub struct LockAllView {
     /// unlocked any more. The message says what to do. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ended: Vec<EndedSession>,
+    /// Locked items whose claim had been cleared or taken over on another device before the
+    /// lock (see [`Reply::Locked`]). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claim_taken_over: Vec<ClaimTakenOver>,
+}
+
+/// A locked item whose claim another device had cleared or taken over before the lock
+/// ([`LockAllView::claim_taken_over`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClaimTakenOver {
+    pub session_id: SessionId,
+    pub display_name: String,
 }
 
 /// A session that ended without a clean lock ([`LockAllView::ended`]).
@@ -1153,8 +1204,9 @@ pub struct RecoveredView {
 /// real behaviour (plan section 6.4).
 pub const IDLE_DEFINITION: &str = "Idle time counts from the last time the item was used: a file or folder on \
 its drive opened or closed, or the item opened through Lockwell. A file that stays open counts as in use. A program \
-that keeps unsaved changes in memory without touching the drive isn't seen, so save your work. Every 30 seconds \
-Lockwell checks for idle items. An idle item first shows a warning and locks about a minute later, unless it's used \
+that keeps unsaved changes in memory without touching the drive isn't seen, so save your work. Time the computer \
+slept counts as idle time. Every 30 seconds Lockwell checks for idle items. An idle item first shows a warning and \
+locks about a minute later, unless it's used \
 or kept unlocked first. If files are busy, it stays unlocked and Lockwell tries again later. A lock is never \
 forced. A timeout of 0 turns the automatic lock off.";
 
@@ -1165,8 +1217,9 @@ pub struct SettingsView {
     pub lock_on_session_lock: bool,
     /// Always [`IDLE_DEFINITION`].
     pub idle_definition: String,
-    /// False while the platform session event source is a stub. Lock on session lock then
-    /// can't take effect.
+    /// True when `lock_on_session_lock` can take effect: the controller locks every item once
+    /// it notices that the computer woke from sleep. A screen that's only locked isn't noticed
+    /// (docs/limitations.md). A client shows the setting off while this is false.
     pub session_events_supported: bool,
     /// Keep the unencrypted original after a lock. Off by default: the original is deleted
     /// once the encrypted copy is verified (ADR-010). The lock dialogs pre-select from it and
@@ -1179,6 +1232,11 @@ pub struct SettingsView {
     /// asks for it per item (ADR-005). Off by default, and off when a reply leaves it out.
     #[serde(default)]
     pub touch_id_unlock: bool,
+    /// Set when the saved settings aren't known (the local catalogue was damaged and made
+    /// again, or can't be opened): what to tell the user. `keep_original` is then on until the
+    /// user saves it again. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_notice: Option<String>,
 }
 
 impl Default for SettingsView {
@@ -1191,6 +1249,7 @@ impl Default for SettingsView {
             keep_original: false,
             sync_folders: SyncFolderPolicy::ReadOnly,
             touch_id_unlock: false,
+            settings_notice: None,
         }
     }
 }
@@ -1352,7 +1411,7 @@ pub fn truncate_to_fit<T: Serialize>(mut items: Vec<T>, max: usize, budget: usiz
 
 /// The length of `value` as JSON, counted without building it. A value that can't be
 /// encoded counts as too large for any budget.
-fn json_size<T: Serialize>(value: &T) -> usize {
+pub(crate) fn json_size<T: Serialize>(value: &T) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -1433,7 +1492,10 @@ mod tests {
             Command::LockAll {},
             Command::ListSessions {},
             Command::ListLockNotices {},
-            Command::DismissLockNotice(DismissLockNoticeArgs { package_id: PackageId::new_random() }),
+            Command::DismissLockNotice(DismissLockNoticeArgs {
+                package_id: PackageId::new_random(),
+                at_unix: 1_700_000_000,
+            }),
             Command::ChangePassword(ChangePasswordArgs {
                 path: path(),
                 old: secret(PW),
@@ -1549,6 +1611,10 @@ mod tests {
                 folder: folder(),
                 claim: ObservedClaim::Held { record: held_record() },
                 description: "claimed for a conversion".into(),
+                moved_protect: Some(MovedProtectView {
+                    operation_id: OperationId::new_random(),
+                    recorded_folder: folder(),
+                }),
             }),
             Reply::ConversionClaimCleared(ConversionClaimClearedView { folder: folder(), cleared: true }),
             Reply::LockNotices {
@@ -1776,6 +1842,22 @@ mod tests {
         assert_eq!(json["retry"], "safe");
         assert!(json.get("stillUnlocked").is_none());
         assert_eq!(reply.to_lw_error(), LwError::new(ErrorCode::ItemBusy, "claim held"));
+        assert!(!serde_json::to_string(&reply).unwrap().contains("entry"), "left out when there's none");
+    }
+
+    /// The entry an engine error names reaches the client in `entry`, and back into its
+    /// core error, but never into the message or the reply's `Debug` form.
+    #[test]
+    fn an_error_about_an_entry_carries_it_to_the_client() {
+        let error = LwError::new(ErrorCode::PathUnsafe, "engine: a name isn't portable")
+            .with_entry(InnerPath::new("Minutes/Meeting 12:08.txt"));
+        let reply = ErrorReply::from(error.clone());
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["entry"], "Minutes/Meeting 12:08.txt");
+        assert!(!json["message"].as_str().unwrap().contains("Meeting"));
+        assert!(!format!("{reply:?}").contains("Meeting"));
+        let back: ErrorReply = serde_json::from_value(json).unwrap();
+        assert_eq!(back.to_lw_error(), error);
     }
 
     #[test]
@@ -1886,12 +1968,17 @@ mod tests {
     #[test]
     fn lock_replies_carry_failed_writes_only_when_there_are_some() {
         let session_id = SessionId::new_random();
-        let clean = serde_json::to_value(Reply::Locked { session_id, failed_writes: 0 }).unwrap();
+        let locked = |failed_writes, claim_taken_over| Reply::Locked { session_id, failed_writes, claim_taken_over };
+        let clean = serde_json::to_value(locked(0, false)).unwrap();
         assert_eq!(clean, serde_json::json!({ "locked": { "sessionId": session_id } }));
-        let lost = serde_json::to_value(Reply::Locked { session_id, failed_writes: 2 }).unwrap();
+        let lost = serde_json::to_value(locked(2, false)).unwrap();
         assert_eq!(lost, serde_json::json!({ "locked": { "sessionId": session_id, "failedWrites": 2 } }));
-        assert_eq!(serde_json::from_value::<Reply>(lost).unwrap(), Reply::Locked { session_id, failed_writes: 2 });
-        assert_eq!(serde_json::from_value::<Reply>(clean).unwrap(), Reply::Locked { session_id, failed_writes: 0 });
+        assert_eq!(serde_json::from_value::<Reply>(lost).unwrap(), locked(2, false));
+        assert_eq!(serde_json::from_value::<Reply>(clean).unwrap(), locked(0, false));
+        // Audit 2026-12-09 finding 4: a takeover is said only when it happened.
+        let taken = serde_json::to_value(locked(0, true)).unwrap();
+        assert_eq!(taken, serde_json::json!({ "locked": { "sessionId": session_id, "claimTakenOver": true } }));
+        assert_eq!(serde_json::from_value::<Reply>(taken).unwrap(), locked(0, true));
 
         let mut all = LockAllView { locked: vec![session_id], ..LockAllView::default() };
         assert_eq!(
@@ -1903,6 +1990,13 @@ mod tests {
         assert_eq!(
             value["lockAll"]["failedWrites"],
             serde_json::json!([{ "sessionId": session_id, "displayName": "Personal", "failedWrites": 1 }])
+        );
+        assert_eq!(serde_json::from_value::<Reply>(value).unwrap(), Reply::LockAll(all.clone()));
+        all.claim_taken_over.push(ClaimTakenOver { session_id, display_name: "Personal".into() });
+        let value = serde_json::to_value(Reply::LockAll(all.clone())).unwrap();
+        assert_eq!(
+            value["lockAll"]["claimTakenOver"],
+            serde_json::json!([{ "sessionId": session_id, "displayName": "Personal" }])
         );
         assert_eq!(serde_json::from_value::<Reply>(value).unwrap(), Reply::LockAll(all));
     }
@@ -1959,6 +2053,7 @@ mod tests {
             auto_lock_at_unix: None,
             locking: false,
             needs_attention: None,
+            needs_attention_message: None,
         };
         let reply = Reply::Unlocked { session: session.clone() };
         let json = serde_json::to_value(&reply).unwrap();
@@ -1968,6 +2063,16 @@ mod tests {
         let folder = SessionView { kind: ItemKind::Directory, primary_file: None, notice: None, ..session };
         let json = serde_json::to_value(&folder).unwrap();
         assert!(json.get("primaryFile").is_none() && json.get("notice").is_none(), "{json}");
+        assert!(json.get("needsAttentionMessage").is_none(), "{json}");
+        // Audit 2026-12-09: a session that needs attention says why.
+        let attention = SessionView {
+            needs_attention: Some(ErrorCode::RecoveryRequired),
+            needs_attention_message: Some("Another device took it over.".into()),
+            ..folder
+        };
+        let json = serde_json::to_value(&attention).unwrap();
+        assert_eq!(json["needsAttentionMessage"], "Another device took it over.");
+        assert_eq!(serde_json::from_value::<SessionView>(json).unwrap(), attention);
         let removed = RemovedView {
             operation_id: OperationId::new_random(),
             journal_operation_id: OperationId::new_random(),

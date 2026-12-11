@@ -54,6 +54,10 @@ proptest = "1.12"
 [profile.release]
 debug = false
 strip = "symbols"
-panic = "abort"
+# Unwind, not abort: a panic then still runs the code that wipes passwords and puts sessions
+# back (`Secret`, the controller's guards), and the controller survives a panic in 1 request.
+# Crash dumps are off (lockwell_controller::hardening), so an abort couldn't dump memory
+# anyway, but it would skip that code.
+panic = "unwind"
 lto = "thin"
 codegen-units = 1

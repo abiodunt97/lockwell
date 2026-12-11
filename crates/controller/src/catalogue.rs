@@ -3,7 +3,9 @@
 //! A cache of known items, recent operations and preferences. It's never authoritative:
 //! the launcher and package on disk are. A missing, corrupt or unusable catalogue never
 //! blocks opening a launcher. It's recreated (or replaced by a temporary in-memory one)
-//! and the problem is logged. It holds outer locations, which are sensitive, so it lives in
+//! and the problem is logged. The settings then say so ([`SettingsProblem`]) and keep the
+//! original until the user chooses again, so a lost setting never deletes one. It holds outer
+//! locations, which are sensitive, so it lives in
 //! the private per-user data folder, `secure_delete` is on, and it never holds passwords,
 //! keys, names from inside a vault or mount handles.
 //!
@@ -42,6 +44,10 @@ const KEY_LOCK_ON_SESSION_LOCK: &str = "lock_on_session_lock";
 const KEY_KEEP_ORIGINAL: &str = "keep_original";
 const KEY_SYNC_FOLDERS: &str = "sync_folders";
 const KEY_TOUCH_ID_UNLOCK: &str = "touch_id_unlock";
+/// Present while the saved settings aren't known ([`SettingsProblem`]): the catalogue was
+/// damaged and made again, or only a temporary one in memory could be opened. Its value is the
+/// problem's name. Removed when the user saves keep-original again after a recreation.
+const KEY_SETTINGS_PROBLEM: &str = "settings_problem";
 /// Prefix of the keys that remember an item's last read-only or editing choice in a sync
 /// folder ([`Catalogue::sync_choice`]), followed by the package ID.
 const KEY_SYNC_CHOICE_PREFIX: &str = "sync_edit.";
@@ -102,6 +108,9 @@ pub struct Settings {
     /// Let the macOS desktop app keep an item's password sealed for Touch ID, when the user
     /// asks for it per item (ADR-005). Off by default.
     pub touch_id_unlock: bool,
+    /// Why the saved settings aren't known, if they aren't. Keep-original is then on until
+    /// the user saves it again, so a lost setting never makes protecting delete an original.
+    pub problem: Option<SettingsProblem>,
 }
 
 impl Default for Settings {
@@ -112,6 +121,50 @@ impl Default for Settings {
             keep_original: false,
             sync_folders: SyncFolderPolicy::ReadOnly,
             touch_id_unlock: false,
+            problem: None,
+        }
+    }
+}
+
+/// Why the settings a user saved aren't known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsProblem {
+    /// The catalogue was damaged and made again, so every saved setting is gone. Stays until
+    /// the user saves keep-original again.
+    Recreated,
+    /// The catalogue can't be opened (it was made by a newer Lockwell, or it can't be read or
+    /// written), so a temporary one in memory is used until the controller stops.
+    Unavailable,
+}
+
+impl SettingsProblem {
+    fn as_str(self) -> &'static str {
+        match self {
+            SettingsProblem::Recreated => "recreated",
+            SettingsProblem::Unavailable => "unavailable",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "recreated" => Some(SettingsProblem::Recreated),
+            "unavailable" => Some(SettingsProblem::Unavailable),
+            _ => None,
+        }
+    }
+
+    /// What the settings page and the CLI tell the user.
+    pub fn message(self) -> &'static str {
+        match self {
+            SettingsProblem::Recreated => {
+                "Lockwell's settings were lost: its local catalogue was damaged and had to be made again. Until you \
+                 save Keep the original again, it's on, so protecting never deletes an original."
+            }
+            SettingsProblem::Unavailable => {
+                "Lockwell can't open its local catalogue (it may be from a newer version of Lockwell, or it can't \
+                 be read), so your settings aren't available and changes last only until Lockwell stops. Keep the \
+                 original is on unless you turn it off."
+            }
         }
     }
 }
@@ -206,7 +259,10 @@ impl Catalogue {
                 tracing::warn!(reason = %reason, "the catalogue was unreadable and is recreated (it's only a cache)");
                 remove_db_files(path);
                 match open_file(path) {
-                    Ok(conn) => Some(conn),
+                    Ok(conn) => {
+                        mark_settings_problem(&conn, SettingsProblem::Recreated);
+                        Some(conn)
+                    }
                     Err(problem) => {
                         log_problem(&problem);
                         None
@@ -222,7 +278,9 @@ impl Catalogue {
             Some(conn) => Self::with_connection(conn, Some(path.to_path_buf()), true),
             None => {
                 tracing::warn!("using a temporary in-memory catalogue until the controller restarts");
-                Self::memory_with_path(Some(path.to_path_buf()))
+                let catalogue = Self::memory_with_path(Some(path.to_path_buf()));
+                mark_settings_problem(&catalogue.lock(), SettingsProblem::Unavailable);
+                catalogue
             }
         }
     }
@@ -276,9 +334,13 @@ impl Catalogue {
         let Some(path) = &self.path else { return };
         remove_db_files(path);
         match open_file(path) {
-            Ok(fresh) => *conn = fresh,
+            Ok(fresh) => {
+                mark_settings_problem(&fresh, SettingsProblem::Recreated);
+                *conn = fresh;
+            }
             Err(problem) => {
                 log_problem(&problem);
+                mark_settings_problem(conn, SettingsProblem::Unavailable);
                 *self.persistent.lock().unwrap_or_else(PoisonError::into_inner) = false;
             }
         }
@@ -598,6 +660,12 @@ impl Catalogue {
             "false" => Some(false),
             _ => None,
         };
+        // While the saved settings aren't known, the original is kept unless the user said
+        // otherwise since (only a value saved after the problem is there).
+        if let Some((_, value)) = rows.iter().find(|(key, _)| key == KEY_SETTINGS_PROBLEM) {
+            settings.problem = Some(SettingsProblem::parse(value).unwrap_or(SettingsProblem::Recreated));
+            settings.keep_original = true;
+        }
         for (key, value) in rows {
             match key.as_str() {
                 KEY_IDLE_TIMEOUT => {
@@ -642,6 +710,12 @@ impl Catalogue {
             }
             if let Some(keep) = update.keep_original {
                 put(KEY_KEEP_ORIGINAL, keep.to_string())?;
+                // The user chose again what happens to originals. A temporary catalogue stays a
+                // problem: nothing is saved past this controller.
+                c.execute(
+                    "DELETE FROM preferences WHERE key = ?1 AND value = ?2",
+                    params![KEY_SETTINGS_PROBLEM, SettingsProblem::Recreated.as_str()],
+                )?;
             }
             if let Some(policy) = update.sync_folders {
                 put(KEY_SYNC_FOLDERS, policy.as_str().to_string())?;
@@ -701,24 +775,31 @@ impl Catalogue {
     }
 
     /// Keep the notice of a lock nobody asked for until the user dismisses it. A notice for
-    /// an item that already has one is added to it, up to [`MAX_LOCK_NOTICE_CHARS`]. Best
-    /// effort: a notice that can't be stored is logged.
+    /// an item that already has one is added to it, up to [`MAX_LOCK_NOTICE_CHARS`], and the
+    /// result gets a later `at_unix` than the one it joins, even within 1 second: a dismissal
+    /// names the notice it showed by that time ([`Catalogue::dismiss_seen_lock_notice`]). A
+    /// notice too long to add changes nothing the user reads, so the time stays. Best effort:
+    /// a notice that can't be stored is logged.
     pub fn record_lock_notice(&self, notice: &LockNotice) {
         let key = format!("{KEY_LOCK_NOTICE_PREFIX}{}", notice.package_id);
-        let mut merged = notice.clone();
-        if let Some(old) =
-            self.lock_notices().ok().and_then(|all| all.into_iter().find(|n| n.package_id == notice.package_id))
-        {
-            let joined = format!("{} {}", old.message, notice.message);
-            if joined.chars().count() <= MAX_LOCK_NOTICE_CHARS {
-                merged.message = joined;
-            } else {
-                merged.message = old.message;
-            }
-        }
-        merged.message = merged.message.chars().take(MAX_LOCK_NOTICE_CHARS).collect();
-        let Ok(value) = serde_json::to_string(&merged) else { return };
+        // Read, merge and write under 1 lock of the connection, so a dismissal can't come
+        // between them.
         let stored = self.with_conn("lock notice write", |c| {
+            let old: Option<String> =
+                c.query_row("SELECT value FROM preferences WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
+            let mut merged = notice.clone();
+            if let Some(old) = old.and_then(|value| serde_json::from_str::<LockNotice>(&value).ok()) {
+                let joined = format!("{} {}", old.message, notice.message);
+                if joined.chars().count() <= MAX_LOCK_NOTICE_CHARS {
+                    merged.message = joined;
+                    merged.at_unix = merged.at_unix.max(old.at_unix.saturating_add(1));
+                } else {
+                    merged.message = old.message;
+                    merged.at_unix = old.at_unix;
+                }
+            }
+            merged.message = merged.message.chars().take(MAX_LOCK_NOTICE_CHARS).collect();
+            let Ok(value) = serde_json::to_string(&merged) else { return Ok(0) };
             c.execute(
                 "INSERT INTO preferences (key, value) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -757,6 +838,24 @@ impl Catalogue {
             .map(|_| ())
     }
 
+    /// Forget the lock notice of `package_id` that the user saw: the one with `at_unix`. A
+    /// notice that changed since (a later lock added to it) has a later time, so it stays
+    /// until it's shown. True when a notice was forgotten. Nothing to forget is fine.
+    pub fn dismiss_seen_lock_notice(&self, package_id: PackageId, at_unix: u64) -> LwResult<bool> {
+        let key = format!("{KEY_LOCK_NOTICE_PREFIX}{package_id}");
+        self.with_conn("lock notice dismiss", |c| {
+            let value: Option<String> =
+                c.query_row("SELECT value FROM preferences WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
+            let seen = value
+                .and_then(|value| serde_json::from_str::<LockNotice>(&value).ok())
+                .is_some_and(|notice| notice.at_unix == at_unix);
+            if !seen {
+                return Ok(false);
+            }
+            c.execute("DELETE FROM preferences WHERE key = ?1", params![key]).map(|removed| removed > 0)
+        })
+    }
+
     /// Delete the catalogue's location rows (known items, operations and lock notices). The
     /// other preferences stay.
     /// Never touches protected packages, launchers or journals.
@@ -788,6 +887,18 @@ impl Catalogue {
     /// Make every later write fail, like a read-only or full disk does.
     pub(crate) fn refuse_writes_for_tests(&self) {
         self.lock().execute_batch("PRAGMA query_only = 1;").unwrap();
+    }
+}
+
+/// Record on `conn` that the saved settings aren't known ([`KEY_SETTINGS_PROBLEM`]). Best
+/// effort: a catalogue that can't take the row can't hold settings either.
+fn mark_settings_problem(conn: &Connection, problem: SettingsProblem) {
+    tracing::warn!(problem = problem.as_str(), "the saved settings aren't known, so the original is kept by default");
+    if let Err(e) = conn.execute(
+        "INSERT INTO preferences (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![KEY_SETTINGS_PROBLEM, problem.as_str()],
+    ) {
+        tracing::warn!(sqlite = %sql_code(&e), "couldn't record that the settings were lost");
     }
 }
 
@@ -978,12 +1089,46 @@ mod tests {
         assert_eq!(notices[0], other, "oldest first");
         assert_eq!((notices[1].message.as_str(), notices[1].at_unix), ("First. Second.", 20));
         catalogue.record_lock_notice(&notice(&"x".repeat(MAX_LOCK_NOTICE_CHARS), 30));
-        assert_eq!(catalogue.lock_notices().unwrap()[1].message, "First. Second.", "too long to add");
+        let kept = &catalogue.lock_notices().unwrap()[1];
+        assert_eq!((kept.message.as_str(), kept.at_unix), ("First. Second.", 20), "too long to add");
         catalogue.dismiss_lock_notice(package_id).unwrap();
         catalogue.dismiss_lock_notice(package_id).unwrap();
         assert_eq!(catalogue.lock_notices().unwrap(), [other]);
         catalogue.clear().unwrap();
         assert!(catalogue.lock_notices().unwrap().is_empty(), "a notice names a launcher");
+    }
+
+    /// A window that showed a notice dismisses that notice only. One a later lock added to
+    /// in the meantime, in the same second or after the clock went back, stays to be shown.
+    #[test]
+    fn only_the_lock_notice_that_was_seen_is_dismissed() {
+        let catalogue = Catalogue::open_in_memory();
+        let package_id = PackageId::new_random();
+        let notice = |message: &str, at_unix: u64| LockNotice {
+            package_id,
+            launcher: PathBuf::from("/data/Personal.lwfolder"),
+            display_name: "Personal".into(),
+            message: message.into(),
+            at_unix,
+        };
+        assert!(!catalogue.dismiss_seen_lock_notice(package_id, 100).unwrap(), "nothing to dismiss");
+        catalogue.record_lock_notice(&notice("First.", 100));
+        let seen = catalogue.lock_notices().unwrap().remove(0);
+        assert_eq!(seen.at_unix, 100);
+        // A second lock in the same second, before the user pressed OK on the first.
+        catalogue.record_lock_notice(&notice("Second.", 100));
+        let newer = catalogue.lock_notices().unwrap().remove(0);
+        assert_eq!((newer.message.as_str(), newer.at_unix), ("First. Second.", 101));
+        assert!(!catalogue.dismiss_seen_lock_notice(package_id, seen.at_unix).unwrap());
+        assert_eq!(catalogue.lock_notices().unwrap(), std::slice::from_ref(&newer), "the unseen part stays");
+        assert!(!catalogue.dismiss_seen_lock_notice(PackageId::new_random(), newer.at_unix).unwrap());
+        // The clock went back before the next one: it's still later.
+        catalogue.record_lock_notice(&notice("Third.", 50));
+        let latest = catalogue.lock_notices().unwrap().remove(0);
+        assert_eq!(latest.at_unix, 102);
+        assert!(!catalogue.dismiss_seen_lock_notice(package_id, newer.at_unix).unwrap());
+        assert!(catalogue.dismiss_seen_lock_notice(package_id, latest.at_unix).unwrap());
+        assert!(catalogue.lock_notices().unwrap().is_empty());
     }
 
     fn temp() -> (tempfile::TempDir, PathBuf) {
@@ -1437,8 +1582,56 @@ mod tests {
         std::fs::write(path.join("keep.txt"), b"x").unwrap();
         let cat = Catalogue::open(&path);
         assert!(!cat.is_persistent());
-        assert_eq!(cat.settings(), Settings::default());
+        assert_eq!(
+            cat.settings(),
+            Settings { keep_original: true, problem: Some(SettingsProblem::Unavailable), ..Settings::default() },
+            "the saved settings aren't known, so the original is kept"
+        );
         assert!(path.join("keep.txt").exists(), "nothing of the user's is removed");
+    }
+
+    /// A catalogue that was made again, or a temporary one, never deletes an original by a
+    /// default the user didn't choose, and says why until the user chooses again.
+    #[test]
+    fn lost_settings_keep_the_original_and_say_so_until_the_user_chooses() {
+        let (_tmp, path) = temp();
+        {
+            let cat = Catalogue::open(&path);
+            cat.update_settings(&SettingsUpdate { keep_original: Some(false), ..Default::default() }).unwrap();
+            assert_eq!(cat.read_settings().unwrap().problem, None);
+        }
+        std::fs::write(&path, vec![0x5au8; 8192]).unwrap();
+        let cat = Catalogue::open(&path);
+        let settings = cat.read_settings().unwrap();
+        assert_eq!((settings.keep_original, settings.problem), (true, Some(SettingsProblem::Recreated)));
+        // Still so after a restart, and after other settings change.
+        drop(cat);
+        let cat = Catalogue::open(&path);
+        let s = cat.update_settings(&SettingsUpdate { idle_timeout_secs: Some(600), ..Default::default() }).unwrap();
+        assert_eq!((s.keep_original, s.problem), (true, Some(SettingsProblem::Recreated)));
+        // The user chooses again: the choice counts and the problem is gone.
+        let s = cat.update_settings(&SettingsUpdate { keep_original: Some(false), ..Default::default() }).unwrap();
+        assert_eq!((s.keep_original, s.problem, s.idle_timeout_secs), (false, None, 600));
+        assert_eq!(Catalogue::open(&path).read_settings().unwrap().problem, None);
+
+        // Damage found while running is the same. Only 1 catalogue has the file open, as in
+        // the controller: Windows doesn't delete a file that's still open.
+        drop(cat);
+        let cat = Catalogue::open(&path);
+        cat.lock().execute_batch("DROP TABLE known_items;").unwrap();
+        cat.reset_locked(&mut cat.lock());
+        assert_eq!(cat.read_settings().unwrap().problem, Some(SettingsProblem::Recreated));
+
+        // A temporary catalogue: a choice made now counts, and the problem stays.
+        let mem = Catalogue::memory_with_path(Some(path.clone()));
+        mark_settings_problem(&mem.lock(), SettingsProblem::Unavailable);
+        assert!(mem.read_settings().unwrap().keep_original);
+        let s = mem.update_settings(&SettingsUpdate { keep_original: Some(false), ..Default::default() }).unwrap();
+        assert_eq!((s.keep_original, s.problem), (false, Some(SettingsProblem::Unavailable)));
+        for problem in [SettingsProblem::Recreated, SettingsProblem::Unavailable] {
+            assert!(problem.message().contains("Keep the original"), "{problem:?}");
+            assert!(!problem.message().contains(';'));
+        }
     }
 
     /// Text SIDs of every ACE in the DACL of `path`, and whether the DACL is protected.

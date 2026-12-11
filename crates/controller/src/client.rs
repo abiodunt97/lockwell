@@ -99,17 +99,26 @@ pub fn start_controller_beside(file_name: Option<&str>) -> LwResult<()> {
     start_controller_at(&controller_program(file_name)?)
 }
 
-/// The program [`start_controller_beside`] starts.
+/// The program [`start_controller_beside`] starts, next to the real program even when this
+/// one was started through a link ([`lockwell_engine_api::program_path`]).
 fn controller_program(file_name: Option<&str>) -> LwResult<PathBuf> {
-    let executable = std::env::current_exe()
-        .map_err(|error| LwError::from_io(ErrorCode::DependencyMissing, "locating the Lockwell executable", &error))?;
+    let executable = lockwell_engine_api::program_path().map_err(|error| {
+        lockwell_engine_api::after_update(LwError::from_io(
+            ErrorCode::DependencyMissing,
+            "locating the Lockwell executable",
+            &error,
+        ))
+    })?;
     Ok(match file_name {
         Some(name) => executable.with_file_name(name),
         None => executable,
     })
 }
 
-/// Start `<program> controller` in the background. See [`start_controller_beside`].
+/// Start `<program> controller` in the background. See [`start_controller_beside`]. On
+/// Windows it leaves the caller's job object where the job allows it
+/// ([`lockwell_engine_api::spawn_breaking_away`]), so a host that closes its job (an SSH
+/// session, a CI runner) doesn't stop it with its drives mounted.
 fn start_controller_at(program: &Path) -> LwResult<()> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
@@ -118,18 +127,35 @@ fn start_controller_at(program: &Path) -> LwResult<()> {
         command.current_dir(dir);
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-        keep_std_handles_out_of_children();
-    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(windows)]
+    keep_std_handles_out_of_children();
+    #[cfg(not(windows))]
+    const CREATE_NO_WINDOW: u32 = 0;
     #[cfg(unix)]
     in_own_session(&mut command);
-    command
-        .spawn()
-        .map_err(|error| LwError::from_io(ErrorCode::DependencyMissing, "starting the local controller", &error))?;
+    // After an upgrade while Lockwell runs (Linux), a program that's gone says to restart it.
+    let child = lockwell_engine_api::spawn_breaking_away(&mut command, CREATE_NO_WINDOW).map_err(|error| {
+        lockwell_engine_api::after_update(LwError::from_io(
+            ErrorCode::DependencyMissing,
+            "starting the local controller",
+            &error,
+        ))
+    })?;
+    reap_in_background(child);
     Ok(())
+}
+
+/// Wait for `child` on a thread of its own, so it doesn't stay behind as a zombie on macOS
+/// and Linux once it exits while this process still runs (the desktop app, a controller that
+/// started the desktop app). Nothing else is done with its exit.
+pub fn reap_in_background(mut child: std::process::Child) {
+    let spawned = std::thread::Builder::new().name("lockwell-reap".into()).spawn(move || {
+        let _ = child.wait();
+    });
+    if spawned.is_err() {
+        tracing::info!("a started program can't be waited for, so it may stay a zombie until Lockwell exits");
+    }
 }
 
 /// Start the process in a session (and process group) of its own, without a terminal. The
@@ -261,9 +287,24 @@ mod tests {
         assert!(request.is_none(), "a sent request is never sent again");
     }
 
+    /// A program that exited is waited for, so it doesn't stay a zombie while Lockwell runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_program_is_reaped_once_it_exits() {
+        let child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        reap_in_background(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks whether the process (a zombie included) still exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the exited program was never reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn the_controller_program_is_this_executable_or_a_sibling() {
-        let this = std::env::current_exe().unwrap();
+        let this = lockwell_engine_api::program_path().unwrap();
         assert_eq!(controller_program(None).unwrap(), this);
         let sibling = controller_program(Some("lockwell.exe")).unwrap();
         assert_eq!(sibling.parent(), this.parent());

@@ -28,13 +28,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
- * {@code mount} and {@code unmount} (protocol section 4.11). Graceful unmount only.
+ * {@code mount} and {@code unmount} (protocol section 4.11). Graceful unmount only, except for a
+ * Windows drive that failed the privacy check right after mounting, which is removed by force.
  *
  * <p>Upstream notes that shape this class: {@code Mount.close()} on the macOS providers
  * force-unmounts when a graceful unmount hasn't succeeded yet, and the shared
  * {@code AbstractMount.close()} stops the FUSE loop whatever is open. So {@code close()} is
- * only ever called after {@link Mount#unmount()} returned normally. {@code unmountForced()} is
- * never called.
+ * only ever called after {@link Mount#unmount()} or, for that drive, {@code unmountForced()}
+ * returned normally. {@code unmountForced()} is never called on any other mount.
  *
  * <p>The local WinFsp provider's graceful {@code unmount()} only refuses while a file has
  * unsaved changes, so a file open in a program whose next write is still in its own buffer
@@ -140,6 +141,10 @@ final class MountOps {
             } else {
                 mount = mountWithProvider(service, caps, viewRoot, mountPoint, readOnly, volumeName, windows);
             }
+        } catch (MacFuseMount.UntrustedLibraryException e) {
+            // The message names the item, its owner and the command that puts it right.
+            LOG.warn("{}", e.getMessage());
+            throw new WorkerException(ErrorCode.DEPENDENCY_MISSING, e.getMessage());
         } catch (MountFailedException e) {
             LOG.warn("Mount failed with provider {}", selected.allowed().protocolName());
             throw new WorkerException(ErrorCode.MOUNT_FAILED, "mount failed");
@@ -196,8 +201,12 @@ final class MountOps {
             String problem = MountPrivacy.problem(mountPoint);
             if (problem != null) {
                 LOG.warn("The mount isn't private ({}), removing it", problem);
+                // By force, now and in every later unmount: another account may hold a file open
+                // on it, and the drive is seconds old and was never handed out, so nothing of the
+                // user's can be pending.
+                session.forceUnmount = true;
                 UnmountStatus removed = unmount(session);
-                throw new WorkerException(ErrorCode.MOUNT_FAILED, removed == UnmountStatus.CLEAN
+                throw new WorkerException(ErrorCode.MOUNT_FAILED, removed == UnmountStatus.CLEAN && !session.isMounted()
                         ? "the unlocked drive wasn't private to this user (" + problem + "), so it was removed"
                         : "the unlocked drive isn't private to this user (" + problem + ") and couldn't be removed yet");
             }
@@ -278,6 +287,21 @@ final class MountOps {
     }
 
     /**
+     * {@code setReadOnly} (protocol section 4.19): the handle's mount refuses every change from
+     * now on, also through files that are open already, until the handle closes. Reading still
+     * works, and an unmount still writes out what was changed before. A change refused because of
+     * it counts as a failed write. {@link ErrorCode#INVALID_SELECTION} when the handle isn't
+     * mounted.
+     */
+    static Map<String, Object> setReadOnly(Session session) throws WorkerException {
+        if (!session.isMounted()) {
+            throw new WorkerException(ErrorCode.INVALID_SELECTION, "handle isn't mounted");
+        }
+        session.failedWrites.refuseChanges();
+        return Map.of();
+    }
+
+    /**
      * The {@code unmount} result (protocol section 4.11): the status, whether the mount is still
      * there, and how many files' changes failed to reach storage through the handle's mounts.
      */
@@ -310,14 +334,22 @@ final class MountOps {
      *
      * <p>{@code uncertain} with the mount gone (releasing the mount failed, an ejected volume
      * that may have lost a change, the FUSE loop didn't stop in time, or the sync failed) sticks
-     * to the session: every later unmount answers {@code uncertain} too, never {@code clean}. On
-     * any other answer the mount stays in place.
+     * to the session: every later unmount answers {@code uncertain} too, never {@code clean},
+     * also the unmount of a later mount of the same handle. On any other answer the mount stays
+     * in place.
+     *
+     * <p>A mount that failed the privacy check ({@link Session#forceUnmount}) is removed by force
+     * instead, without waiting.
      */
     static UnmountStatus unmount(Session session, long waitMillis) {
         Mount mount = session.mount;
         if (mount == null) {
             return session.writeStateUnknown ? UnmountStatus.UNCERTAIN : UnmountStatus.CLEAN;
         }
+        if (session.forceUnmount) {
+            return removeByForce(session);
+        }
+        boolean uncertainBefore = session.writeStateUnknown;
         // A volume that went away without Lockwell can't have its open files closed any more:
         // a program's close never reaches the worker. Waiting for them would never end.
         LockwellFuseMount fuse = mount instanceof LockwellFuseMount own ? own : null;
@@ -363,6 +395,9 @@ final class MountOps {
         }
         boolean readOnly = session.mountReadOnly;
         if (fuse != null) {
+            // A forced eject ends the FUSE session without closing the open files, and
+            // fuse-nio-adapter closes them then: what was open is counted at that moment.
+            hadOpenHandles |= fuse.openWhenDestroyed() > 0;
             if (fuse.writeStateUnknown()) {
                 status = UnmountStatus.UNCERTAIN;
             } else if ((gone || fuse.vanished()) && !readOnly && (hadOpenHandles || session.failedWrites.count() > 0)) {
@@ -382,9 +417,43 @@ final class MountOps {
         if (status == UnmountStatus.CLEAN && !readOnly && !VolumeSync.sync(session.vaultDir)) {
             status = UnmountStatus.UNCERTAIN;
         }
+        if (uncertainBefore) {
+            // An earlier mount of this handle ended uncertain: this one can't make it clean.
+            status = UnmountStatus.UNCERTAIN;
+        }
         if (status != UnmountStatus.CLEAN) {
             session.writeStateUnknown = true;
         }
+        return status;
+    }
+
+    /**
+     * Removes the mount by force, open files or not ({@link Session#forceUnmount}). {@code clean}
+     * once it's gone. {@code uncertain} with the mount in place when the provider can't remove
+     * it, and with the mount gone when its resources can't be released.
+     */
+    private static UnmountStatus removeByForce(Session session) {
+        Mount mount = session.mount;
+        try {
+            mount.unmountForced();
+        } catch (UnmountFailedException | RuntimeException | LinkageError e) {
+            LOG.warn("Forced unmount failed ({})", e.getClass().getSimpleName());
+            return UnmountStatus.UNCERTAIN;
+        }
+        UnmountStatus status = session.writeStateUnknown ? UnmountStatus.UNCERTAIN : UnmountStatus.CLEAN;
+        try {
+            mount.close();
+        } catch (UnmountFailedException | IOException | RuntimeException e) {
+            LOG.warn("Releasing mount resources failed ({})", e.getClass().getSimpleName());
+            status = UnmountStatus.UNCERTAIN;
+            session.writeStateUnknown = true;
+        }
+        session.mount = null;
+        session.mountPoint = null;
+        session.provider = null;
+        session.openHandles = null;
+        session.mountReadOnly = false;
+        session.forceUnmount = false;
         return status;
     }
 

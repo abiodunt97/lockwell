@@ -1,9 +1,11 @@
 # Fault-injection tests
 
-The Windows local tests cover nine simulated conversion interruptions, one terminated
-conversion process, partial plaintext cleanup, an interrupted password commit, and an
-interrupted package removal. The remaining storage, mount and fault combinations below
-are planned. Run the local workflow tests with `cargo test -p lockwell-operations`.
+The crash matrix in `crates/operations/src/crash_matrix.rs` stops protect, remove
+protection and password change, for folders and single files, at every fault point below
+with both a crash and a network failure, then checks recovery. It runs in CI on Windows,
+macOS and Linux. `tests/e2e/run_e2e.ps1` adds 21 killed-process recoveries on Windows. The
+remaining storage, mount and fault combinations below (SMB disconnects, a full disk, power
+loss) are planned. Run the local workflow tests with `cargo test -p lockwell-operations`.
 
 The point of these tests (plan sections 6, 13 WP2 and 14.2): interrupt every operation
 at every point where state changes, then show that Lockwell never loses the only

@@ -18,7 +18,7 @@ use lockwell_core::{
     PackageLayout, ProgressSink, Secret,
 };
 use lockwell_descriptor::{Descriptor, ResolvedPackage};
-use lockwell_engine_api::{VaultEngine, VaultHandle};
+use lockwell_engine_api::{MASTERKEY_FILE, VAULT_CONFIG_FILE, VaultEngine, VaultHandle};
 use lockwell_storage::{
     fsx, names::check_portable_name, remove::remove_app_owned_tree, scan::scan_tree, space::available_bytes,
 };
@@ -113,13 +113,20 @@ pub fn remove_protection(
         if request.delete_package {
             require_whole_package(engine.as_mut(), &handle, cancel)?;
         }
-        let required = lockwell_storage::space::required_bytes_for_protect(summary.bytes, summary.files);
+        // The volume's own allocation unit, with folders counted (a little more than plaintext
+        // folders take, which errs on the safe side).
+        let required = lockwell_storage::space::required_bytes_for_tree(
+            &item.launcher.parent,
+            summary.bytes,
+            summary.files,
+            summary.dirs,
+        );
         let available = available_bytes(&item.launcher.parent)
             .map_err(|error| fsx::map_io_error(ErrorCode::UnsupportedFs, "checking restore space", &error))?;
         if available < required {
             return Err(LwError::new(
                 ErrorCode::InsufficientSpace,
-                format!("restore needs {required} bytes, {available} available"),
+                lockwell_storage::space::shortfall_message("removing protection", required, available),
             ));
         }
         let expected = expected_from_entries(&source)?;
@@ -164,9 +171,58 @@ pub fn remove_protection(
         Err(error) if tx.record().phase == "claimed" && !crate::context::is_injected_crash(&error) => {
             return Err(maintenance::abort_claimed(ctx, &item, &mut tx, error));
         }
+        Err(error) if !crate::context::is_injected_crash(&error) && unpublished(&paths, tx.record()) => {
+            return Err(abort_staged(ctx, &item, &mut tx, &paths, error));
+        }
         Err(error) => return Err(maintenance::failure(&mut tx, error)),
     };
     Ok(RemoveProtectionOutcome { operation_id: op, restored: paths.destination, package, extra_files: None })
+}
+
+/// True when this restore stopped with its plaintext still in the restoring folder: at
+/// `staging`, or at `publishing` with the restored content still in that folder (the publish
+/// rename didn't happen). A path that can't be checked counts as published.
+fn unpublished(paths: &RestorePaths, record: &JournalRecord) -> bool {
+    match record.phase.as_str() {
+        "staging" => true,
+        "publishing" => exists(&paths.stage_content).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Roll back a restore that failed or was cancelled before its plaintext was published, in
+/// the same run: remove the decrypted copy in the restoring folder (only one this restore's
+/// marker proves is its own, the plaintext first and the marker last), record `aborted`,
+/// clear the marker and release the claim, then report `error`. The package was read whole
+/// at the start of this run, so it stays the good copy, and the item opens again on every
+/// device. If the rollback fails: `RECOVERY_REQUIRED`, and the journal record stays for
+/// recovery.
+fn abort_staged(
+    ctx: &OpContext,
+    item: &ResolvedPackage,
+    tx: &mut Tx<'_>,
+    paths: &RestorePaths,
+    error: LwError,
+) -> LwError {
+    let undone = clean_stage(paths, tx.record()).and_then(|()| {
+        tx.phase("aborted")?;
+        maintenance::finish(ctx, item, tx.record())
+    });
+    match undone {
+        Ok(()) => error,
+        Err(undo) if crate::context::is_injected_crash(&undo) => undo,
+        Err(undo) => {
+            tx.note_error(&error);
+            maintenance::recovery(format!(
+                "operation {} stopped ({}: {}) and its decrypted copy couldn't be removed ({}): {}",
+                tx.record().operation_id,
+                error.code,
+                error.message,
+                undo.code,
+                undo.message
+            ))
+        }
+    }
 }
 
 /// The checks that need no storage and no engine: the plaintext acknowledgement and, when
@@ -187,8 +243,17 @@ pub fn check_request(request: &RemoveProtectionRequest) -> LwResult<()> {
 /// sibling (app-owned plaintext copy, the package is intact). After publish: the restored
 /// folder stays, package deletion resumes only with confirmation. A restored folder that
 /// was moved away after publish, before the package was touched, lets recovery finish
-/// while keeping the package. Once the deletion started and neither the package nor its
-/// quarantined copy is left, nothing remains to delete or check: recovery finishes (no
+/// while keeping the package. A package moved aside for deletion (`.deleting-<op>`) is put
+/// back unless the deletion goes on now (`--finish`) with a restored item that still matches:
+/// always while nothing was deleted yet, and after the deletion started when it's still
+/// whole (read with the password). A restored item that changed in any way the scan sees
+/// (content, a link, an extended attribute) never stops a recovery that keeps the package.
+///
+/// Once the deletion started and took part of the quarantined package, it can't be put back.
+/// With a restored item that still matches, `--finish` deletes the rest. With one that changed
+/// or is gone, nothing more is deleted: recovery finishes the record and leaves what's left
+/// of the package as it is ([`finish_around_partial_package`]). Once neither the package nor
+/// its quarantined copy is left, nothing remains to delete or check: recovery finishes (no
 /// `--finish` needed) and says whether the restored item is still as it was. After a
 /// deletion the empty data root is removed.
 pub(crate) fn recover(
@@ -211,13 +276,44 @@ pub(crate) fn recover(
     let restored = exists(&paths.destination)?;
     let mut changed_since = false;
     let mut moved_away = false;
-    let tombstone = exists(&paths.tombstone)?;
+    let mut tombstone = exists(&paths.tombstone)?;
+    if tombstone
+        && record.delete_package == Some(true)
+        && matches!(record.phase.as_str(), "quarantining" | "deleting")
+        && !exists(&paths.layout.package_dir)?
+    {
+        // The package was moved aside for deletion. Unless the deletion is to go on now
+        // (`--finish`) and the restored item still matches what it relies on, the package is
+        // put back, so the item opens again and the user's changes to the restored item
+        // never strand it: always while nothing was deleted yet (`quarantining`), and once
+        // the deletion had started only when the quarantined package proves whole. One the
+        // deletion already took part of can't come back: then the rest goes only with
+        // `--finish` and a restored item that matches, and otherwise nothing more goes.
+        let verifies = restored && restored_still_verifies(ctx, &paths, &record, progress, cancel)?;
+        if !(decision == RecoveryDecision::RollForward && verifies) {
+            match put_back_quarantined(ctx, &paths, &record, password, progress, cancel)? {
+                PutBack::Done => tombstone = false,
+                // The rest can go once it's confirmed, and the restored item still matches.
+                PutBack::Partial(what) if verifies => {
+                    return Err(maintenance::recovery(format!(
+                        "the package deletion had started and already removed part of the encrypted package ({what}), \
+                         so it can't be put back. The {} still matches the copy the deletion relied on. To finish \
+                         deleting the rest, run lockwell recover {op} --finish --with-password",
+                        restored_noun(paths.kind),
+                    )));
+                }
+                PutBack::Partial(what) => {
+                    return finish_around_partial_package(ctx, &paths, record, restored, decision, what);
+                }
+            }
+        }
+    }
+    let package_present = exists(&paths.layout.package_dir)?;
     // The package deletion had started, and neither the package nor its quarantined copy is
     // left: it finished, or someone removed them. Nothing is left to delete or to check the
     // restored item for, so whatever happened to that item since doesn't stop recovery.
-    let deleted_already = !tombstone
-        && matches!(record.phase.as_str(), "quarantining" | "deleting" | "deleted")
-        && !exists(&paths.layout.package_dir)?;
+    let deleted_already =
+        !tombstone && matches!(record.phase.as_str(), "quarantining" | "deleting" | "deleted") && !package_present;
     let disposition = if deleted_already {
         if decision == RecoveryDecision::RollBack {
             return Err(maintenance::recovery(
@@ -241,18 +337,14 @@ pub(crate) fn recover(
         remove_launcher_of_deleted_package(&paths, &record)?;
         if restored {
             // Only for the message: nothing depends on it any more.
-            changed_since = match verify_restored(ctx, &paths, &record, progress, cancel) {
-                Ok(()) => false,
-                Err(error) if error.code == ErrorCode::NetworkUnavailable => return Err(error),
-                Err(_) => true,
-            };
+            changed_since = !restored_still_verifies(ctx, &paths, &record, progress, cancel)?;
         } else {
             moved_away = true;
         }
         ctx.journal.complete(op)?;
         tidy_data_root(&paths.layout);
         PackageDisposition::Deleted
-    } else if tombstone || matches!(record.phase.as_str(), "deleting" | "deleted") {
+    } else if tombstone {
         if !restored || decision != RecoveryDecision::RollForward {
             return Err(maintenance::recovery(
                 "the encrypted package is waiting to be deleted. Check the restored folder, then run recover with --finish",
@@ -278,12 +370,14 @@ pub(crate) fn recover(
         // The destination is this restore's only if the publish rename happened: the phase
         // is past `publishing`, or it's `publishing` and the content left the staging folder.
         // A folder that appeared there while the staging folder still holds the content
-        // belongs to someone else and is left alone.
+        // belongs to someone else and is left alone. At `deleting` or `deleted` the package
+        // is only here when it was put back above.
+        let after_publish =
+            matches!(tx.record().phase.as_str(), "published" | "quarantining" | "deleting" | "deleted" | "complete");
         let published = restored
             && match tx.record().phase.as_str() {
                 "publishing" => !exists(&paths.stage_content)?,
-                "published" | "quarantining" | "complete" => true,
-                _ => false,
+                _ => after_publish,
             };
         if published {
             if decision == RecoveryDecision::RollBack {
@@ -299,20 +393,16 @@ pub(crate) fn recover(
                 delete_package(ctx, &paths, &item, &mut tx, password, progress)?
             } else {
                 // The package stays, so nothing depends on the restored folder any more, and
-                // the user may already be working in it. Report a change instead of refusing
-                // to finish.
-                changed_since = match verify_restored(ctx, &paths, tx.record(), progress, cancel) {
-                    Ok(()) => false,
-                    Err(error) if error.code == ErrorCode::VerificationFailed => true,
-                    Err(error) => return Err(error),
-                };
+                // the user may already be working in it (a sync client may have added a link
+                // or an extended attribute). Report a change instead of refusing to finish.
+                changed_since = !restored_still_verifies(ctx, &paths, tx.record(), progress, cancel)?;
                 if held {
                     tx.phase("complete")?;
                 }
                 maintenance::finish(ctx, &item, tx.record())?;
                 PackageDisposition::Retained { launcher: item.launcher.path, package_dir: paths.layout.package_dir }
             }
-        } else if !restored && matches!(tx.record().phase.as_str(), "published" | "complete" | "quarantining") {
+        } else if !restored && after_publish {
             // The journal says the plaintext was published, and the folder was moved or
             // deleted since. Without a tombstone the package was never touched, and the
             // launcher still resolves to it (checked above). Finishing keeps it and changes
@@ -328,9 +418,7 @@ pub(crate) fn recover(
             moved_away = true;
             PackageDisposition::Retained { launcher: item.launcher.path, package_dir: paths.layout.package_dir }
         } else {
-            if matches!(tx.record().phase.as_str(), "published" | "complete" | "quarantining")
-                || decision == RecoveryDecision::RollForward
-            {
+            if after_publish || decision == RecoveryDecision::RollForward {
                 return Err(maintenance::recovery(
                     "the restore paths and journal do not support an automatic rollback",
                 ));
@@ -365,10 +453,7 @@ pub(crate) fn recover(
             });
         }
     };
-    let restored_noun = match paths.kind {
-        ItemKind::Directory => "restored folder",
-        ItemKind::File => "restored file",
-    };
+    let restored_noun = restored_noun(paths.kind);
     let mut message = match disposition {
         PackageDisposition::Deleted if moved_away => format!(
             "The encrypted package was removed. The {restored_noun} is no longer at {} (it was moved or deleted \
@@ -407,11 +492,21 @@ pub(crate) fn recover(
     Ok(RecoveryOutcome { operation_id: op, state: ItemState::Unprotected, message })
 }
 
+/// Where a remove protection stopped, for the pending list: which item, in words a user
+/// knows. The phase is reported on its own.
 pub(crate) fn describe(record: &JournalRecord) -> (String, bool) {
     (
-        format!("Restore stopped at phase {}", record.phase),
+        crate::recovery::interrupted(record),
         matches!(record.phase.as_str(), "staging" | "publishing" | "quarantining" | "deleting"),
     )
+}
+
+/// What a restore made of the item, for messages.
+fn restored_noun(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Directory => "restored folder",
+        ItemKind::File => "restored file",
+    }
 }
 
 struct RestorePaths {
@@ -554,6 +649,239 @@ fn verify_restored(
     Ok(())
 }
 
+/// [`verify_restored`] for a decision that deletes nothing: true when the restored item still
+/// matches the verified copy. Any refusal from the scan (a link or an extended attribute a
+/// sync client added, an entry that can't be read) counts as a change. Only an error that
+/// says the storage can't be reached right now is returned.
+fn restored_still_verifies(
+    ctx: &OpContext,
+    paths: &RestorePaths,
+    record: &JournalRecord,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<bool> {
+    match verify_restored(ctx, paths, record, progress, cancel) {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(error.code, ErrorCode::NetworkUnavailable | ErrorCode::Cancelled) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Check that the quarantined package `.deleting-<op>` is this restore's: its marker and its
+/// maintenance claim carry this operation, and the claim this restore's token.
+fn check_quarantined(paths: &RestorePaths, record: &JournalRecord) -> LwResult<()> {
+    check_directory_chain(&paths.tombstone)?;
+    let coord = paths.tombstone.join(lockwell_core::layout::COORDINATION_DIR);
+    check_directory_chain(&coord)?;
+    check_marker(&coord, record)?;
+    match coordination::inspect(&coord)? {
+        ClaimStatus::Held(info) if owns_quarantine(&info, record) => Ok(()),
+        _ => Err(maintenance::recovery("the quarantined package's claim does not match")),
+    }
+}
+
+fn owns_quarantine(info: &coordination::ClaimInfo, record: &JournalRecord) -> bool {
+    info.operation_id == Some(record.operation_id)
+        && info.purpose == coordination::ClaimPurpose::Maintenance
+        && record.claim_token.as_ref().is_some_and(|token| token.ct_eq(&info.token))
+}
+
+/// At `deleting`: what the interrupted deletion already took from the quarantined package,
+/// as far as that shows without its password. The deletion removes the package's
+/// coordination folder (its marker, then its claim) first, then the vault's key and
+/// configuration files, then the encrypted files. `None` when all of those are still there.
+/// A marker or claim of another operation isn't this restore's: `RECOVERY_REQUIRED`.
+fn taken_from_quarantine(paths: &RestorePaths, record: &JournalRecord) -> LwResult<Option<&'static str>> {
+    check_directory_chain(&paths.tombstone)?;
+    let coord = paths.tombstone.join(lockwell_core::layout::COORDINATION_DIR);
+    if !exists(&coord)? {
+        return Ok(Some("its coordination folder"));
+    }
+    check_directory_chain(&coord)?;
+    if coordination::read_txn_marker(&coord)?.is_none() {
+        return Ok(Some("its operation marker"));
+    }
+    check_marker(&coord, record)?;
+    match coordination::inspect(&coord)? {
+        ClaimStatus::Free | ClaimStatus::Incomplete => return Ok(Some("its claim")),
+        ClaimStatus::Held(info) if owns_quarantine(&info, record) => {}
+        _ => return Err(maintenance::recovery("the quarantined package's claim does not match")),
+    }
+    let vault = paths.tombstone.join(lockwell_core::layout::VAULT_DIR);
+    for (file, what) in [(MASTERKEY_FILE, "its key file"), (VAULT_CONFIG_FILE, "its vault configuration")] {
+        if !exists(&vault.join(file))? {
+            return Ok(Some(what));
+        }
+    }
+    Ok(None)
+}
+
+/// Read the whole vault of the quarantined package with `password`: the digest of what it
+/// holds, to compare with the verified one.
+fn quarantined_digest(
+    ctx: &OpContext,
+    paths: &RestorePaths,
+    record: &JournalRecord,
+    password: &Secret,
+    progress: &mut dyn ProgressSink,
+) -> LwResult<String> {
+    let id = record.engine_vault_id.ok_or_else(|| maintenance::recovery("missing vault ID"))?;
+    let vault = paths.tombstone.join(lockwell_core::layout::VAULT_DIR);
+    let cancel = CancelToken::new();
+    let mut engine = ctx.engines.spawn()?;
+    let digest = match paths.kind {
+        ItemKind::Directory => {
+            tree_digest(&expected_from_entries(&read_vault(engine.as_mut(), &vault, password, id, progress, &cancel)?)?)
+        }
+        ItemKind::File => {
+            let (item, tree) = file::read_file_vault(engine.as_mut(), &vault, password, id, true, progress, &cancel)?;
+            tree_digest(&file::FilePlan::new(&item, &tree)?.expected)
+        }
+    };
+    engine.shutdown()?;
+    Ok(digest)
+}
+
+/// [`quarantined_digest`] compared with the verified digest. `Ok(false)` when the vault isn't
+/// whole any more: files are missing, can't be read or differ, as after a deletion that
+/// stopped part-way. A wrong password, storage that can't be reached and anything else that
+/// says nothing about the vault are errors.
+fn read_quarantined(
+    ctx: &OpContext,
+    paths: &RestorePaths,
+    record: &JournalRecord,
+    password: &Secret,
+    progress: &mut dyn ProgressSink,
+) -> LwResult<bool> {
+    match quarantined_digest(ctx, paths, record, password, progress) {
+        Ok(digest) => Ok(record.verified_tree_digest.as_deref() == Some(digest.as_str())),
+        Err(error) if matches!(error.code, ErrorCode::PayloadMissing | ErrorCode::VerificationFailed) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// How putting a quarantined package back went.
+enum PutBack {
+    /// It's back at its own name, and the item opens again.
+    Done,
+    /// The deletion already took part of it (what's named), so it can't come back. Nothing
+    /// was changed.
+    Partial(&'static str),
+}
+
+/// Undo moving the package aside for deletion: rename `.deleting-<op>` back to the package
+/// folder, without replacing anything, once it's proven to be this restore's
+/// ([`check_quarantined`]). At `quarantining` nothing was deleted yet, so its marker and claim
+/// are enough. At `deleting` part of it may already be gone. What the deletion took first
+/// shows without the password ([`taken_from_quarantine`]). Otherwise it's only put back when
+/// its whole vault reads with `password` and matches the verified digest, and the launcher the
+/// deletion may have removed is published again. Otherwise nothing changes.
+fn put_back_quarantined(
+    ctx: &OpContext,
+    paths: &RestorePaths,
+    record: &JournalRecord,
+    password: Option<&Secret>,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<PutBack> {
+    require_absent(&paths.layout.package_dir)?;
+    let deleting = record.phase == "deleting";
+    if deleting {
+        if let Some(what) = taken_from_quarantine(paths, record)? {
+            return Ok(PutBack::Partial(what));
+        }
+        let password = password.ok_or_else(|| {
+            maintenance::recovery(
+                "the package deletion had started, so enter the vault password: Lockwell reads the encrypted package \
+                 moved aside for deletion to check that it's still whole before it puts it back. Nothing was changed",
+            )
+        })?;
+        check_quarantined(paths, record)?;
+        let whole = read_quarantined(ctx, paths, record, password, progress).map_err(|mut error| {
+            if error.code == ErrorCode::AuthFailedOrKeyMetadataInvalid {
+                error.message = format!(
+                    "the password doesn't open the encrypted package moved aside for deletion ({}). Nothing was \
+                     changed. Run recover again with the item's password",
+                    error.message
+                );
+            }
+            error
+        })?;
+        if !whole {
+            return Ok(PutBack::Partial("part of its vault"));
+        }
+    } else {
+        check_quarantined(paths, record)?;
+    }
+    cancel.check()?;
+    // The launcher first: a stop in between leaves the package still aside, and recovery puts
+    // it back again.
+    if deleting && !exists(&paths.launcher)? {
+        let (Some(package), Some(id)) = (record.package_id, record.engine_vault_id) else {
+            return Err(maintenance::recovery("restore journal has no package ID"));
+        };
+        let stem = lockwell_descriptor::classify(&paths.launcher)?.display_name;
+        let descriptor = Descriptor::new(paths.kind, package, id);
+        lockwell_descriptor::publish(&record.parent, &stem, &descriptor, record.operation_id)?;
+    }
+    rename(&paths.tombstone, &paths.layout.package_dir)?;
+    tracing::warn!(
+        package = %lockwell_core::layout::path_tag(&paths.layout.package_dir),
+        "a package moved aside for deletion was put back by recovery"
+    );
+    Ok(PutBack::Done)
+}
+
+/// A package deletion that had started, took part of the package moved aside for it (`what`
+/// is gone from it), and a restored item that changed since, or is gone. Neither direction can
+/// finish: the package can't be put back, and the rest of it is never deleted on the strength
+/// of a restored item that no longer matches. So recovery finishes the operation's record and
+/// leaves what's left of the package as it is, for the user to check. Only a launcher that
+/// still names the package goes, as the deletion removes it before anything of the package.
+/// The restored item was verified against the whole package when the deletion began.
+fn finish_around_partial_package(
+    ctx: &OpContext,
+    paths: &RestorePaths,
+    record: JournalRecord,
+    restored: bool,
+    decision: RecoveryDecision,
+    what: &str,
+) -> LwResult<RecoveryOutcome> {
+    if decision == RecoveryDecision::RollBack {
+        return Err(maintenance::recovery(format!(
+            "the package deletion had started and already removed part of the encrypted package ({what}), so the \
+             restore can't be rolled back"
+        )));
+    }
+    let op = record.operation_id;
+    // The package it names is gone from its place for good, as the deletion would have left
+    // it. Nothing else is touched.
+    remove_launcher_of_deleted_package(paths, &record)?;
+    ctx.journal.complete(op)?;
+    tracing::warn!(
+        package = %lockwell_core::layout::path_tag(&paths.tombstone),
+        "a package deletion that had started was finished by recovery, and what's left of the package was left in place"
+    );
+    let noun = restored_noun(paths.kind);
+    let destination = paths.destination.display();
+    let now = if restored {
+        format!("The {noun} at {destination} changed since")
+    } else {
+        format!("The {noun} is no longer at {destination} (it was moved or deleted after the restore)")
+    };
+    Ok(RecoveryOutcome {
+        operation_id: op,
+        state: ItemState::Unprotected,
+        message: format!(
+            "The {noun} was checked against the encrypted package when its deletion began. {now}. The deletion had \
+             already removed part of the encrypted package ({what}), so Lockwell couldn't put it back, and it deleted \
+             nothing more. What's left of the package is at {}, as the deletion left it, and may not open any more. \
+             Check the {noun}. Once you're sure it holds everything, you can delete that folder yourself",
+            paths.tombstone.display()
+        ),
+    })
+}
+
 /// Refuse to delete a package whose storage holds items no listing shows. Restoring with the
 /// package kept still gets every readable file back and loses nothing, so the message says so.
 fn require_whole_package(engine: &mut dyn VaultEngine, handle: &VaultHandle, cancel: &CancelToken) -> LwResult<()> {
@@ -597,7 +925,9 @@ fn flush_restored(paths: &RestorePaths) -> LwResult<()> {
 /// The package may only be deleted when this launcher is the only one naming it. A folder
 /// with too many entries to look at them all (more than
 /// [`lockwell_descriptor::MAX_ALIAS_SCAN_ENTRIES`]) could hide another launcher, which would
-/// be left pointing at nothing, so it's refused too.
+/// be left pointing at nothing, so it's refused too. The launcher is matched the way the
+/// file system matches names: by its file ID, so a path typed in another letter case on
+/// macOS or Windows is the same launcher.
 fn require_single_launcher(item: &ResolvedPackage) -> LwResult<()> {
     let scan = lockwell_descriptor::scan_aliases(&item.launcher.parent, item.descriptor.package_id)?;
     if !scan.complete {
@@ -611,13 +941,37 @@ fn require_single_launcher(item: &ResolvedPackage) -> LwResult<()> {
         ));
     }
     let aliases = scan.aliases;
-    if aliases.as_slice() != [item.launcher.path.as_path()] {
-        return Err(LwError::new(
+    let launcher = &item.launcher.path;
+    let same_entry = |alias: &Path| {
+        alias == launcher
+            || match (fsx::lstat(alias), fsx::lstat(launcher)) {
+                (Ok(a), Ok(b)) => a.file_id.is_some() && a.file_id == b.file_id,
+                _ => false,
+            }
+    };
+    match aliases.as_slice() {
+        [only] if same_entry(only) => Ok(()),
+        [] | [_] => Err(LwError::new(
             ErrorCode::ItemBusy,
-            "the encrypted package has another launcher or the launcher changed",
-        ));
+            "the launcher changed while the package was being checked, so it wasn't deleted. Try again",
+        )),
+        _ => {
+            let names: Vec<String> = aliases
+                .iter()
+                .filter(|alias| !same_entry(alias))
+                .filter_map(|alias| alias.file_name().map(|name| name.to_string_lossy().into_owned()))
+                .collect();
+            Err(LwError::new(
+                ErrorCode::InvalidSelection,
+                format!(
+                    "another launcher in the folder uses the same encrypted package ({}), and it would be left \
+                     pointing at nothing, so the package can't be deleted. Remove protection and keep the package, \
+                     or delete the other launcher first",
+                    names.join(", ")
+                ),
+            ))
+        }
     }
-    Ok(())
 }
 
 fn delete_package(
@@ -661,39 +1015,13 @@ fn finish_quarantine(
         // marker, claim or vault). The restored folder is what the deletion relies on.
         verify_restored(ctx, paths, tx.record(), progress, &cancel)?;
     } else {
-        let coord = paths.tombstone.join(lockwell_core::layout::COORDINATION_DIR);
-        check_directory_chain(&coord)?;
-        check_marker(&coord, tx.record())?;
-        match coordination::inspect(&coord)? {
-            ClaimStatus::Held(info)
-                if info.operation_id == Some(tx.record().operation_id)
-                    && info.purpose == coordination::ClaimPurpose::Maintenance
-                    && tx.record().claim_token.as_ref().is_some_and(|token| token.ct_eq(&info.token)) => {}
-            _ => return Err(maintenance::recovery("the quarantined package's claim does not match")),
-        }
-        let vault = paths.tombstone.join(lockwell_core::layout::VAULT_DIR);
-        let mut engine = ctx.engines.spawn()?;
-        let digest = match paths.kind {
-            ItemKind::Directory => tree_digest(&expected_from_entries(&read_vault(
-                engine.as_mut(),
-                &vault,
-                password,
-                id,
-                progress,
-                &cancel,
-            )?)?),
-            ItemKind::File => {
-                let (item, tree) =
-                    file::read_file_vault(engine.as_mut(), &vault, password, id, true, progress, &cancel)?;
-                tree_digest(&file::FilePlan::new(&item, &tree)?.expected)
-            }
-        };
-        engine.shutdown()?;
+        check_quarantined(paths, tx.record())?;
+        let digest = quarantined_digest(ctx, paths, tx.record(), password, progress)?;
         if tx.record().verified_tree_digest.as_deref() != Some(digest.as_str()) {
             return Err(maintenance::recovery("the quarantined encrypted tree changed"));
         }
         verify_restored(ctx, paths, tx.record(), progress, &cancel)?;
-        tx.set_marker_dir(Some(&coord));
+        tx.set_marker_dir(Some(&paths.tombstone.join(lockwell_core::layout::COORDINATION_DIR)));
         tx.phase("deleting")?;
     }
     if exists(&paths.launcher)? {
@@ -775,7 +1103,7 @@ mod tests {
     use lockwell_coordinator::{ClaimIds, ClaimPurpose};
     use lockwell_core::NoProgress;
     use lockwell_core::layout::RESERVED_DATA_DIR;
-    use lockwell_engine_api::{MockEngine, VaultEngine};
+    use lockwell_engine_api::{MockController, MockEngine, VaultEngine};
 
     use super::*;
     use crate::context::{EngineFactory, FakePlatform, Fault, ScriptedFaults};
@@ -787,6 +1115,14 @@ mod tests {
     impl EngineFactory for MockFactory {
         fn spawn(&self) -> LwResult<Box<dyn VaultEngine>> {
             Ok(Box::new(MockEngine::new()))
+        }
+    }
+
+    struct SharedMock(MockController);
+
+    impl EngineFactory for SharedMock {
+        fn spawn(&self) -> LwResult<Box<dyn VaultEngine>> {
+            Ok(Box::new(MockEngine::with_controller(self.0.clone())))
         }
     }
 
@@ -1081,6 +1417,212 @@ mod tests {
         let launcher = fx.protect("Fixture data");
         fx.restore(&launcher, "Restored folder", false).unwrap();
         assert!(fx.data_root().join(".conversion").is_dir());
+        assert!(lockwell_descriptor::load(&launcher).is_ok());
+    }
+
+    fn assert_package_back(fx: &Fixture, launcher: &Path, op: OperationId, label: &str) {
+        let item = lockwell_descriptor::load(launcher).unwrap_or_else(|e| panic!("{label}: the item opens: {e}"));
+        assert_eq!(
+            MockEngine::stored_file(&item.layout.vault_dir, "nested/content.txt").unwrap(),
+            b"synthetic sample bytes",
+            "{label}: the package is whole"
+        );
+        assert!(!fx.data_root().join(format!(".deleting-{op}")).exists(), "{label}");
+    }
+
+    /// A remove protection with package deletion that stopped after the package was moved
+    /// aside (`.deleting-<op>`): the launcher found no package, and once the restored folder
+    /// was edited, `--finish` refused too. Recovery puts the package back (no-replace, after
+    /// checking its marker and claim), so the item opens again and keeps its package.
+    #[test]
+    fn a_package_moved_aside_for_deletion_is_put_back() {
+        // Before the deletion started: no password needed, whatever the decision.
+        for decision in [RecoveryDecision::Automatic, RecoveryDecision::RollForward] {
+            let label = format!("quarantining, {decision:?}");
+            let fx = Fixture::new();
+            let launcher = fx.protect("Fixture data");
+            fx.faults.inject("removeProtection:before-deleting", Fault::Crash);
+            assert!(crate::context::is_injected_crash(&fx.restore(&launcher, "Restored folder", true).unwrap_err()));
+            let op = fx.pending_id();
+            assert!(fx.data_root().join(format!(".deleting-{op}")).is_dir(), "{label}: moved aside");
+            assert_eq!(lockwell_descriptor::load(&launcher).unwrap_err().code, ErrorCode::PayloadMissing, "{label}");
+            fs::write(fx.share.join("Restored folder").join("notes.txt"), b"written after the restore").unwrap();
+
+            let result = crate::recover(&fx.ctx, op, None, decision, &mut NoProgress, &CancelToken::new());
+            assert_package_back(&fx, &launcher, op, &label);
+            if decision == RecoveryDecision::RollForward {
+                // The deletion relies on the restored folder, which changed: refused, and the
+                // package is back meanwhile.
+                assert!(result.is_err(), "{label}");
+                fx.recover(RecoveryDecision::Automatic).unwrap();
+            } else {
+                let outcome = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert!(outcome.message.contains("changed after the restore"), "{label}: {}", outcome.message);
+                assert!(outcome.message.contains("Encrypted package remains"), "{label}: {}", outcome.message);
+            }
+            assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}");
+            let item = lockwell_descriptor::load(&launcher).unwrap();
+            assert!(coordination::inspect(&item.layout.coordination_dir).unwrap().is_free(), "{label}");
+            assert!(coordination::read_txn_marker(&item.layout.coordination_dir).unwrap().is_none(), "{label}");
+        }
+
+        // After the deletion started, and got as far as the launcher: put back only with the
+        // password, once the whole quarantined vault reads, and the launcher is published again.
+        let fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        fx.faults.inject("removeProtection:after-deleting", Fault::Crash);
+        assert!(crate::context::is_injected_crash(&fx.restore(&launcher, "Restored folder", true).unwrap_err()));
+        let op = fx.pending_id();
+        fs::remove_file(&launcher).unwrap();
+        fs::write(fx.share.join("Restored folder").join("notes.txt"), b"written after the restore").unwrap();
+        let without =
+            crate::recover(&fx.ctx, op, None, RecoveryDecision::RollForward, &mut NoProgress, &CancelToken::new());
+        assert_eq!(without.unwrap_err().code, ErrorCode::RecoveryRequired);
+        assert!(fx.data_root().join(format!(".deleting-{op}")).is_dir(), "nothing was deleted");
+        let outcome = fx.recover(RecoveryDecision::RollForward).unwrap_err();
+        assert_eq!(outcome.code, ErrorCode::VerificationFailed, "{outcome}");
+        assert_package_back(&fx, &launcher, op, "deleting");
+        let done = fx.recover(RecoveryDecision::Automatic).unwrap();
+        assert!(done.message.contains("Encrypted package remains"), "{}", done.message);
+        assert!(fx.ctx.journal.list().unwrap().is_empty());
+    }
+
+    /// A restored folder that gained a link or an extended attribute (a sync client's
+    /// `com.dropbox.attrs`) since the restore: the scan refuses it, which counts as a change
+    /// when the package is kept, so recovery finishes instead of getting stuck.
+    #[cfg(unix)]
+    #[test]
+    fn restore_recovery_counts_anything_the_scan_refuses_as_a_change() {
+        let mut changes = vec!["link"];
+        if cfg!(target_os = "macos") && Path::new("/usr/bin/xattr").exists() {
+            changes.push("xattr");
+        }
+        for change in changes {
+            let fx = Fixture::new();
+            let launcher = fx.protect("Fixture data");
+            fx.faults.inject("removeProtection:after-published", Fault::Crash);
+            assert!(crate::context::is_injected_crash(&fx.restore(&launcher, "Restored folder", false).unwrap_err()));
+            let restored = fx.share.join("Restored folder");
+            if change == "link" {
+                std::os::unix::fs::symlink("nested", restored.join("a link")).unwrap();
+            } else {
+                let status = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-w", "com.dropbox.attrs", "synthetic"])
+                    .arg(restored.join("nested").join("content.txt"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let outcome = fx.recover(RecoveryDecision::Automatic).unwrap_or_else(|e| panic!("{change}: {e}"));
+            assert!(outcome.message.contains("changed after the restore"), "{change}: {}", outcome.message);
+            assert!(fx.ctx.journal.list().unwrap().is_empty(), "{change}");
+            assert!(lockwell_descriptor::load(&launcher).is_ok(), "{change}: the package is kept");
+            assert!(restored.join("nested").join("content.txt").is_file(), "{change}");
+        }
+    }
+
+    /// A remove protection that failed or was cancelled after it started decrypting rolls back
+    /// in the same run: the decrypted copy in the restoring folder is removed, the claim is
+    /// released, and nothing is left for recovery, so the item opens on every device again.
+    #[test]
+    fn a_failed_or_cancelled_restore_removes_its_decrypted_copy_at_once() {
+        struct CancelAt(&'static str, CancelToken);
+        impl crate::context::FaultInjector for CancelAt {
+            fn at(&self, point: &str) -> Option<Fault> {
+                if point == self.0 {
+                    self.1.cancel();
+                }
+                None
+            }
+        }
+        for (point, how) in [
+            ("removeProtection:after-create-stage", "cancelled"),
+            ("removeProtection:after-create-stage", "failed"),
+            ("removeProtection:after-publishing", "failed"),
+        ] {
+            let label = format!("{how} at {point}");
+            let mut fx = Fixture::new();
+            let launcher = fx.protect("Fixture data");
+            let cancel = CancelToken::new();
+            if how == "cancelled" {
+                fx.ctx.faults = Arc::new(CancelAt(point, cancel.clone()));
+            } else {
+                fx.faults.inject(point, Fault::Fail(ErrorCode::InsufficientSpace));
+            }
+            let error = remove_protection(
+                &fx.ctx,
+                RemoveProtectionRequest {
+                    launcher: launcher.clone(),
+                    password: password(),
+                    destination_name: Some("Restored folder".into()),
+                    delete_package: true,
+                    acknowledged_plaintext: true,
+                },
+                &mut NoProgress,
+                &cancel,
+            )
+            .unwrap_err();
+            let expected = if how == "cancelled" {
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::InsufficientSpace
+            };
+            assert_eq!(error.code, expected, "{label}: {error}");
+            assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}: nothing left for recovery");
+            let names: Vec<String> =
+                fs::read_dir(&fx.share).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            assert!(!names.iter().any(|name| name.contains(".lockwell-restoring-")), "{label}: {names:?}");
+            assert!(!fx.share.join("Restored folder").exists(), "{label}");
+            let item = lockwell_descriptor::load(&launcher).unwrap();
+            assert!(coordination::inspect(&item.layout.coordination_dir).unwrap().is_free(), "{label}");
+            assert!(coordination::read_txn_marker(&item.layout.coordination_dir).unwrap().is_none(), "{label}");
+            fx.ctx.faults = fx.faults.clone();
+            fx.restore(&launcher, "Restored folder", true).unwrap_or_else(|e| panic!("{label}: again: {e}"));
+        }
+    }
+
+    /// A name in the item that can't be restored: the engine names the entry, the restore
+    /// rolls back, and the error still names it for the user (never in its message).
+    #[test]
+    fn a_name_that_cant_be_restored_is_named_in_the_error() {
+        let mut fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        let engines = MockController::new();
+        engines.fail_next_about("exportTree", ErrorCode::PathUnsafe, "nested/Meeting 12:08.txt");
+        fx.ctx.engines = Arc::new(SharedMock(engines));
+        let error = fx.restore(&launcher, "Restored folder", false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PathUnsafe, "{error}");
+        assert_eq!(error.entry().map(lockwell_core::InnerPath::as_str), Some("nested/Meeting 12:08.txt"));
+        assert!(!error.message.contains("Meeting"), "{error}");
+        assert!(fx.ctx.journal.list().unwrap().is_empty(), "rolled back, nothing left for recovery");
+        assert!(!fx.share.join("Restored folder").exists());
+    }
+
+    /// Remove protection with package deletion, with the launcher's path typed in another
+    /// letter case, on a file system that ignores case (macOS and Windows by default): it's the
+    /// same launcher, so the package is deleted. A real second launcher is named in the error.
+    #[test]
+    fn a_launcher_typed_in_another_case_is_the_same_launcher() {
+        let fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        let typed = fx.share.join("FIXTURE DATA.lwfolder");
+        if fs::symlink_metadata(&typed).is_ok() {
+            let outcome = fx.restore(&typed, "Restored folder", true).unwrap();
+            assert_eq!(outcome.package, PackageDisposition::Deleted);
+            assert!(!launcher.exists());
+            assert_eq!(
+                fs::read(fx.share.join("Restored folder/nested/content.txt")).unwrap(),
+                b"synthetic sample bytes"
+            );
+        } else {
+            println!("the file system is case-sensitive here, so only the second launcher is checked");
+        }
+        let fx = Fixture::new();
+        let launcher = fx.protect("Fixture data");
+        fs::copy(&launcher, fx.share.join("Copy.lwfolder")).unwrap();
+        let error = fx.restore(&launcher, "Restored folder", true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSelection, "{error}");
+        assert!(error.message.contains("Copy.lwfolder"), "{error}");
         assert!(lockwell_descriptor::load(&launcher).is_ok());
     }
 }

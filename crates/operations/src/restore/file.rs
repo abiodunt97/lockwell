@@ -321,13 +321,14 @@ pub(super) fn remove_file_protection(
             require_absent(extras)?;
         }
         let bytes = listed.iter().filter(|entry| entry.kind == TreeEntryKind::File).map(|entry| entry.size).sum();
-        let required = lockwell_storage::space::required_bytes_for_protect(bytes, listed.len() as u64);
+        let required =
+            lockwell_storage::space::required_bytes_for_tree(&item.launcher.parent, bytes, listed.len() as u64, 0);
         let available = available_bytes(&item.launcher.parent)
             .map_err(|error| fsx::map_io_error(ErrorCode::UnsupportedFs, "checking restore space", &error))?;
         if available < required {
             return Err(LwError::new(
                 ErrorCode::InsufficientSpace,
-                format!("restore needs {required} bytes, {available} available"),
+                lockwell_storage::space::shortfall_message("removing protection", required, available),
             ));
         }
         // Journals the names before anything is created next to the launcher.
@@ -387,6 +388,15 @@ pub(super) fn remove_file_protection(
         Ok(package) => package,
         Err(error) if tx.record().phase == "claimed" && !crate::context::is_injected_crash(&error) => {
             return Err(maintenance::abort_claimed(ctx, item, &mut tx, error));
+        }
+        Err(error) if !crate::context::is_injected_crash(&error) => {
+            // The names are journaled from `staging` on.
+            return Err(match RestorePaths::new(tx.record()) {
+                Ok(paths) if super::unpublished(&paths, tx.record()) => {
+                    super::abort_staged(ctx, item, &mut tx, &paths, error)
+                }
+                _ => maintenance::failure(&mut tx, error),
+            });
         }
         Err(error) => return Err(maintenance::failure(&mut tx, error)),
     };

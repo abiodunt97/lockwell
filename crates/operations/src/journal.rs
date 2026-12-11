@@ -70,6 +70,12 @@ pub struct JournalRecord {
     /// Protect: whether the user authorised deleting the original after verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_original: Option<bool>,
+    /// Protect with `delete_original`: the cleanup kept the retired original, or part of it,
+    /// because it changed after it was copied or couldn't be read. Journaled with `complete`,
+    /// so recovery at `complete` accepts what's left at the retired name. `None` in records
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_kept: Option<bool>,
     /// Remove protection: whether the user asked to delete the package afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_package: Option<bool>,
@@ -124,6 +130,7 @@ impl JournalRecord {
             original_file_id: None,
             staging_name: None,
             delete_original: None,
+            original_kept: None,
             delete_package: None,
             extra_files_name: None,
             claim_token: None,
@@ -396,6 +403,30 @@ fn encode(record: &JournalRecord) -> LwResult<Vec<u8>> {
 /// Parse and check a record. The error names only the kind of problem and its position:
 /// serde messages can quote content from the file.
 fn decode(bytes: &[u8]) -> LwResult<JournalRecord> {
+    // A record a newer Lockwell wrote may have fields this build doesn't know, so it can't be
+    // parsed. Its schema version says what it is: that version, not damage.
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        #[serde(rename = "schemaVersion")]
+        schema_version: Option<serde_json::Value>,
+    }
+    if let Ok(VersionProbe { schema_version: Some(version) }) = serde_json::from_slice::<VersionProbe>(bytes)
+        && let Some(version) = version.as_u64()
+        && version != u64::from(JOURNAL_SCHEMA_VERSION)
+    {
+        return Err(LwError::new(
+            ErrorCode::UnsupportedFormat,
+            format!(
+                "journal schema version {version} isn't supported: the record was written by {} Lockwell. Recover \
+                 it with that version",
+                if version > u64::from(JOURNAL_SCHEMA_VERSION) {
+                    "a newer"
+                } else {
+                    "another"
+                }
+            ),
+        ));
+    }
     let record: JournalRecord = serde_json::from_slice(bytes).map_err(|e| {
         let problem = match e.classify() {
             serde_json::error::Category::Syntax => "isn't valid JSON",
@@ -519,6 +550,43 @@ mod tests {
         assert_eq!(error.code, ErrorCode::RecoveryRequired);
         assert!(error.message.contains("line 1"), "{}", error.message);
         assert!(!error.message.contains("synthetic quoted content"), "{}", error.message);
+    }
+
+    /// A record a newer Lockwell wrote, with a field this build doesn't know: reported as
+    /// that format (`UNSUPPORTED_FORMAT`), not as an unreadable record, and never deleted.
+    #[test]
+    fn a_record_from_a_newer_lockwell_is_unsupported_not_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(&tmp.path().join("journal")).unwrap();
+        let op = OperationId::new_random();
+        let mut v: serde_json::Value = serde_json::to_value(sample(tmp.path())).unwrap();
+        v["operationId"] = serde_json::Value::String(op.to_canonical());
+        v["schemaVersion"] = serde_json::Value::from(JOURNAL_SCHEMA_VERSION + 1);
+        v["somethingNew"] = serde_json::Value::from(true);
+        let path = j.dir().join(format!("{op}.json"));
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let error = j.load(op).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsupportedFormat, "{error}");
+        assert!(error.message.contains("newer Lockwell"), "{error}");
+        let listed = j.list().unwrap();
+        assert!(matches!(&listed[0], Err((_, e)) if e.code == ErrorCode::UnsupportedFormat), "{listed:?}");
+        assert!(path.exists(), "never deleted");
+    }
+
+    /// `originalKept` is optional: a record written before it existed still reads, and one
+    /// that has it keeps it.
+    #[test]
+    fn original_kept_is_optional() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = sample(tmp.path());
+        r.phase = "complete".into();
+        let old = serde_json::to_value(&r).unwrap();
+        assert!(old.get("originalKept").is_none(), "not written when unset");
+        assert_eq!(decode(&serde_json::to_vec(&old).unwrap()).unwrap(), r);
+        r.original_kept = Some(true);
+        let new = serde_json::to_vec(&r).unwrap();
+        assert!(String::from_utf8_lossy(&new).contains("\"originalKept\":true"));
+        assert_eq!(decode(&new).unwrap().original_kept, Some(true));
     }
 
     #[test]

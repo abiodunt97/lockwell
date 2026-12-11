@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use common::{sample_tree, tree, write};
 use lockwell_core::{CancelToken, ErrorCode};
 use lockwell_storage::remove::{RemoveReport, remove_app_owned_tree, remove_tree_verified};
-use lockwell_storage::scan::{Inventory, ScanPolicy, scan_tree};
+use lockwell_storage::scan::{Inventory, ScanPolicy, diff_inventories, scan_tree};
 
 fn inventory(root: &std::path::Path) -> Inventory {
     scan_tree(root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap()
@@ -33,6 +33,55 @@ fn removes_everything_when_unchanged() {
     assert_eq!(report, RemoveReport { files_removed: 5, dirs_removed: 6 });
     assert!(!root.exists());
     assert!(fs::read_dir(t.path()).unwrap().next().is_none());
+}
+
+/// Linux FAT and exFAT, and CIFS mounted with `noserverino`, give an item a new inode number
+/// each time the kernel loads it, and exFAT doesn't keep the change time it shows. Neither
+/// may make an unchanged folder look changed, and a file put in another's place with the
+/// same size and modification time is still refused (by its creation time). Set
+/// `LOCKWELL_FAT_DIR` to a writable folder on such a drive or mount, and run as root so the
+/// test can make the kernel load everything again. Skipped without one.
+#[test]
+fn a_drive_that_renumbers_inodes_still_removes_only_what_was_verified() {
+    let Some(dir) = std::env::var_os("LOCKWELL_FAT_DIR") else {
+        println!("SKIPPED: set LOCKWELL_FAT_DIR to a folder on a FAT or exFAT drive");
+        return;
+    };
+    // The kernel forgets every folder and file nothing holds open, so each is loaded again.
+    let forget = || {
+        let _ = std::process::Command::new("sync").status();
+        if fs::write("/proc/sys/vm/drop_caches", "2").is_err() {
+            println!("can't drop the kernel's caches (not root), so inode numbers may not change");
+        }
+    };
+    let t = tempfile::Builder::new().prefix("lockwell-fat-").tempdir_in(dir).unwrap();
+    let root = sample_tree(&t.path().join("r"));
+    let expected = inventory(&root);
+    #[cfg(target_os = "linux")]
+    assert!(expected.entries.iter().all(|e| e.file_id.is_none()), "{:?}", expected.entries);
+    forget();
+    assert!(diff_inventories(&expected, &inventory(&root)).is_empty());
+    forget();
+    assert_eq!(remove(&root, &expected).unwrap(), RemoveReport { files_removed: 5, dirs_removed: 4 });
+    assert!(!root.exists());
+
+    // A file put in another's place with the same size and modification time.
+    let root = sample_tree(&t.path().join("r2"));
+    let expected = inventory(&root);
+    std::thread::sleep(Duration::from_millis(50));
+    let modified = fs::metadata(root.join("a.txt")).unwrap().modified().unwrap();
+    write(&root.join("a.new"), b"ALPHA");
+    fs::File::options().write(true).open(root.join("a.new")).unwrap().set_modified(modified).unwrap();
+    fs::rename(root.join("a.new"), root.join("a.txt")).unwrap();
+    forget();
+    let err = remove(&root, &expected).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SourceChanged, "{}", err.message);
+    assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"ALPHA");
+
+    // An app-owned tree goes as a whole.
+    forget();
+    remove_app_owned_tree(&root).unwrap();
+    assert!(!root.exists());
 }
 
 #[test]

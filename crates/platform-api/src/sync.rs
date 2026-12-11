@@ -8,11 +8,19 @@
 //! item lives in such a folder.
 //!
 //! [`sync_service`] looks at the folder and every folder above it for what the common
-//! services leave there. It reads names, links and settings, and never opens a file in the
-//! folder. A service it doesn't know isn't found.
+//! services leave there. It reads names, links, folder listings and settings, and never
+//! opens a file in the folder. A service it doesn't know isn't found.
 //!
-//! * Every platform: the marker files of Dropbox, Syncthing, Resilio Sync, Nextcloud,
-//!   ownCloud and Google Drive's mirrored My Drive.
+//! It checks the path as given and the path with every link resolved, which on macOS also
+//! has each name in the case the volume keeps. So a link into a sync folder, another letter
+//! case and macOS's `/System/Volumes/Data/Users/…` form of a path are found too. The home
+//! folder and the sync roots the environment names compare by identity (device and inode,
+//! or volume and file ID on Windows), not by spelling. When a link on the way can't be
+//! followed, a sync folder behind it can't be ruled out, so the folder counts as synced.
+//!
+//! * Every platform: the marker files of Dropbox, Syncthing, Resilio Sync, Nextcloud and
+//!   ownCloud (their sync journal, `.sync_<hex>.db`), Google Drive's mirrored My Drive,
+//!   Synology Drive, MEGA, FreeFileSync and OneDrive's classic client ([`MARKERS`]).
 //! * Windows: every sync root registered with the Cloud Files API
 //!   (`CfGetSyncRootInfoByPath`), which is how OneDrive (every personal and work account,
 //!   and SharePoint and Teams libraries synced through it), iCloud for Windows, Dropbox, Box
@@ -24,7 +32,9 @@
 //! * macOS: iCloud Drive (`~/Library/Mobile Documents`), the `~/Library/CloudStorage`
 //!   folder every File Provider service uses, and `~/Desktop` and `~/Documents` when
 //!   iCloud's "Desktop & Documents Folders" is on (see [`icloud_syncs_home_folder`]).
-//! * Linux: the markers only.
+//! * Linux: the markers, and the folder the OneDrive client for Linux syncs: `sync_dir` in
+//!   its settings (`$XDG_CONFIG_HOME/onedrive/config`), or `~/OneDrive` once it's set up
+//!   ([`linux_onedrive_root`]).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -44,6 +54,11 @@ pub fn sync_service(dir: &Path) -> Option<String> {
     sync_service_with(dir, &env_roots(), home.as_deref(), &finder_setting)
 }
 
+/// The service named when the folder's real location can't be worked out: a link on the
+/// way leads nowhere or can't be followed, or a folder on the way can't be read. A sync
+/// folder behind it can't be ruled out, so the folder counts as synced.
+const UNRESOLVED: &str = "a sync service";
+
 /// [`sync_service`] without the Windows API calls, with the environment's sync folders,
 /// the home folder and Finder's settings passed in, so tests can set them.
 fn sync_service_with(
@@ -52,10 +67,20 @@ fn sync_service_with(
     home: Option<&Path>,
     finder: &dyn Fn(&str) -> Option<bool>,
 ) -> Option<String> {
-    if let Some(name) = by_environment(dir, roots) {
+    // The folders on the way to `dir` as given and as it really is, each once.
+    let real = real_path(dir);
+    let mut folders: Vec<&Path> = Vec::new();
+    for form in std::iter::once(dir).chain(real.as_deref()) {
+        for folder in form.ancestors() {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    if let Some(name) = by_environment(&folders, roots) {
         return Some(name.to_string());
     }
-    for folder in dir.ancestors() {
+    for folder in &folders {
         if let Some(name) = by_marker(folder) {
             return Some(name.to_string());
         }
@@ -68,35 +93,179 @@ fn sync_service_with(
             return Some("iCloud Drive".into());
         }
     }
+    // Listing folders costs more than looking up a name, so it comes last.
+    if folders.iter().any(|folder| holds_sync_journal(folder)) {
+        return Some("Nextcloud or ownCloud".into());
+    }
+    if real.is_none() && holds_a_link(dir) {
+        return Some(UNRESOLVED.into());
+    }
     None
 }
 
-/// The sync folders the environment names: `%OneDrive%`, `%OneDriveConsumer%` and
-/// `%OneDriveCommercial%` on Windows.
-fn env_roots() -> Vec<(PathBuf, &'static str)> {
-    if !cfg!(windows) {
-        return Vec::new();
+/// Where `dir` really is: links resolved, `.` and `..` gone, and on macOS each name in the
+/// case the volume keeps (`/users/ME/library` is `/Users/me/Library`). Folders at the end
+/// that don't exist are kept as given, since they can't be links. `None` when it can't be
+/// worked out.
+fn real_path(dir: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = dir;
+    while let Err(error) = std::fs::symlink_metadata(existing) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
     }
-    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|path| (path, "OneDrive"))
-        .collect()
+    let mut real = std::fs::canonicalize(existing).ok()?;
+    real.extend(missing.iter().rev());
+    Some(real)
 }
 
-/// The service whose root holds `dir`. Both sides are canonicalised when they exist (long
-/// names, the `\\?\` form, links resolved), and also compared as given.
-fn by_environment(dir: &Path, roots: &[(PathBuf, &'static str)]) -> Option<&'static str> {
-    let canonical_dir = std::fs::canonicalize(dir).ok();
+/// True when a folder on the way to `dir` is a link (on Windows any reparse point), or
+/// can't be read for a reason other than not being there.
+fn holds_a_link(dir: &Path) -> bool {
+    dir.ancestors().any(|folder| match std::fs::symlink_metadata(folder) {
+        #[cfg(unix)]
+        Ok(md) => md.file_type().is_symlink(),
+        #[cfg(windows)]
+        Ok(md) => crate::win::is_link_or_reparse(&md),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
+/// What `path` leads to, links followed: device and inode on macOS and Linux, volume serial
+/// number and file ID on Windows. `None` when it can't be read.
+fn folder_id(path: &Path) -> Option<(u64, u128)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|md| (md.dev(), u128::from(md.ino())))
+    }
+    #[cfg(windows)]
+    {
+        crate::win::file_id(path)
+    }
+}
+
+/// The sync folders the environment names: `%OneDrive%`, `%OneDriveConsumer%` and
+/// `%OneDriveCommercial%` on Windows, and the OneDrive client's folder on Linux.
+fn env_roots() -> Vec<(PathBuf, &'static str)> {
+    #[cfg(windows)]
+    {
+        ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|path| (path, "OneDrive"))
+            .collect()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let lookup = |key: &str| std::env::var_os(key);
+        let Some(home) = crate::unix::home_dir(&lookup) else { return Vec::new() };
+        let config_home = lookup("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        linux_onedrive_root(&config_home, &home).map(|root| (root, "OneDrive")).into_iter().collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Vec::new()
+    }
+}
+
+/// Most bytes of the OneDrive client's settings that are read. Its own file is a few KiB.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const ONEDRIVE_CONFIG_LIMIT: u64 = 64 * 1024;
+
+/// The folder the OneDrive client for Linux (abraunegg/onedrive) syncs: `sync_dir` in
+/// `<config_home>/onedrive/config`, or its default `~/OneDrive` when its settings folder is
+/// there without one. `None` when the client isn't set up for this user. Other settings
+/// folders (`--confdir`, for a second account) aren't looked for.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_onedrive_root(config_home: &Path, home: &Path) -> Option<PathBuf> {
+    let folder = config_home.join("onedrive");
+    if !std::fs::metadata(&folder).is_ok_and(|md| md.is_dir()) {
+        return None;
+    }
+    let named =
+        read_small_file(&folder.join("config"), ONEDRIVE_CONFIG_LIMIT).and_then(|text| onedrive_sync_dir(&text, home));
+    Some(named.unwrap_or_else(|| home.join("OneDrive")))
+}
+
+/// The text of the regular file at `path` when it has at most `limit` bytes and is UTF-8.
+/// A link is followed, since people keep settings in a dotfiles folder and link to them,
+/// but only a regular file is read: the type is checked on the open file, and the open
+/// doesn't wait, so a FIFO or a device put there can't stall or flood the check.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn read_small_file(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    let md = file.metadata().ok()?;
+    if !md.is_file() || md.len() > limit {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= limit).then_some(text)
+}
+
+/// The `sync_dir` the OneDrive client's settings name, with `~` or `$HOME` at the start
+/// replaced by `home`. Lines are `key = "value"`, and `#` starts a comment line. The last
+/// setting wins, as in the client. `None` when there is none or it isn't absolute.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn onedrive_sync_dir(text: &str, home: &Path) -> Option<PathBuf> {
+    let value = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.starts_with(';'))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "sync_dir")
+        .map(|(_, value)| value.trim())
+        .next_back()?;
+    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+    let rest = ["~", "${HOME}", "$HOME"].iter().find_map(|prefix| value.strip_prefix(prefix));
+    let path = match rest {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        // `~user/…` and `$HOMEDIR/…` aren't this user's home.
+        Some(_) => return None,
+        None => PathBuf::from(value),
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// The service whose root is one of `folders` (the folders on the way to an item). They
+/// compare as given, with the root canonicalised (long names, the `\\?\` form, links
+/// resolved), and by identity, so any spelling that leads to the root counts.
+fn by_environment(folders: &[&Path], roots: &[(PathBuf, &'static str)]) -> Option<&'static str> {
+    if roots.is_empty() {
+        return None;
+    }
+    let ids: Vec<_> = folders.iter().map(|folder| folder_id(folder)).collect();
     roots
         .iter()
         .find(|(root, _)| {
             let canonical_root = std::fs::canonicalize(root).ok();
-            within(dir, root) || matches!((&canonical_dir, &canonical_root), (Some(d), Some(r)) if within(d, r))
+            let root_id = folder_id(root);
+            let spelled = |folder: &&Path| {
+                same_spelling(folder, root) || canonical_root.as_deref().is_some_and(|r| same_spelling(folder, r))
+            };
+            folders.iter().any(spelled) || root_id.is_some_and(|root_id| ids.contains(&Some(root_id)))
         })
         .map(|(_, name)| *name)
+}
+
+/// True when `a` and `b` are spelled the same, as [`within`] compares.
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    within(a, b) && within(b, a)
 }
 
 /// True when `dir` is `root` or inside it. Components compare without case on Windows.
@@ -117,31 +286,92 @@ fn within(dir: &Path, root: &Path) -> bool {
     !root.is_empty() && dir.len() >= root.len() && dir[..root.len()] == root[..]
 }
 
+/// What has to be at a marker's name for it to count.
+#[derive(Debug, Clone, Copy)]
+enum Marker {
+    /// Anything, a file or a folder.
+    Any,
+    /// A file. A folder of that name is something else.
+    File,
+    /// A folder that holds at least 1 of these names.
+    FolderWith(&'static [&'static str]),
+}
+
 /// Files and folders that sync services keep in the top folder they sync.
-const MARKERS: [(&str, &str); 9] = [
-    (".dropbox", "Dropbox"),
-    (".dropbox.cache", "Dropbox"),
-    (".stfolder", "Syncthing"),
-    (".sync", "Resilio Sync"),
-    (".owncloudsync.log", "Nextcloud or ownCloud"),
-    (".nextcloudsync.log", "Nextcloud"),
-    (".sync_journal.db", "Nextcloud or ownCloud"),
+const MARKERS: [(&str, Marker, &str); 14] = [
+    // Dropbox keeps a `.dropbox` file in its folder. `~/.dropbox` is the folder of its own
+    // settings on macOS and Linux, which says nothing about the home folder.
+    (".dropbox", Marker::File, "Dropbox"),
+    (".dropbox.cache", Marker::Any, "Dropbox"),
+    (".stfolder", Marker::Any, "Syncthing"),
+    // Resilio Sync's `.sync` folder holds the folder's `ID` and its `IgnoreList`. Other
+    // programs make `.sync` folders too, and Resilio keeps its own settings in one on Linux.
+    (".sync", Marker::FolderWith(&["ID", "IgnoreList"]), "Resilio Sync"),
+    (".owncloudsync.log", Marker::Any, "Nextcloud or ownCloud"),
+    (".nextcloudsync.log", Marker::Any, "Nextcloud"),
+    (".sync_journal.db", Marker::Any, "Nextcloud or ownCloud"),
     // Google Drive for desktop's working folders in a mirrored My Drive.
-    (".tmp.drivedownload", "Google Drive"),
-    (".tmp.driveupload", "Google Drive"),
+    (".tmp.drivedownload", Marker::Any, "Google Drive"),
+    (".tmp.driveupload", Marker::Any, "Google Drive"),
+    // Synology Drive Client's working folder in each folder it syncs.
+    (".SynologyWorkingDirectory", Marker::Any, "Synology Drive"),
+    // MEGA's local rubbish folder in each folder it syncs, on macOS and Linux.
+    (".debris", Marker::Any, "MEGA"),
+    // FreeFileSync's database in both folders of a 2-way sync: `.sync.ffs_db` from current
+    // versions, `sync.ffs_db` from older ones. RealTimeSync can run it on every change.
+    (".sync.ffs_db", Marker::File, "FreeFileSync"),
+    ("sync.ffs_db", Marker::File, "FreeFileSync"),
+    // The OneDrive client's file in the top folder it syncs, from before it moved to
+    // ~/Library/CloudStorage on macOS (also seen on Windows).
+    (".849C9593-D756-4E56-8D6E-42412F2A707B", Marker::Any, "OneDrive"),
 ];
 
 fn by_marker(folder: &Path) -> Option<&'static str> {
     // `symlink_metadata` only reads the folder's entry for the name: no file is opened, and a
     // link isn't followed.
-    MARKERS.iter().find(|(marker, _)| std::fs::symlink_metadata(folder.join(marker)).is_ok()).map(|(_, name)| *name)
+    let entry = |name: &str| std::fs::symlink_metadata(folder.join(name)).ok();
+    MARKERS
+        .iter()
+        .find(|(name, marker, _)| match marker {
+            Marker::Any => entry(name).is_some(),
+            Marker::File => entry(name).is_some_and(|md| md.is_file()),
+            Marker::FolderWith(inside) => {
+                entry(name).is_some_and(|md| md.is_dir())
+                    && inside.iter().any(|inner| std::fs::symlink_metadata(folder.join(name).join(inner)).is_ok())
+            }
+        })
+        .map(|(_, _, service)| *service)
 }
 
-/// Folders a service is known by from where they are.
+/// True when `folder` holds the sync journal of a Nextcloud or ownCloud client. Its name
+/// holds a hash ([`is_sync_journal`]), so the folder is listed. Only names are read. A
+/// folder that can't be listed holds none.
+fn holds_sync_journal(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| entry.file_name().to_str().is_some_and(is_sync_journal))
+    })
+}
+
+/// The sync journal of a Nextcloud or ownCloud client, `.sync_<hex>.db` in current ones
+/// (`._sync_<hex>.db` in ownCloud 2.3 and 2.4), or SQLite's `-wal` or `-shm` file next to it.
+/// `.sync_journal.db`, from older clients, is in [`MARKERS`].
+fn is_sync_journal(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".sync_").or_else(|| name.strip_prefix("._sync_")) else {
+        return false;
+    };
+    let rest = rest.strip_suffix("-wal").or_else(|| rest.strip_suffix("-shm")).unwrap_or(rest);
+    rest.strip_suffix(".db").is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Folders a service is known by from where they are. Names compare without case: the
+/// path may be typed in another case than the volume keeps.
 fn by_location(folder: &Path, home: Option<&Path>) -> Option<String> {
     let name = folder.file_name().and_then(OsStr::to_str)?;
-    let parent = folder.parent().and_then(Path::file_name).and_then(OsStr::to_str);
-    let grandparent = folder.parent().and_then(Path::parent).and_then(Path::file_name).and_then(OsStr::to_str);
+    let named = |folder: Option<&Path>, expected: &str| {
+        folder.and_then(Path::file_name).and_then(OsStr::to_str).is_some_and(|n| n.eq_ignore_ascii_case(expected))
+    };
+    let parent = folder.parent();
+    let grandparent = parent.and_then(Path::parent);
     if cfg!(windows) && name.eq_ignore_ascii_case("iCloudDrive") {
         return Some("iCloud Drive".into());
     }
@@ -149,31 +379,30 @@ fn by_location(folder: &Path, home: Option<&Path>) -> Option<String> {
     // and Sync, its predecessor, used `Google Drive` there.
     if cfg!(windows)
         && (name.eq_ignore_ascii_case("My Drive") || name.eq_ignore_ascii_case("Google Drive"))
-        && home.zip(folder.parent()).is_some_and(|(home, parent)| same_folder(parent, home))
+        && home.zip(parent).is_some_and(|(home, parent)| same_folder(parent, home))
     {
         return Some("Google Drive".into());
     }
-    if parent == Some("Mobile Documents") && grandparent == Some("Library") {
+    if named(parent, "Mobile Documents") && named(grandparent, "Library") {
         return Some("iCloud Drive".into());
     }
     // macOS File Provider folders: ~/Library/CloudStorage/<Service>-<account>.
-    if parent == Some("CloudStorage") && grandparent == Some("Library") {
+    if named(parent, "CloudStorage") && named(grandparent, "Library") {
         let service = name.split('-').next().filter(|service| !service.is_empty()).unwrap_or("a cloud service");
-        return Some(match service {
-            "GoogleDrive" => "Google Drive".to_string(),
-            other => other.to_string(),
+        return Some(if service.eq_ignore_ascii_case("GoogleDrive") {
+            "Google Drive".to_string()
+        } else {
+            service.to_string()
         });
     }
     None
 }
 
-/// The same folder, as [`within`] compares, canonicalised when possible.
+/// The same folder: spelled the same ([`same_spelling`]), or the same identity
+/// ([`folder_id`]), so links, letter case and macOS's `/System/Volumes/Data` form of a path
+/// don't matter.
 fn same_folder(a: &Path, b: &Path) -> bool {
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    (within(a, b) && within(b, a)) || {
-        let (a, b) = (canonical(a), canonical(b));
-        within(&a, &b) && within(&b, &a)
-    }
+    same_spelling(a, b) || folder_id(a).is_some_and(|id| folder_id(b) == Some(id))
 }
 
 /// macOS: true when `folder` is `~/Desktop` or `~/Documents` and iCloud Drive's "Desktop &
@@ -406,6 +635,269 @@ mod tests {
         assert_eq!(sync_service(onedrive).as_deref(), Some("OneDrive"));
         let icloud = Path::new("/Users/someone/Library/Mobile Documents/com~apple~CloudDocs/Notes");
         assert_eq!(sync_service(icloud).as_deref(), Some("iCloud Drive"));
+        // Typed in another case than the volume keeps, which macOS's volumes accept.
+        let lower = Path::new("/users/someone/library/cloudstorage/googledrive-someone@example.com/My Drive");
+        assert_eq!(sync_service(lower).as_deref(), Some("Google Drive"));
+        let upper = Path::new("/USERS/SOMEONE/LIBRARY/MOBILE DOCUMENTS/com~apple~CloudDocs/Notes");
+        assert_eq!(sync_service(upper).as_deref(), Some("iCloud Drive"));
+    }
+
+    /// Synology Drive, MEGA, FreeFileSync (both database names) and OneDrive's classic
+    /// client leave these in the top folder they sync.
+    #[test]
+    fn more_services_are_found_by_their_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, (marker, folder, service)) in [
+            (".SynologyWorkingDirectory", true, "Synology Drive"),
+            (".debris", true, "MEGA"),
+            (".sync.ffs_db", false, "FreeFileSync"),
+            ("sync.ffs_db", false, "FreeFileSync"),
+            (".849C9593-D756-4E56-8D6E-42412F2A707B", false, "OneDrive"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = tmp.path().join(i.to_string());
+            let inner = root.join("Work").join("Taxes");
+            std::fs::create_dir_all(&inner).unwrap();
+            assert_eq!(sync_service_with(&inner, &[], None, &none), None, "{marker}");
+            if folder {
+                std::fs::create_dir(root.join(marker)).unwrap();
+            } else {
+                std::fs::write(root.join(marker), b"").unwrap();
+            }
+            assert_eq!(sync_service_with(&inner, &[], None, &none).as_deref(), Some(service), "{marker}");
+        }
+    }
+
+    /// Folders of the services' own settings share a marker's name: `~/.dropbox` (Dropbox's
+    /// settings on macOS and Linux) and a `.sync` folder that isn't Resilio's don't make the
+    /// home folder synced. The real markers still count.
+    #[test]
+    fn settings_folders_named_like_markers_dont_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let inner = home.join("Projects").join("Taxes");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(home.join(".dropbox").join("instance1")).unwrap();
+        std::fs::write(home.join(".dropbox").join("info.json"), b"{}").unwrap();
+        std::fs::create_dir_all(home.join(".sync")).unwrap();
+        std::fs::write(home.join(".sync").join("settings.dat"), b"").unwrap();
+        std::fs::create_dir_all(home.join(".sync.ffs_db")).unwrap();
+        assert_eq!(sync_service_with(&inner, &[], None, &none), None);
+
+        let resilio = tmp.path().join("Shared");
+        std::fs::create_dir_all(resilio.join(".sync")).unwrap();
+        std::fs::write(resilio.join(".sync").join("ID"), b"").unwrap();
+        assert_eq!(sync_service_with(&resilio, &[], None, &none).as_deref(), Some("Resilio Sync"));
+        let dropbox = home.join("Dropbox");
+        std::fs::create_dir_all(&dropbox).unwrap();
+        std::fs::write(dropbox.join(".dropbox"), b"{\"tag\": \"dropbox\"}").unwrap();
+        assert_eq!(sync_service_with(&dropbox.join("Taxes"), &[], None, &none).as_deref(), Some("Dropbox"));
+    }
+
+    /// The OneDrive client for Linux: `sync_dir` in its settings, `~` and `$HOME` replaced,
+    /// the last one winning, comments skipped. Unix only: `/home/…` isn't absolute on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn the_linux_onedrive_settings_are_read() {
+        let home = Path::new("/home/sam");
+        let read = |text: &str| onedrive_sync_dir(text, home);
+        assert_eq!(read("# sync_dir = \"~/Elsewhere\"\n"), None);
+        assert_eq!(read("sync_dir = \"~/OneDrive Work\"\n"), Some(PathBuf::from("/home/sam/OneDrive Work")));
+        assert_eq!(read("  sync_dir=\"/data/od\"  \n"), Some(PathBuf::from("/data/od")));
+        assert_eq!(read("sync_dir = \"$HOME/od\""), Some(PathBuf::from("/home/sam/od")));
+        assert_eq!(read("sync_dir = \"${HOME}/od\""), Some(PathBuf::from("/home/sam/od")));
+        assert_eq!(read("sync_dir = \"~\""), Some(PathBuf::from("/home/sam")));
+        assert_eq!(read("sync_dir = \"/a\"\nsync_dir = \"/b\"\n"), Some(PathBuf::from("/b")));
+        assert_eq!(read("skip_dir = \"/x\"\nsync_dir_extra = \"/y\"\n"), None);
+        // Not this user's home, or not absolute.
+        assert_eq!(read("sync_dir = \"~alex/od\""), None);
+        assert_eq!(read("sync_dir = \"$HOMEDIR/od\""), None);
+        assert_eq!(read("sync_dir = \"od\""), None);
+    }
+
+    /// The client's folder is found when it's set up: from its settings, or its default
+    /// `~/OneDrive`. Without its settings folder nothing is.
+    #[test]
+    fn the_linux_onedrive_folder_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let config = home.join(".config");
+        std::fs::create_dir_all(&config).unwrap();
+        assert_eq!(linux_onedrive_root(&config, &home), None, "not set up");
+        let settings = config.join("onedrive");
+        std::fs::create_dir(&settings).unwrap();
+        assert_eq!(linux_onedrive_root(&config, &home), Some(home.join("OneDrive")), "the default");
+        std::fs::write(settings.join("config"), "# Configuration for OneDrive Linux Client\nsync_dir = \"~/Cloud\"\n")
+            .unwrap();
+        let root = linux_onedrive_root(&config, &home).unwrap();
+        assert_eq!(root, home.join("Cloud"));
+        // Then items in it count as synced.
+        let inner = root.join("Work");
+        std::fs::create_dir_all(&inner).unwrap();
+        let roots = vec![(root, "OneDrive")];
+        assert_eq!(sync_service_with(&inner, &roots, None, &none).as_deref(), Some("OneDrive"));
+        // A settings file that's too large isn't read, and the default stands in for it.
+        std::fs::write(settings.join("config"), "#".repeat(ONEDRIVE_CONFIG_LIMIT as usize + 1)).unwrap();
+        assert_eq!(linux_onedrive_root(&config, &home), Some(home.join("OneDrive")));
+    }
+
+    /// Settings are read only from a regular file, through a link (dotfiles), with a size
+    /// limit. A FIFO there neither stalls nor counts.
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_read_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config");
+        std::fs::write(&file, "sync_dir = \"/x\"\n").unwrap();
+        assert_eq!(read_small_file(&file, 64).as_deref(), Some("sync_dir = \"/x\"\n"));
+        assert_eq!(read_small_file(&file, 4), None, "too large");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_small_file(&link, 64).is_some(), "a dotfiles link is followed");
+        assert_eq!(read_small_file(tmp.path(), 64), None, "a folder");
+        let fifo = tmp.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small_file(&fifo, 64), None, "a FIFO, without waiting for a writer");
+        std::fs::write(tmp.path().join("binary"), [0xff, 0xfe]).unwrap();
+        assert_eq!(read_small_file(&tmp.path().join("binary"), 64), None, "not UTF-8");
+    }
+
+    /// Nextcloud's and ownCloud's current clients name their journal after a hash.
+    #[test]
+    fn nextcloud_journals_with_a_hash_are_found() {
+        for name in [
+            ".sync_8a3f1b2c4d5e.db",
+            ".sync_8A3F1B2C4D5E.db",
+            ".sync_8a3f1b2c4d5e.db-wal",
+            ".sync_8a3f1b2c4d5e.db-shm",
+            "._sync_0123456789ab.db",
+        ] {
+            assert!(is_sync_journal(name), "{name}");
+        }
+        for name in [
+            ".sync_.db",
+            ".sync_notes.db",
+            ".sync_8a3f1b2c4d5e.db.bak",
+            ".sync_8a3f1b2c4d5e.sqlite",
+            "sync_8a3f1b2c4d5e.db",
+            ".sync_8a3f.db-journal-x",
+            ".syncthing.tmp",
+        ] {
+            assert!(!is_sync_journal(name), "{name}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for (folder, journal) in
+            [("Nextcloud", ".sync_8a3f1b2c4d5e.db"), ("ownCloud", "._sync_0123456789ab.db"), ("Wal", ".sync_ab.db-wal")]
+        {
+            let root = tmp.path().join(folder);
+            let inner = root.join("Work").join("Taxes");
+            std::fs::create_dir_all(&inner).unwrap();
+            assert_eq!(sync_service_with(&inner, &[], None, &none), None);
+            std::fs::write(root.join(journal), b"").unwrap();
+            assert_eq!(
+                sync_service_with(&inner, &[], None, &none).as_deref(),
+                Some("Nextcloud or ownCloud"),
+                "{journal}"
+            );
+        }
+        let plain = tmp.path().join("Plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join(".sync_notes.db"), b"").unwrap();
+        assert_eq!(sync_service_with(&plain, &[], None, &none), None);
+    }
+
+    /// A link on the way into a sync folder counts: the folder is also checked with every
+    /// link resolved, so the sync root above the link's target is found.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_sync_folder_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let synced = tmp.path().join("data").join("Sync");
+        let work = synced.join("Projects").join("Work");
+        std::fs::create_dir_all(work.join("Taxes")).unwrap();
+        std::fs::create_dir(synced.join(".stfolder")).unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&work, home.join("Work")).unwrap();
+        assert_eq!(sync_service_with(&home.join("Work"), &[], None, &none).as_deref(), Some("Syncthing"));
+        assert_eq!(sync_service_with(&home.join("Work").join("Taxes"), &[], None, &none).as_deref(), Some("Syncthing"));
+        // A link to the link.
+        std::os::unix::fs::symlink(home.join("Work"), tmp.path().join("again")).unwrap();
+        assert_eq!(sync_service_with(&tmp.path().join("again"), &[], None, &none).as_deref(), Some("Syncthing"));
+
+        // Dropbox on macOS: `~/Dropbox` is a link into `~/Library/CloudStorage`, which has no
+        // marker file.
+        let cloud = home.join("Library").join("CloudStorage").join("Dropbox");
+        std::fs::create_dir_all(cloud.join("Taxes")).unwrap();
+        std::os::unix::fs::symlink(&cloud, home.join("Dropbox")).unwrap();
+        assert_eq!(
+            sync_service_with(&home.join("Dropbox").join("Taxes"), &[], None, &none).as_deref(),
+            Some("Dropbox")
+        );
+
+        let elsewhere = tmp.path().join("Elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, home.join("Plain")).unwrap();
+        assert_eq!(sync_service_with(&home.join("Plain"), &[], None, &none), None);
+    }
+
+    /// A folder whose real location can't be worked out, because a link on the way leads
+    /// nowhere or in a circle, counts as synced. A folder that simply doesn't exist yet
+    /// doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cant_be_followed_counts_as_synced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert_eq!(sync_service_with(&a.join("Taxes"), &[], None, &none).as_deref(), Some(UNRESOLVED));
+        let dangling = tmp.path().join("dangling");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &dangling).unwrap();
+        assert_eq!(sync_service_with(&dangling.join("Taxes"), &[], None, &none).as_deref(), Some(UNRESOLVED));
+        assert_eq!(sync_service_with(&tmp.path().join("missing").join("Taxes"), &[], None, &none), None);
+        assert_eq!(
+            real_path(&tmp.path().join("missing").join("Taxes")),
+            Some(real_path(tmp.path()).unwrap().join("missing").join("Taxes"))
+        );
+    }
+
+    /// macOS: `/System/Volumes/Data/Users/…` is the same folder as `/Users/…` (a firmlink, not
+    /// a link, so canonicalising doesn't change it), and the home folder may be typed in
+    /// another case. The home folder and sync roots compare by device and inode.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn other_spellings_of_the_home_folder_are_found_on_macos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = base.join("someone");
+        std::fs::create_dir_all(home.join("Desktop").join("Taxes")).unwrap();
+        let desktop_on = |key: &str| Some(key == "FXICloudDriveDesktop");
+        let firm = Path::new("/System/Volumes/Data").join(base.strip_prefix("/").unwrap());
+        assert!(firm.join("someone").is_dir(), "{} must be the same folder", firm.display());
+        let check = |dir: &Path| sync_service_with(dir, &[], Some(&home), &desktop_on);
+        assert_eq!(check(&home.join("Desktop").join("Taxes")).as_deref(), Some("iCloud Drive"));
+        assert_eq!(check(&firm.join("someone").join("Desktop").join("Taxes")).as_deref(), Some("iCloud Drive"));
+        // Only on a volume that ignores case, as macOS's are unless formatted otherwise.
+        let upper = PathBuf::from(home.to_string_lossy().to_uppercase());
+        if upper.is_dir() {
+            assert_eq!(check(&upper.join("DESKTOP").join("Taxes")).as_deref(), Some("iCloud Drive"));
+        }
+        // The home folder itself given in the other form.
+        let firm_home = firm.join("someone");
+        let check_firm = |dir: &Path| sync_service_with(dir, &[], Some(&firm_home), &desktop_on);
+        assert_eq!(check_firm(&home.join("Desktop").join("Taxes")).as_deref(), Some("iCloud Drive"));
+        assert_eq!(check_firm(&home.join("Projects")), None);
+
+        let onedrive = home.join("OneDrive");
+        std::fs::create_dir_all(onedrive.join("Team")).unwrap();
+        let roots = vec![(onedrive.clone(), "OneDrive")];
+        let firm_team = firm.join("someone").join("OneDrive").join("Team");
+        assert_eq!(sync_service_with(&firm_team, &roots, None, &none).as_deref(), Some("OneDrive"));
     }
 
     /// A sync root the environment names is found under any spelling that leads to it:
@@ -432,6 +924,11 @@ mod tests {
         {
             let upper = PathBuf::from(inner.to_string_lossy().to_uppercase());
             assert_eq!(sync_service_with(&upper, &roots, None, &none).as_deref(), Some("OneDrive"));
+            let junction = tmp.path().join("od-junction");
+            crate::test_support::create_junction(&junction, &onedrive);
+            assert_eq!(sync_service_with(&junction.join("Team"), &roots, None, &none).as_deref(), Some("OneDrive"));
+            assert_eq!(folder_id(&junction), folder_id(&onedrive));
+            assert_ne!(folder_id(&sibling), folder_id(&onedrive));
         }
     }
 

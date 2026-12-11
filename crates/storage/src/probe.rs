@@ -122,13 +122,25 @@ fn check_unicode_names(base: &Path) -> Check {
     // Different stems, so a normalising file system can't merge the two names.
     let composed = "caf\u{e9}-nfc";
     let decomposed = "cafe\u{301}-nfd";
-    write_new_file_durable(&dir.join(composed), b"u")?;
-    write_new_file_durable(&dir.join(decomposed), b"u")?;
-    let mut seen = Vec::new();
-    for entry in fs::read_dir(fsx::verbatim_path(&dir)?)? {
-        seen.push(entry?.file_name());
+    let result = write_new_file_durable(&dir.join(composed), b"u")
+        .and_then(|()| write_new_file_durable(&dir.join(decomposed), b"u"))
+        .and_then(|()| {
+            let mut seen = Vec::new();
+            for entry in fs::read_dir(fsx::verbatim_path(&dir)?)? {
+                seen.push(entry?.file_name());
+            }
+            Ok(seen.iter().any(|n| n == composed) && seen.iter().any(|n| n == decomposed))
+        });
+    // Removed here by the names they were made with. The listing may not give a name
+    // that deletes: exFAT on macOS lists a composed name decomposed, finds the file by
+    // that name, and still can't delete it by it, so the probe folder stayed behind.
+    for name in [composed, decomposed] {
+        match fsx::remove_file_nofollow(&dir.join(name)) {
+            Err(e) if is_network_error(&e) => return Err(e),
+            _ => {}
+        }
     }
-    Ok(seen.iter().any(|n| n == composed) && seen.iter().any(|n| n == decomposed))
+    result
 }
 
 fn run_checks(base: &Path, is_network: bool) -> LwResult<StorageCapabilities> {
@@ -155,7 +167,10 @@ fn run_checks(base: &Path, is_network: bool) -> LwResult<StorageCapabilities> {
 ///
 /// A sub-test that fails with an I/O error reports the capability as missing, except
 /// network errors, which end the probe with `NETWORK_UNAVAILABLE`. The probe directory is
-/// removed in every case. If that removal fails, its error is returned.
+/// removed in every case. If that removal fails, the probe fails with an error that names
+/// the folder, so it can be deleted by hand. A failure without a code of its own (`INTERNAL`,
+/// say a file the storage lists but can't find again) is `UNSUPPORTED_FS`: storage that
+/// won't let Lockwell delete what it just made can't be used.
 pub fn probe_capabilities(dir: &Path, op: OperationId) -> LwResult<StorageCapabilities> {
     fsx::ensure_real_dir(dir)?;
     let is_network = fsx::is_network_path(dir).unwrap_or(false);
@@ -163,7 +178,13 @@ pub fn probe_capabilities(dir: &Path, op: OperationId) -> LwResult<StorageCapabi
     create_dir_exclusive(&probe_dir)
         .map_err(|e| fsx::map_io_error(ErrorCode::UnsupportedFs, "creating the probe directory", &e))?;
     let result = run_checks(&probe_dir, is_network);
-    let cleanup = remove_app_owned_tree(&probe_dir);
+    let cleanup = remove_app_owned_tree(&probe_dir).map_err(|mut error| {
+        error.message = format!("couldn't remove the test folder {}: {}", probe_dir.display(), error.message);
+        if error.code == ErrorCode::Internal {
+            error.code = ErrorCode::UnsupportedFs;
+        }
+        error
+    });
     let caps = result?;
     cleanup?;
     Ok(caps)

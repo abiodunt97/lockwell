@@ -42,6 +42,7 @@ pub struct ItemStatus {
 /// `PATH_UNSAFE`, `NETWORK_UNAVAILABLE`, ...).
 pub fn inspect_item(_ctx: &OpContext, launcher: &Path) -> LwResult<ItemStatus> {
     let item = resolve_item(launcher)?;
+    let clear = recover_claim_command(&item.launcher.path);
     Ok(ItemStatus {
         launcher: item.launcher.path,
         display_name: item.launcher.display_name,
@@ -51,9 +52,9 @@ pub fn inspect_item(_ctx: &OpContext, launcher: &Path) -> LwResult<ItemStatus> {
         claim: coordination::inspect(&item.layout.coordination_dir)?,
         pending_operation: coordination::read_txn_marker(&item.layout.coordination_dir).map_err(|mut error| {
             if error.code == ErrorCode::RecoveryRequired {
-                error.message.push_str(
-                    ". If no device is changing this item, clear the damaged marker with lockwell recover-claim",
-                );
+                error
+                    .message
+                    .push_str(&format!(". If no device is changing this item, clear the damaged marker with {clear}"));
             }
             error
         })?,
@@ -79,7 +80,10 @@ pub fn check_mount_provider(ctx: &OpContext) -> LwResult<()> {
 }
 
 fn no_mount_provider() -> LwError {
-    LwError::new(ErrorCode::DependencyMissing, "no supported local mount provider is available")
+    LwError::new(
+        ErrorCode::DependencyMissing,
+        format!("no supported local mount provider is available. {}", lockwell_core::error::MOUNT_PROVIDER_NEEDED),
+    )
 }
 
 pub(crate) fn resolve_item(launcher: &Path) -> LwResult<ResolvedPackage> {
@@ -157,6 +161,22 @@ impl UnlockedSession {
         }
     }
 
+    /// Make the item's drive refuse every change from now on, until it's locked
+    /// ([`VaultEngine::set_read_only`]). For a session whose claim was taken over on another
+    /// device. `INVALID_SELECTION` when nothing is mounted.
+    pub fn switch_to_read_only(&mut self) -> LwResult<()> {
+        match (self.engine.as_mut(), self.handle.as_ref()) {
+            (Some(engine), Some(handle)) => engine.set_read_only(handle),
+            _ => Err(LwError::new(ErrorCode::InvalidSelection, "the item has no drive")),
+        }
+    }
+
+    /// True when the process of the session's engine has exited, so its drive is gone (or dead)
+    /// and nothing more reaches the vault through it. A lock then ends the session.
+    pub fn engine_exited(&mut self) -> bool {
+        self.engine.as_mut().is_some_and(|engine| engine.has_exited())
+    }
+
     fn held_claim(&self) -> LwResult<&HeldClaim> {
         self.claim
             .as_ref()
@@ -202,7 +222,9 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
             return Err(LwError::new(ErrorCode::VaultIdMismatch, "the launcher changed before the session started"));
         }
         require_no_transaction(&checked)?;
-        coordination::verify_held(&claim)?;
+        // Checks the claim is still this one, then writes its first heartbeat, so another
+        // device's guided recovery sees the item in use from the start.
+        coordination::touch_heartbeat(&claim)?;
         let worker = engine.insert(ctx.engines.spawn()?);
         let capabilities = worker.hello()?.capabilities;
         if !capabilities.mount {
@@ -248,7 +270,14 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
                     && let Some(target) = target.as_ref()
                 {
                     drop(engine);
-                    return Err(unlock_engine_gone(ctx, session_id, target, claim, &item.launcher.display_name));
+                    return Err(unlock_engine_gone(
+                        ctx,
+                        session_id,
+                        target,
+                        claim,
+                        &item.launcher.path,
+                        &item.launcher.display_name,
+                    ));
                 }
                 if let Err(failure) = engine.shutdown() {
                     if mount_requested {
@@ -419,7 +448,11 @@ pub enum LockResult {
     /// `failed_writes` files lost their last changes: saving them failed, the program that
     /// saved them was told where the mount could tell it (Linux), and the vault is consistent
     /// without those changes. Tell the user. File names are never known here.
-    Locked { session_id: SessionId, failed_writes: u64 },
+    ///
+    /// `claim_taken_over`: the claim was cleared or taken over on another device before the
+    /// lock, so the claim on the share isn't this device's and was left alone. Changes saved
+    /// here after that may conflict with that device's. Tell the user.
+    Locked { session_id: SessionId, failed_writes: u64, claim_taken_over: bool },
     /// Open files or unsaved changes. The session is still unlocked and returned intact.
     Busy { session: UnlockedSession, error: LwError },
     /// Storage unavailable or write state unknown. The claim stays held. The session is
@@ -428,14 +461,17 @@ pub enum LockResult {
     /// The engine's process exited while the item was being locked, so its drive is gone and
     /// nothing is left to retry. The session ends, but the claim stays on the share: the
     /// last writes may not have reached storage, so the guided stale claim recovery decides
-    /// (`RECOVERY_REQUIRED` in `error`, which says so).
-    EngineGone { session_id: SessionId, error: LwError },
+    /// (`RECOVERY_REQUIRED` in `error`, which says so). With `claim_taken_over` the claim is
+    /// another device's, nothing is left to clear here, and `error` is
+    /// `WRITE_OUTCOME_UNKNOWN`.
+    EngineGone { session_id: SessionId, error: LwError, claim_taken_over: bool },
     /// The engine's drive is gone, but it couldn't confirm that every change reached storage
     /// (the volume went away by itself, its file system didn't stop in time, or the final
     /// flush failed). A retry would get the same answer. The session ends as for
     /// [`LockResult::EngineGone`]: the mount location is released and the claim stays for the
-    /// guided stale claim recovery (`RECOVERY_REQUIRED` in `error`, which says so).
-    WritesUnconfirmed { session_id: SessionId, error: LwError },
+    /// guided stale claim recovery (`RECOVERY_REQUIRED` in `error`, which says so), unless
+    /// another device took it over (`claim_taken_over`, as for [`LockResult::EngineGone`]).
+    WritesUnconfirmed { session_id: SessionId, error: LwError, claim_taken_over: bool },
     /// The item is locked: its drive is gone cleanly and the engine stopped. But the claim
     /// couldn't be released and its state on the share isn't known, so it needs the guided
     /// stale claim recovery before the item opens again (`RECOVERY_REQUIRED` in `error`,
@@ -443,19 +479,67 @@ pub enum LockResult {
     ClaimKept { session_id: SessionId, failed_writes: u64, error: LwError },
 }
 
+/// How a lock ended, before the session is handed back in the [`LockResult`] or ends.
+enum LockStep {
+    Locked { failed_writes: u64, claim_taken_over: bool },
+    Busy(LwError),
+    NeedsAttention(LwError),
+    EngineGone { error: LwError, claim_taken_over: bool },
+    WritesUnconfirmed { error: LwError, claim_taken_over: bool },
+    ClaimKept { failed_writes: u64, error: LwError },
+}
+
+impl LockStep {
+    fn with(self, session: UnlockedSession) -> LockResult {
+        let session_id = session.session_id;
+        match self {
+            LockStep::Locked { failed_writes, claim_taken_over } => {
+                LockResult::Locked { session_id, failed_writes, claim_taken_over }
+            }
+            LockStep::Busy(error) => LockResult::Busy { session, error },
+            LockStep::NeedsAttention(error) => LockResult::NeedsAttention { session, error },
+            LockStep::EngineGone { error, claim_taken_over } => {
+                LockResult::EngineGone { session_id, error, claim_taken_over }
+            }
+            LockStep::WritesUnconfirmed { error, claim_taken_over } => {
+                LockResult::WritesUnconfirmed { session_id, error, claim_taken_over }
+            }
+            LockStep::ClaimKept { failed_writes, error } => LockResult::ClaimKept { session_id, failed_writes, error },
+        }
+    }
+}
+
 /// Lock: graceful unmount only, never forced (plan 6.4).
 pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
+    lock_in_place(ctx, &mut session).with(session)
+}
+
+/// [`lock`] for an owner that must not lose the session when the lock panics (a bug): `Err`
+/// hands it back. How far the lock got isn't known then (its drive may still be there), so
+/// it's marked like a session whose engine didn't stop cleanly: no later lock releases its
+/// claim or its mount location, and every one asks for the guided recovery.
+pub fn lock_or_keep(ctx: &OpContext, mut session: UnlockedSession) -> Result<LockResult, Box<UnlockedSession>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock_in_place(ctx, &mut session))) {
+        Ok(step) => Ok(step.with(session)),
+        Err(_) => {
+            session.shutdown_uncertain = true;
+            Err(Box::new(session))
+        }
+    }
+}
+
+fn lock_in_place(ctx: &OpContext, session: &mut UnlockedSession) -> LockStep {
     if session.shutdown_uncertain {
-        return LockResult::NeedsAttention {
-            session,
-            error: LwError::new(ErrorCode::RecoveryRequired, "the engine's previous shutdown could not be verified"),
-        };
+        return LockStep::NeedsAttention(LwError::new(
+            ErrorCode::RecoveryRequired,
+            "the engine's previous shutdown could not be verified",
+        ));
     }
     if let (Some(engine), Some(handle)) = (session.engine.as_mut(), session.handle.as_ref()) {
         let outcome = match engine.unmount_outcome(handle) {
             Ok(outcome) => outcome,
             Err(error) if engine.has_exited() => return engine_gone(ctx, session, &error),
-            Err(error) => return LockResult::NeedsAttention { session, error },
+            Err(error) => return LockStep::NeedsAttention(error),
         };
         if outcome.gone_uncertain() {
             return writes_unconfirmed(ctx, session, &outcome);
@@ -463,31 +547,28 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
         match outcome.report {
             CloseReport::Clean => session.failed_writes = outcome.failed_writes,
             CloseReport::OpenHandles => {
-                return LockResult::Busy {
-                    session,
-                    error: LwError::new(ErrorCode::OpenHandles, "close open files in the decrypted view and try again"),
-                };
+                return LockStep::Busy(LwError::new(
+                    ErrorCode::OpenHandles,
+                    "files on its drive are still open. Close them, then lock it again",
+                ));
             }
             CloseReport::StorageUnavailable => {
-                return LockResult::NeedsAttention {
-                    session,
-                    error: LwError::new(ErrorCode::NetworkUnavailable, "the vault storage is unavailable"),
-                };
+                return LockStep::NeedsAttention(LwError::new(
+                    ErrorCode::NetworkUnavailable,
+                    "the vault storage is unavailable",
+                ));
             }
             CloseReport::Uncertain => {
-                return LockResult::NeedsAttention {
-                    session,
-                    error: LwError::new(
-                        ErrorCode::WriteOutcomeUnknown,
-                        "the engine could not verify unmount and flush",
-                    ),
-                };
+                return LockStep::NeedsAttention(LwError::new(
+                    ErrorCode::WriteOutcomeUnknown,
+                    "the engine could not verify unmount and flush",
+                ));
             }
         }
         if let Some(handle) = session.handle.take()
             && let Err(error) = engine.close(handle)
         {
-            return LockResult::NeedsAttention { session, error };
+            return LockStep::NeedsAttention(error);
         }
     }
     if session.failed_writes > 0 {
@@ -497,21 +578,22 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
         && let Err(error) = engine.shutdown()
     {
         session.shutdown_uncertain = true;
-        return LockResult::NeedsAttention { session, error };
+        return LockStep::NeedsAttention(error);
     }
     if let Err(error) = ctx.platform.release_mount(session.session_id, &session.target) {
-        return LockResult::NeedsAttention { session, error };
+        return LockStep::NeedsAttention(error);
     }
     let failed_writes = session.failed_writes;
     if let Some(claim) = session.claim.take() {
         // The claim was cleared or replaced on another device while the item was unlocked
         // here. The drive is gone, so this device has stopped writing. What's on the share
-        // now is someone else's claim, or nothing, and isn't this device's to release.
+        // now is someone else's claim, or nothing, and isn't this device's to release. The
+        // caller tells the user: changes saved here since may conflict with that device's.
         if let Err(error) = coordination::verify_held(&claim)
             && error.code == ErrorCode::RecoveryRequired
         {
             tracing::warn!(code = %error.code, "an item was locked after its claim was taken over elsewhere");
-            return LockResult::Locked { session_id: session.session_id, failed_writes };
+            return LockStep::Locked { failed_writes, claim_taken_over: true };
         }
         session.claim = Some(claim);
     }
@@ -520,7 +602,12 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
     {
         return release_failed(session, *failure);
     }
-    LockResult::Locked { session_id: session.session_id, failed_writes }
+    LockStep::Locked { failed_writes, claim_taken_over: false }
+}
+
+/// `lockwell recover-claim "<launcher>"`, the command that clears the claim of `session`.
+fn recover_claim_command(launcher: &Path) -> String {
+    format!("lockwell recover-claim \"{}\"", launcher.display())
 }
 
 /// The claim release at the end of a lock failed. The drive is gone and the engine stopped,
@@ -528,58 +615,78 @@ pub fn lock(ctx: &OpContext, mut session: UnlockedSession) -> LockResult {
 /// retry. One whose state isn't known ends the session as locked, and the claim needs the
 /// guided recovery: a session kept for it would answer every later lock with a warning and
 /// never end.
-fn release_failed(mut session: UnlockedSession, failure: coordination::ReleaseFailed) -> LockResult {
+fn release_failed(session: &mut UnlockedSession, failure: coordination::ReleaseFailed) -> LockStep {
     session.claim = failure.claim;
     if session.claim.is_some() {
-        return LockResult::NeedsAttention { session, error: failure.error };
+        return LockStep::NeedsAttention(failure.error);
     }
     tracing::warn!(code = %failure.error.code, "a locked item's claim couldn't be released");
-    LockResult::ClaimKept {
-        session_id: session.session_id,
+    LockStep::ClaimKept {
         failed_writes: session.failed_writes,
         error: LwError::new(
             ErrorCode::RecoveryRequired,
             format!(
                 "{} is locked, but its claim couldn't be released ({}). Check that no other device has it open, \
-                 then clear the claim with lockwell recover-claim to open it again",
-                session.display_name, failure.error.message
+                 then clear the claim with {} to open it again",
+                session.display_name,
+                failure.error.message,
+                recover_claim_command(&session.launcher)
             ),
         ),
     }
+}
+
+/// What a session that ended without a clean lock asks the user to do, after `what`
+/// happened: clear its claim, or, when another device took the claim over
+/// (`claim_taken_over`), nothing here (the claim is that device's) but check for conflicts.
+/// `RECOVERY_REQUIRED` for the first, `WRITE_OUTCOME_UNKNOWN` for the second.
+fn ended_error(session: &UnlockedSession, what: &str, claim_taken_over: bool) -> LwError {
+    let name = &session.display_name;
+    if claim_taken_over {
+        return LwError::new(
+            ErrorCode::WriteOutcomeUnknown,
+            format!(
+                "{what} {name} is in use on another device now: its claim was cleared or taken over there, so \
+                 there's no claim to clear here. Changes saved here after that may conflict with its changes: check \
+                 the files you changed last once it's locked there"
+            ),
+        );
+    }
+    LwError::new(
+        ErrorCode::RecoveryRequired,
+        format!(
+            "{what} Check the item's files, then clear its claim with {} to open it again",
+            recover_claim_command(&session.launcher)
+        ),
+    )
 }
 
 /// [`LockResult::EngineGone`]: the session ends, the mount location is released, the claim
 /// stays. A WinFsp drive ends with the process that served it. A FUSE mount on macOS and
 /// Linux outlives it, dead, so it's detached first. Nothing can reach the vault through it
 /// any more. If it can't be detached, the session stays for a retry (`ITEM_BUSY`).
-fn engine_gone(ctx: &OpContext, mut session: UnlockedSession, error: &LwError) -> LockResult {
+fn engine_gone(ctx: &OpContext, session: &mut UnlockedSession, error: &LwError) -> LockStep {
     tracing::warn!(code = %error.code, "the engine stopped while an item was being locked");
     if let Err(detach) = ctx.platform.detach_dead_mount(session.session_id, &session.target) {
         tracing::warn!(code = %detach.code, "the mount of a stopped engine couldn't be detached");
-        return LockResult::NeedsAttention { session, error: detach };
+        return LockStep::NeedsAttention(detach);
     }
     session.handle = None;
     session.engine = None;
-    end_keeping_claim(ctx, session.session_id, &session.target, session.claim.take());
-    LockResult::EngineGone {
-        session_id: session.session_id,
-        error: LwError::new(
-            ErrorCode::RecoveryRequired,
-            format!(
-                "Lockwell's engine stopped while {} was being locked, and its drive is gone. Changes that were \
-                 still being saved may not have reached storage. Check the item's files, then clear its claim with \
-                 lockwell recover-claim to open it again",
-                session.display_name
-            ),
-        ),
-    }
+    let claim_taken_over = end_keeping_claim(ctx, session.session_id, &session.target, session.claim.take());
+    let what = format!(
+        "Lockwell's engine stopped while {} was being locked, and its drive is gone. Changes that were still being \
+         saved may not have reached storage.",
+        session.display_name
+    );
+    LockStep::EngineGone { error: ended_error(session, &what, claim_taken_over), claim_taken_over }
 }
 
 /// [`LockResult::WritesUnconfirmed`]: the engine still runs, but its drive is gone and it
 /// can't confirm the write state. Its vault is closed and it's stopped (the stop reports the
 /// same uncertainty, which changes nothing now), then the session ends as in [`engine_gone`].
 /// Nothing is force-detached: the engine said the drive is gone.
-fn writes_unconfirmed(ctx: &OpContext, mut session: UnlockedSession, outcome: &UnmountOutcome) -> LockResult {
+fn writes_unconfirmed(ctx: &OpContext, session: &mut UnlockedSession, outcome: &UnmountOutcome) -> LockStep {
     tracing::warn!(files = outcome.failed_writes, "an item's drive ended without a confirmed flush");
     if let Some(mut engine) = session.engine.take() {
         if let Some(handle) = session.handle.take()
@@ -591,39 +698,44 @@ fn writes_unconfirmed(ctx: &OpContext, mut session: UnlockedSession, outcome: &U
             tracing::info!(code = %error.code, "the engine of an ended drive stopped with a warning");
         }
     }
-    end_keeping_claim(ctx, session.session_id, &session.target, session.claim.take());
+    let claim_taken_over = end_keeping_claim(ctx, session.session_id, &session.target, session.claim.take());
     let lost = match outcome.failed_writes {
         0 => String::new(),
         1 => " The last changes to 1 file didn't reach storage.".to_string(),
         n => format!(" The last changes to {n} files didn't reach storage."),
     };
-    LockResult::WritesUnconfirmed {
-        session_id: session.session_id,
-        error: LwError::new(
-            ErrorCode::RecoveryRequired,
-            format!(
-                "{}'s drive closed, but Lockwell couldn't confirm that every change reached storage.{lost} Check the \
-                 item's files, then clear its claim with lockwell recover-claim to open it again",
-                session.display_name
-            ),
-        ),
-    }
+    let what = format!(
+        "{}'s drive closed, but Lockwell couldn't confirm that every change reached storage.{lost}",
+        session.display_name
+    );
+    LockStep::WritesUnconfirmed { error: ended_error(session, &what, claim_taken_over), claim_taken_over }
 }
 
 /// A session's drive is gone without a clean lock: release its mount location and keep its
 /// claim for the guided stale claim recovery, without this device's heartbeat. That recovery
-/// refuses while a heartbeat is recent, and this device has stopped using the item.
-fn end_keeping_claim(ctx: &OpContext, session_id: SessionId, target: &MountTarget, claim: Option<HeldClaim>) {
+/// refuses while a heartbeat is recent, and this device has stopped using the item. True
+/// when the claim turned out to be another device's by now: nothing of it was touched.
+fn end_keeping_claim(ctx: &OpContext, session_id: SessionId, target: &MountTarget, claim: Option<HeldClaim>) -> bool {
     if let Err(failure) = ctx.platform.release_mount(session_id, target) {
         tracing::warn!(code = %failure.code, "the mount location of an ended session couldn't be released");
     }
+    let mut taken_over = false;
     if let Some(claim) = claim {
-        if let Err(failure) = coordination::remove_heartbeat(&claim) {
-            tracing::warn!(code = %failure.code, "the heartbeat of a kept claim couldn't be removed");
+        // Checks first that the claim is still this device's.
+        match coordination::remove_heartbeat(&claim) {
+            Ok(()) => {}
+            Err(failure) if failure.code == ErrorCode::RecoveryRequired => {
+                tracing::warn!(code = %failure.code, "the claim of an ended session was taken over elsewhere");
+                taken_over = true;
+            }
+            Err(failure) => {
+                tracing::warn!(code = %failure.code, "the heartbeat of a kept claim couldn't be removed");
+            }
         }
         // Dropped, not released: whether every write reached storage isn't known.
         drop(claim);
     }
+    taken_over
 }
 
 /// A failed unlock whose engine exited after the mount was asked for. A FUSE mount outlives
@@ -635,6 +747,7 @@ fn unlock_engine_gone(
     session_id: SessionId,
     target: &MountTarget,
     claim: HeldClaim,
+    launcher: &Path,
     display_name: &str,
 ) -> LwError {
     tracing::warn!("the engine stopped while an item was being unlocked");
@@ -649,7 +762,8 @@ fn unlock_engine_gone(
         ErrorCode::RecoveryRequired,
         format!(
             "Lockwell's engine stopped while {display_name} was being unlocked. Its drive is gone. Check the item's \
-             files, then clear its claim with lockwell recover-claim to open it again"
+             files, then clear its claim with {} to open it again",
+            recover_claim_command(launcher)
         ),
     )
 }
@@ -880,7 +994,7 @@ mod tests {
         assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes, shutdowns), "nothing was closed");
         ctl.set_unmount_report(CloseReport::Clean);
         assert!(
-            matches!(lock(&ctx, session), LockResult::Locked { session_id: id, failed_writes: 0 } if id == session_id)
+            matches!(lock(&ctx, session), LockResult::Locked { session_id: id, failed_writes: 0, claim_taken_over: false } if id == session_id)
         );
         assert_eq!((ctl.calls("close"), ctl.calls("shutdown")), (closes + 1, shutdowns + 1));
         assert!(claim(&ctx, &launcher).is_free());
@@ -941,6 +1055,123 @@ mod tests {
         assert_eq!(error.code, ErrorCode::RecoveryRequired);
         assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(_)));
         assert!(coordination::read_heartbeat(&coordination_dir).unwrap().is_none());
+    }
+
+    /// Another device clears the claim of the item behind `launcher` and takes it. Returns
+    /// that device's claim.
+    fn take_over(launcher: &Path) -> HeldClaim {
+        let coordination_dir = resolve_item(launcher).unwrap().layout.coordination_dir;
+        let observed = coordination::inspect(&coordination_dir).unwrap();
+        coordination::clear_stale(&coordination_dir, &observed).unwrap();
+        coordination::acquire(
+            &coordination_dir,
+            ClaimPurpose::Session,
+            ClaimIds { session_id: Some(SessionId::new_random()), operation_id: None },
+            Some("Other laptop"),
+        )
+        .unwrap()
+    }
+
+    fn held_by_other_laptop(ctx: &OpContext, launcher: &Path) -> bool {
+        matches!(claim(ctx, launcher), ClaimStatus::Held(info) if info.device_label.as_deref() == Some("Other laptop"))
+    }
+
+    /// Audit 2026-12-09 finding 4: a lock that finds the claim taken over on another device
+    /// locks, leaves that device's claim alone, and says so, so the user can be told.
+    #[test]
+    fn a_lock_after_a_takeover_says_so_and_leaves_the_other_claim() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let theirs = take_over(&launcher);
+        ctl.set_failed_writes(1);
+        let LockResult::Locked { failed_writes, claim_taken_over, .. } = lock(&ctx, session) else {
+            panic!("the drive is gone cleanly, so the item is locked")
+        };
+        assert_eq!((failed_writes, claim_taken_over), (1, true));
+        assert!(held_by_other_laptop(&ctx, &launcher), "their claim stays");
+        coordination::release(theirs).unwrap();
+
+        // Without a takeover nothing is said.
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        assert!(matches!(lock(&ctx, session), LockResult::Locked { claim_taken_over: false, .. }));
+    }
+
+    /// Audit 2026-12-09 finding 4: a session that ends without a clean lock after a takeover
+    /// doesn't send the user to recover-claim: the claim is the other device's.
+    #[test]
+    fn an_ended_session_after_a_takeover_asks_for_no_claim_recovery() {
+        let (_tmp, ctx, ctl, launcher) = protected();
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let theirs = take_over(&launcher);
+        coordination::touch_heartbeat(&theirs).unwrap();
+        ctl.set_exited(true);
+        let LockResult::EngineGone { error, claim_taken_over, .. } = lock(&ctx, session) else {
+            panic!("the engine stopped")
+        };
+        assert!(claim_taken_over);
+        assert_eq!(error.code, ErrorCode::WriteOutcomeUnknown, "{error}");
+        assert!(!error.message.contains("recover-claim") && error.message.contains("another device"), "{error}");
+        assert!(held_by_other_laptop(&ctx, &launcher));
+        let coordination_dir = resolve_item(&launcher).unwrap().layout.coordination_dir;
+        assert!(coordination::read_heartbeat(&coordination_dir).unwrap().is_some(), "their heartbeat stays");
+        coordination::release(theirs).unwrap();
+
+        // The drive ended unconfirmed: the same.
+        ctl.set_exited(false);
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let theirs = take_over(&launcher);
+        ctl.set_unmount_report(CloseReport::Uncertain);
+        ctl.set_unmount_ends_mount(true);
+        let LockResult::WritesUnconfirmed { error, claim_taken_over, .. } = lock(&ctx, session) else {
+            panic!("the drive ended unconfirmed")
+        };
+        assert!(claim_taken_over && !error.message.contains("recover-claim"), "{error}");
+        coordination::release(theirs).unwrap();
+    }
+
+    /// A platform whose mount location release panics, as a bug would.
+    struct PanickingRelease(FakePlatform);
+
+    impl PlatformHooks for PanickingRelease {
+        fn check_selectable(&self, path: &Path) -> LwResult<()> {
+            self.0.check_selectable(path)
+        }
+        fn allocate_mount(&self, session: SessionId) -> LwResult<MountTarget> {
+            self.0.allocate_mount(session)
+        }
+        fn release_mount(&self, _session: SessionId, _target: &MountTarget) -> LwResult<()> {
+            panic!("a synthetic bug")
+        }
+        fn detach_dead_mount(&self, session: SessionId, target: &MountTarget) -> LwResult<()> {
+            self.0.detach_dead_mount(session, target)
+        }
+        fn open_folder(&self, path: &Path) -> LwResult<()> {
+            self.0.open_folder(path)
+        }
+        fn open_file(&self, path: &Path) -> LwResult<()> {
+            self.0.open_file(path)
+        }
+    }
+
+    /// Audit 2026-12-09: a lock that panics hands its session back instead of dropping it, and
+    /// no later lock releases the claim, because how far it got isn't known.
+    #[test]
+    fn a_lock_that_panics_keeps_its_session_and_its_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctl = MockController::new();
+        ctl.enable_fake_mount(true);
+        let root = test_root(&tmp);
+        let platform = Arc::new(PanickingRelease(FakePlatform::new(&root.join("app").join("mounts"))));
+        let (ctx, launcher) = protect_sample(&root, Arc::new(SharedMock(ctl.clone())), platform);
+        let session = unlock(&ctx, request(&launcher, password())).unwrap();
+        let session_id = session.session_id;
+        let Err(session) = lock_or_keep(&ctx, session) else { panic!("the lock panicked") };
+        assert_eq!(session.session_id, session_id);
+        let LockResult::NeedsAttention { session, error } = lock(&ctx, *session) else {
+            panic!("a lock after a panic never releases anything")
+        };
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        session.verify_claim().unwrap();
     }
 
     /// A platform that records detaches and releases, and otherwise acts like [`FakePlatform`].
@@ -1013,7 +1244,8 @@ mod tests {
             error: LwError::new(ErrorCode::NetworkUnavailable, "the share is unreachable"),
             claim: session.claim.take(),
         };
-        let LockResult::NeedsAttention { mut session, error } = release_failed(session, unchanged) else {
+        let step = release_failed(&mut session, unchanged);
+        let LockResult::NeedsAttention { mut session, error } = step.with(session) else {
             panic!("the claim is still there, so a retry can release it")
         };
         assert_eq!(error.code, ErrorCode::NetworkUnavailable);
@@ -1023,12 +1255,14 @@ mod tests {
             claim: None,
         };
         let kept = session.claim.take();
-        let LockResult::ClaimKept { session_id: id, failed_writes, error } = release_failed(session, lost) else {
+        let step = release_failed(&mut session, lost);
+        let LockResult::ClaimKept { session_id: id, failed_writes, error } = step.with(session) else {
             panic!("the drive and the engine are gone, so the session ends")
         };
         assert_eq!((id, failed_writes), (session_id, 1));
         assert_eq!(error.code, ErrorCode::RecoveryRequired);
         assert!(error.message.contains("is locked") && error.message.contains("recover-claim"), "{error}");
+        assert!(error.message.contains(&format!("recover-claim \"{}\"", launcher.display())), "{error}");
         drop(kept);
         assert!(matches!(claim(&ctx, &launcher), ClaimStatus::Held(_)));
     }

@@ -36,14 +36,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
     FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW,
-    FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
-    WIN32_FIND_STREAM_DATA,
+    FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW, GetVolumePathNameW,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{DeleteBlocker, ExtraData, FileCheck, RemoveFail, ScanFacts};
+use super::{DeleteBlocker, ExtraData, FileCheck, Observed, Persistent, RemoveFail, ScanFacts};
 use crate::fsx::{EntryInfo, EntryType, changed_error, unsafe_path_error};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -202,8 +202,13 @@ fn raw(h: &OwnedHandle) -> HANDLE {
 }
 
 fn filetime_to_system(ft: FILETIME) -> Option<SystemTime> {
+    ticks_to_system((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime))
+}
+
+/// A time in 100-nanosecond ticks since 1601, as `FILETIME` and `FILE_BASIC_INFO` hold it.
+/// 0 means no time.
+fn ticks_to_system(ticks: u64) -> Option<SystemTime> {
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
-    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
     if ticks == 0 {
         return None;
     }
@@ -294,10 +299,15 @@ fn handle_info(h: &OwnedHandle) -> io::Result<(u32, EntryInfo)> {
     };
     let fallback_id =
         (u64::from(bh.dwVolumeSerialNumber), (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow));
+    // Only FILE_BASIC_INFO has the change time. A file system that can't answer leaves it
+    // unknown, and then it isn't compared.
+    let changed = basic_info(h).ok().and_then(|b| u64::try_from(b.ChangeTime).ok()).and_then(ticks_to_system);
     let info = EntryInfo {
         entry_type,
         len,
         modified: filetime_to_system(bh.ftLastWriteTime),
+        changed,
+        created: filetime_to_system(bh.ftCreationTime),
         readonly: attrs & FILE_ATTRIBUTE_READONLY != 0,
         hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
         nlink: Some(u64::from(bh.nNumberOfLinks)),
@@ -348,18 +358,40 @@ pub(crate) fn lstat_for_scan(path: &Path, selection_root: bool) -> io::Result<(E
     } else {
         None
     };
-    Ok((info, ScanFacts { denied, has_eas: ea_size(&h) > 0, ..ScanFacts::PLAIN }))
+    let device = volume_serial(&info);
+    Ok((info, ScanFacts { device, denied, has_eas: ea_size(&h) > 0, ..ScanFacts::PLAIN }))
 }
 
-/// [`lstat`] with facts that never block, for walks that only need to stay on 1 file system.
+/// The volume serial number in an entry's file ID: what tells volumes apart on Windows.
+fn volume_serial(info: &EntryInfo) -> Option<u64> {
+    info.file_id.map(|(volume, _)| volume)
+}
+
+/// [`lstat`] with facts that never block, for walks that only need to stay on 1 file system:
+/// only the volume serial number.
 pub(crate) fn mount_facts(path: &Path) -> io::Result<(EntryInfo, ScanFacts)> {
-    Ok((lstat(path)?, ScanFacts::PLAIN))
+    let info = lstat(path)?;
+    let device = volume_serial(&info);
+    Ok((info, ScanFacts { device, ..ScanFacts::PLAIN }))
 }
 
-/// Nothing to compare on Windows (see [`lstat_for_scan`]). The path isn't touched: a
-/// verbatim path can't hold a `..`.
-pub(crate) fn parent_facts(_dir: &Path) -> io::Result<ScanFacts> {
-    Ok(ScanFacts::PLAIN)
+/// The volume serial number of the folder that holds `dir`, its lexical parent (a verbatim
+/// path can't hold a `..`), opened the way Windows resolves it. A folder redirected to
+/// another volume without a reparse point (a Windows 11 bind link) has another volume's
+/// serial number than the folder it's in. Plain facts, which compare with nothing, when
+/// `dir` has no parent or the parent can't be opened (a network failure is still an error).
+pub(crate) fn parent_facts(dir: &Path) -> io::Result<ScanFacts> {
+    let dir = verbatim(dir)?;
+    let Some(parent) = dir.parent() else {
+        return Ok(ScanFacts::PLAIN);
+    };
+    let opened = open_handle(parent, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
+        .and_then(|h| handle_info(&h).map(|(_, info)| info));
+    match opened {
+        Ok(info) => Ok(ScanFacts { device: volume_serial(&info), ..ScanFacts::PLAIN }),
+        Err(e) if lockwell_core::error::is_network_error(&e) => Err(e),
+        Err(_) => Ok(ScanFacts::PLAIN),
+    }
 }
 
 /// Always true: on Windows the deletion handles read-only attributes itself, and an ACL
@@ -589,27 +621,17 @@ pub(crate) fn is_network_path(path: &Path) -> io::Result<bool> {
     Ok(unsafe { GetDriveTypeW(buf.as_ptr()) } == DRIVE_REMOTE)
 }
 
+/// Windows file systems keep file IDs and change times for as long as an item exists.
+pub(crate) fn persistent_facts(_path: &Path) -> io::Result<Persistent> {
+    Ok(Persistent::ALL)
+}
+
 /// The label of the volume that holds `path`. A drive letter or a share is asked by its
 /// root in the usual form (`W:\`, `\\server\share\`): a WinFsp drive answers
 /// `ERROR_INVALID_NAME` (123) for the `\\?\W:\` form. Anything else (a volume GUID path)
 /// asks `GetVolumePathNameW` for its root first.
 pub(crate) fn volume_label(path: &Path) -> io::Result<Option<String>> {
-    let v = verbatim(path)?;
-    let root = match v.components().next() {
-        Some(Component::Prefix(p)) => match p.kind() {
-            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => to_wide(OsStr::new(&format!("{}:\\", char::from(d))))?,
-            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                let mut root = OsString::from(r"\\");
-                root.push(server);
-                root.push(r"\");
-                root.push(share);
-                root.push(r"\");
-                to_wide(&root)?
-            }
-            _ => volume_path_name(&v)?,
-        },
-        _ => volume_path_name(&v)?,
-    };
+    let root = volume_root(path)?;
     let mut label = [0u16; 261];
     // SAFETY: `root` holds a NUL-terminated volume root, `label` is writable for the length
     // passed, and every other output is optional and null.
@@ -630,6 +652,76 @@ pub(crate) fn volume_label(path: &Path) -> io::Result<Option<String>> {
     }
     let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
     Ok(Some(String::from_utf16_lossy(&label[..end])))
+}
+
+/// The NUL-terminated root of the volume that holds `path`, as the volume queries want it
+/// (see [`volume_label`]).
+fn volume_root(path: &Path) -> io::Result<Vec<u16>> {
+    let v = verbatim(path)?;
+    match v.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => to_wide(OsStr::new(&format!("{}:\\", char::from(d)))),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                let mut root = OsString::from(r"\\");
+                root.push(server);
+                root.push(r"\");
+                root.push(share);
+                root.push(r"\");
+                to_wide(&root)
+            }
+            _ => volume_path_name(&v),
+        },
+        _ => volume_path_name(&v),
+    }
+}
+
+/// The allocation unit (cluster size) of the volume that holds `path`, from
+/// `GetDiskFreeSpaceW` on its root, which works for shares too. Never `None` on Windows.
+pub(crate) fn allocation_unit(path: &Path) -> io::Result<Option<u64>> {
+    let mut failed = None;
+    for root in cluster_size_roots(path)? {
+        let (mut sectors_per_cluster, mut bytes_per_sector, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+        // SAFETY: `root` is a NUL-terminated volume root and every output is a writable u32.
+        let ok = unsafe {
+            GetDiskFreeSpaceW(root.as_ptr(), &mut sectors_per_cluster, &mut bytes_per_sector, &mut free, &mut total)
+        };
+        if ok != 0 {
+            return Ok(Some(u64::from(sectors_per_cluster) * u64::from(bytes_per_sector)));
+        }
+        failed = Some(io::Error::last_os_error());
+    }
+    Err(failed.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no volume root")))
+}
+
+/// The NUL-terminated roots to ask for the cluster size of the volume that holds `path`, best
+/// first. A volume mounted in a folder (`C:\Data\Disk2`) has clusters of its own, so on a
+/// drive the root is the folder `GetVolumePathNameW` gives, not the drive letter's root. Its
+/// usual form comes first, because a WinFsp drive refuses the `\\?\` form ([`volume_label`]),
+/// then the form `GetVolumePathNameW` gave, for a path too long for the usual form. A share
+/// is asked by its root ([`volume_root`]).
+fn cluster_size_roots(path: &Path) -> io::Result<Vec<Vec<u16>>> {
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let v = verbatim(path)?;
+    let on_drive = matches!(
+        v.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !on_drive {
+        return Ok(vec![volume_root(path)?]);
+    }
+    let Ok(mounted) = volume_path_name(&v) else {
+        return Ok(vec![volume_root(path)?]);
+    };
+    let end = mounted.iter().position(|&c| c == 0).unwrap_or(mounted.len());
+    let root = &mounted[..end];
+    let mut roots = Vec::new();
+    if let Some(rest) = root.strip_prefix(&VERBATIM[..])
+        && rest.get(1) == Some(&u16::from(b':'))
+    {
+        roots.push(rest.iter().copied().chain([0]).collect());
+    }
+    roots.push(root.iter().copied().chain([0]).collect());
+    Ok(roots)
 }
 
 /// The NUL-terminated volume root `GetVolumePathNameW` gives for `path`.
@@ -960,7 +1052,14 @@ pub(crate) fn remove_file_nofollow(path: &Path, check: Option<&FileCheck>) -> Re
     }
     if let Some(check) = check {
         // Same handle_info as the scan's lstat, so the values compare exactly.
-        check.verify(info.len, info.file_id, Some(info.modified)).map_err(RemoveFail::before)?;
+        let now = Observed {
+            size: info.len,
+            id: info.file_id,
+            modified: Some(info.modified),
+            changed: info.changed,
+            created: info.created,
+        };
+        check.verify(&now).map_err(RemoveFail::before)?;
     }
     mark_delete(&h, attrs).map_err(delete_request_failed)?;
     drop(h);
@@ -1009,8 +1108,18 @@ impl PinnedDir {
         Ok(PinnedDir { path, id: info.file_id, _handle: h })
     }
 
+    /// Open the subdirectory `name`. A directory on another volume (a different volume
+    /// serial number, as for a folder that a Windows 11 bind link redirects there) is refused
+    /// with an error for which `is_unsafe_path_error` is true: deleting what's in it would
+    /// delete another volume's files.
     pub(crate) fn open_child(&self, name: &str) -> io::Result<PinnedDir> {
-        PinnedDir::open(&child_path(&self.path, name)?)
+        let child = PinnedDir::open(&child_path(&self.path, name)?)?;
+        if let (Some((parent, _)), Some((volume, _))) = (self.id, child.id)
+            && parent != volume
+        {
+            return Err(unsafe_path_error("is on another volume than the folder it's in"));
+        }
+        Ok(child)
     }
 
     pub(crate) fn id(&self) -> Option<(u64, u128)> {
@@ -1252,5 +1361,21 @@ mod tests {
         let ft = FILETIME { dwLowDateTime: 0xD53E_8000, dwHighDateTime: 0x019D_B1DE };
         assert_eq!(filetime_to_system(ft), Some(UNIX_EPOCH));
         assert_eq!(filetime_to_system(FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }), None);
+    }
+
+    /// The cluster size is asked of the volume's own root, which `GetVolumePathNameW` gives
+    /// (the folder a volume is mounted in, else the drive root), in the usual form first.
+    #[test]
+    fn the_cluster_size_comes_from_the_volume_root() {
+        let t = tempfile::tempdir().unwrap();
+        let text = |root: &[u16]| String::from_utf16_lossy(&root[..root.len() - 1]);
+        let roots = cluster_size_roots(t.path()).unwrap();
+        assert!(roots.iter().all(|root| root.last() == Some(&0)));
+        let first = text(&roots[0]);
+        assert!(first.ends_with('\\') && !first.starts_with(r"\\?\"), "{first}");
+        let drive = t.path().to_string_lossy()[..3].to_ascii_uppercase();
+        assert!(first.to_ascii_uppercase().starts_with(&drive), "{first} on {drive}");
+        let unit = allocation_unit(t.path()).unwrap().unwrap();
+        assert!(unit >= 512 && unit.is_power_of_two(), "{unit}");
     }
 }

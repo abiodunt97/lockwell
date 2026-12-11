@@ -9,11 +9,12 @@ for the `lockwell` command-line tool. The user guide is the [README](../README.m
 
 ## Status
 
-**Windows engineering build for disposable folders and files.**
+**Engineering build for Windows, macOS and Linux, for disposable folders and files.**
 
 - The CLI and per-user controller implement folder and single-file conversion, unlock and
-  lock through a WinFsp drive, password changes, verified plaintext restore, and local
-  journal recovery.
+  lock through a drive (WinFsp on Windows, macFUSE through FSKit on macOS, FUSE 3 on Linux),
+  password changes, password reminders, verified plaintext restore and local journal
+  recovery.
 - Single files (plan section 10): `protect-file` turns `Passport.pdf` into
   `Passport.pdf.lwfile`, with its own vault and password. Unlocking it mounts a drive that
   shows only that file, and `open` starts the file's default app, never a program or a
@@ -22,53 +23,55 @@ for the `lockwell` command-line tool. The user guide is the [README](../README.m
 - After the encrypted copy is verified, the original is deleted by default, for folders
   and files ([ADR-010](adr/ADR-010-original-cleanup-default.md)). Keeping it is a
   setting with a warning, off by default.
-- The Windows desktop app adds password dialogs for folders and files, conversion
-  progress, recovery, item management and settings. Its Explorer verbs launch the same
-  dialogs.
-- Tests (2026-12-05): `cargo test --workspace --all-features --locked` with the real
-  Java worker and WinFsp gives **748 passed, 0 failed, 1 ignored**, with clippy
-  (`-D warnings`) and `cargo fmt --check` clean. The Java worker has its own 126 unit and
-  26 integration tests, including a real WinFsp mount test (2 of them skip on a machine
-  with WinFsp and without symlink rights). The desktop app has 11 Vitest and 18
-  Playwright tests.
-  The real-worker tests only run when the worker paths are set (see [Building](#building)),
-  and skip otherwise unless `LOCKWELL_REQUIRE_WORKER=1`. The `lockwell` CLI has tests
-  in `apps/launcher/tests`. The conversion workflows have a crash matrix that injects a
-  crash and a network failure at every fault point.
-- End to end: [`tests/e2e/run_e2e.ps1`](../tests/e2e/run_e2e.ps1) drives the real CLI and the
-  real worker on synthetic data in `%TEMP%`. The latest full run (2026-12-05) passed
-  **38 of 38 scenarios** in about 22 minutes, including real unlock, edit and lock
-  through a WinFsp drive, protected files (AC-21 to AC-24), a refused lock while a file is
-  open, guided stale-claim recovery, and 21 killed-process recoveries that follow the
-  recovery runbook. [tests/e2e/COVERAGE.md](../tests/e2e/COVERAGE.md) maps them to the plan's
-  acceptance criteria. Each run writes its machine, versions and timings to
-  `tests/e2e/RESULTS.md`, which isn't committed.
-- `open` needs a mount driver (WinFsp on Windows). Without one it reports
-  `DEPENDENCY_MISSING`. Real mounting has only been tested on Windows 11 with WinFsp 2.2,
-  on a local disk.
-- macOS and Linux (2026-12-05): the full Rust suite with the real worker, the worker's own
-  tests, clippy and fmt pass on macOS 26 (Apple Silicon, no mount driver) and on Ubuntu 24.04
-  (arm64, in a container with FUSE 3 and no locale set). On Linux that includes real FUSE
-  mounts, and a run of the CLI that checks mount privacy (another account and root are
-  refused) and the recovery after a killed worker. On macOS the app bundle opens a
-  double-clicked `.lwfolder` in its unlock prompt, and with macFUSE 5.5 (FSKit) the real
-  mount tests pass and a round trip of creating, editing, copying, renaming and deleting
-  files through an unlocked item works.
-- Not tested yet: SMB shares and a second device, reboots, a full disk, denied writes,
-  real Explorer and Nautilus activation and default apps, and mount privacy on macOS with a
-  second account.
-- OS session-lock events and NAS validation are open.
-- Open items found in testing (details in [docs/limitations.md](limitations.md)):
+- The desktop app adds a dialog for each action with its progress, the main window
+  (protected items, recovery, settings), macFUSE setup on a Mac and opt-in Touch ID unlock
+  on a Mac. The file manager entries open its dialogs: Explorer verbs on Windows, a Finder
+  Sync extension on macOS, Nautilus scripts and Dolphin and Nemo entries on Linux.
+- Items unlock read-only in a sync folder by default, lock after a set time unused, after
+  the computer sleeps (on wake), and at logout and shutdown. A lock tells the user when
+  changes didn't reach storage, or when another device had taken the item over.
+- Tests on macOS 26 (2026-12-09, Apple Silicon, macFUSE 5.5 with FSKit):
+  `scripts/test-and-build.sh --require-mount` gives Rust **953 passed, 0 failed,
+  2 ignored** with the real Java worker and real mounts, the worker's **211 unit tests
+  (3 skipped) and 37 integration tests (5 skipped)**, 21 Vitest tests and 18 fixture tests.
+  The desktop app's 44 Playwright tests pass too. Clippy (`-D warnings`) and
+  `cargo fmt --check` are clean.
+- Tests on Linux (2026-12-09, Ubuntu 24.04 in a container, FUSE 3): Rust **922 passed,
+  0 failed, 1 ignored**, worker 211 (2 skipped) and 37 (3 skipped), 21 Vitest and 18
+  fixture tests, all with real mounts.
+- Tests on Windows (last run 2026-12-05, Windows 11, WinFsp 2.2): Rust 748 passed, 0
+  failed, 1 ignored, the worker's 126 unit and 26 integration tests, and the end-to-end
+  CLI suite [`tests/e2e/run_e2e.ps1`](../tests/e2e/run_e2e.ps1): **38 of 38 scenarios** in
+  about 22 minutes, including real unlock, edit and lock through a WinFsp drive, protected
+  files (AC-21 to AC-24), a refused lock while a file is open, guided stale-claim recovery
+  and 21 killed-process recoveries that follow the recovery runbook.
+  [tests/e2e/COVERAGE.md](../tests/e2e/COVERAGE.md) maps them to the plan's acceptance
+  criteria. **Development moved to a Mac that day, so none of the changes since then has
+  run on Windows.** The Windows Rust code is type-checked, and the Windows CI job (which
+  installs WinFsp) hasn't run yet.
+- The real-worker tests only run when the worker paths are set (see
+  [Building](#building)), and skip otherwise unless `LOCKWELL_REQUIRE_WORKER=1`. The
+  conversion workflows have a crash matrix that injects a crash and a network failure at
+  every fault point.
+- 4 internal audits ([12-05](audit-2026-12-05.md), [12-06](audit-2026-12-06.md),
+  [12-08](audit-2026-12-08.md), [12-09](audit-2026-12-09.md)) checked data safety, security
+  and ease of use on all 3 OSes. Each one lists its findings and what was fixed.
+- Not tested yet: a real NAS and 1 item used from 2 computers (only a disposable Samba
+  server, for the scan and the storage probe), reboots, a full disk, real activation in
+  Explorer, Finder, Nautilus, Dolphin and Nemo, default apps for a protected file, and
+  mount privacy on macOS with a second account.
+- Open items (details in [docs/limitations.md](limitations.md)):
+  - A screen lock or a user switch without sleep isn't noticed.
+  - From a Mac, protecting on an SMB share or an exFAT drive isn't supported: macOS 26
+    has no no-replace rename there, so the storage probe refuses with `UNSUPPORTED_FS`.
   - Restore doesn't bring back the read-only state of a file. The vault can't keep it
-    safely, so protecting a folder now warns about every read-only file instead.
+    safely, so protecting a folder warns about every read-only file instead.
   - On Windows the Java runtime and the worker must be installed in a folder whose path
     uses only ASCII characters. Lockwell checks that before it starts the engine and
     stops with `DEPENDENCY_MISSING` (see
     [packaging/windows/README.md](../packaging/windows/README.md)).
   - On a Linux CIFS mount, alternate data streams aren't visible, so they're dropped
     without a warning.
-  - On macOS SMB, protection may be refused when the server doesn't support a no-replace
-    rename (`renamex_np` with `RENAME_EXCL`). That fails closed. Not tested on a real share.
   - On a Lockwell drive, a Java program's `Files.move` with `REPLACE_EXISTING` does
     nothing and reports success, because the mount layer (fuse-nio-adapter 7.1.0) gives
     every file the same file index. Native renames, as most programs use, work.
@@ -78,7 +81,7 @@ for the `lockwell` command-line tool. The user guide is the [README](../README.m
 - Licence: open source under AGPL-3.0-or-later (decided 2026-12-04). Releases wait for the
   remaining checklist in [docs/licensing-gate.md](licensing-gate.md): an SBOM, complete
   notices and a published source for every release. See [NOTICE.md](../NOTICE.md).
-- No security review has taken place.
+- No independent security review has taken place. The audits above are internal.
 
 Lockwell was built from a private implementation plan that isn't published. References
 such as "plan 6.2" in the docs and code point to its sections. The work-package exit
@@ -90,17 +93,17 @@ criteria and release gates still need platform and hardware evidence.
 | --- | --- |
 | Review the spec, record accepted trade-offs | Open. 10 ADRs in [docs/adr/](adr/README.md): ADR-009 and ADR-010 Accepted, ADR-002 Accepted for the licence route, the others Proposed |
 | Create ADRs, pin versions, settle licensing | ADRs drafted. Rust toolchain and worker dependencies pinned. Licence route decided (AGPL-3.0-or-later), the release checklist is open |
-| 3-OS SMB proof of concept with file association and prompt | Open |
-| Prove interoperable encryption, writable mount, safe close, password change, independent recovery | Windows local disk: writable WinFsp mount, safe close and password change pass end to end, and the worker reopens a vault with the upstream libraries only. Recovery with the Cryptomator desktop app and the other OSes are open |
+| 3-OS SMB proof of concept with file association and prompt | Partly: the scan and storage probe were tried from macOS and Linux against a disposable Samba share. A full run from 3 OSes is open |
+| Prove interoperable encryption, writable mount, safe close, password change, independent recovery | Local disks: writable mount, safe close and password change pass on Windows (WinFsp, end to end), macOS (FSKit) and Linux (FUSE 3), and the worker reopens a vault with the upstream libraries only. Recovery with the Cryptomator desktop app, and 1 vault moved between OSes, are open |
 | Repo structure, test fixtures, CI per OS | Repository, fixture generator and 3-OS CI configuration exist |
 | Descriptor validation, storage capabilities, engine protocol, coordination, state machine | Implemented for the folder and file workflows. Platform and storage matrix open |
-| Journaled conversion with verification and cleanup, fault-tested | Windows local conversion of folders and files, the crash matrix (every fault point) and 21 killed-process recoveries pass. SMB open |
-| Unlock, lock, auto-lock, remove protection, password change | Controller and CLI implemented for folders and files. Real WinFsp unlock, edit and lock pass on Windows. OS session-event validation open |
-| Native menus, file association, prompt, management settings | Windows legacy Explorer verbs for `.lwfolder` and `.lwfile`, desktop dialogs and settings implemented. Real Explorer activation and signed modern menu work are open |
+| Journaled conversion with verification and cleanup, fault-tested | Local conversion of folders and files and the crash matrix (every fault point) pass on all 3 OSes. 21 killed-process recoveries pass on Windows. SMB open |
+| Unlock, lock, auto-lock, remove protection, password change | Controller, CLI and desktop app implemented for folders and files. Real unlock, edit and lock pass on Windows (2026-12-05), macOS and Linux. Lock after sleep, at logoff and at shutdown implemented. Screen-lock events open |
+| Native menus, file association, prompt, management settings | Windows legacy Explorer verbs, the macOS Finder Sync extension, Linux Nautilus scripts and Dolphin and Nemo entries, desktop dialogs and settings implemented. Real file-manager activation and a signed Windows 11 modern menu are open |
 | Managed move, export, restore, orphan recovery | Open |
-| File protection slice | Implemented on Windows local disk: protect, open, lock, password change, restore with extra files and recovery. AC-21 to AC-24 pass in the CLI suite. The Explorer and default-app steps aren't run in tests. SMB, macOS and Linux open |
+| File protection slice | Implemented on local disks on all 3 OSes: protect, open, lock, password change, restore with extra files and recovery. AC-21 to AC-24 pass in the Windows CLI suite. The file-manager and default-app steps aren't run in tests. SMB open |
 | Real UGREEN SMB and Tailscale validation, security review, profiling, signed packages | Open |
-| Deliver source, build instructions, test results, installers, SBOM and licences, format spec, recovery runbook | Build instructions, format spec and runbook exist as drafts. The rest is open |
+| Deliver source, build instructions, test results, installers, SBOM and licences, format spec, recovery runbook | Build instructions, format spec and runbook exist as drafts. CI makes an SBOM of the worker. The rest is open |
 
 ## How it works
 
@@ -124,7 +127,7 @@ upstream Cryptomator libraries. See [docs/architecture.md](architecture.md).
 
 ## Repository map
 
-Layout from plan section 12. Rows marked planned have no code yet.
+Layout from plan section 12.
 
 | Path | What it is | Status |
 | --- | --- | --- |
@@ -133,21 +136,21 @@ Layout from plan section 12. Rows marked planned have no code yet.
 | `docs/` | Architecture, threat model, package format, recovery runbook, limitations, error codes, ADRs, developer setup | Draft |
 | `apps/launcher/` | `lockwell` binary and cold-start controller client | Development CLI for Windows, macOS and Linux |
 | `apps/desktop/` | Tauri 2 desktop client and TypeScript UI | Development build for Windows, macOS and Linux |
-| `crates/core/` | Domain types, state machine, errors, secrets, layout | First version done |
+| `crates/core/` | Domain types, state machine, errors, secrets, layout | Done |
 | `crates/operations/` | Durable workflows and reconciliation | Protect, unlock and lock, password change, restore and recovery for folders and single files |
-| `crates/descriptor/` | Launcher schema and safe path resolution | WP1 |
-| `crates/storage/` | Safe file operations on local disks and SMB, capability probe | WP1 |
-| `crates/coordinator/` | Exclusive claims and shared operation markers | WP1 |
-| `crates/engine-api/` | Rust client for the worker protocol | WP1 |
-| `crates/platform-api/` | App directories, mount paths, OS events, opening the file manager | WP1 |
-| `crates/controller/` | IPC, session supervisor, catalogue | WP1 and later |
-| `engine/cryptomator-worker/` | Java worker around upstream Cryptomator libraries | WP1. AGPLv3 libraries, shipped under Lockwell's AGPL-3.0-or-later |
+| `crates/descriptor/` | Launcher schema and safe path resolution | Done |
+| `crates/storage/` | Safe file operations on local disks and SMB, capability probe | Done |
+| `crates/coordinator/` | Exclusive claims, heartbeats and shared operation markers | Done |
+| `crates/engine-api/` | Rust client for the worker protocol | Done |
+| `crates/platform-api/` | App directories, mount paths, sync-folder detection, OS events, file associations and file manager entries | Done. Screen-lock events planned |
+| `crates/controller/` | IPC, session supervisor, catalogue | Done |
+| `engine/cryptomator-worker/` | Java worker around upstream Cryptomator libraries | Done. AGPLv3 libraries, shipped under Lockwell's AGPL-3.0-or-later |
 | `native/macos-touchid/` | Touch ID unlock helper: Secure Enclave sealing and the Touch ID prompt | Built by `scripts/bundle-macos.sh`. Opt-in (ADR-005). The prompt is tested by hand |
 | `native/macos-finder/` | Finder Sync extension: Finder's right-click entries | Built by `scripts/bundle-macos.sh`, turned on by `lockwell register-shell`. Accepted by macOS 26 with an ad-hoc signature. No badges yet |
-| `native/windows-shell/`, `native/linux-nautilus/` | File manager integrations | Planned. Until then: Explorer verbs in the registry, and a Nautilus script |
+| Windows and Linux file manager entries | Explorer verbs in the registry, Nautilus scripts, Dolphin service menus and Nemo actions, written by `crates/platform-api` (`lockwell register-shell`) | Done. A Windows 11 modern-menu command (`native/windows-shell/`) is planned |
 | `packaging/windows/`, `packaging/macos/`, `packaging/linux/` | Installers and signing | Notes for each OS. Linux desktop entry and MIME file, per-user registration (`lockwell register-shell`), and a macOS app bundle script (`scripts/bundle-macos.sh`, ad-hoc signed) exist. Installers and release signing planned |
-| `tests/fixtures/`, `tests/integration/`, `tests/smb/`, `tests/interoperability/`, `tests/fault-injection/`, `tests/e2e/` | Cross-crate and system tests | `tests/e2e/` holds the end-to-end CLI suite and its coverage map. READMEs, a disposable Samba share setup and a fixture generator test exist. The other suites are planned |
-| `scripts/` | Developer tools, such as the synthetic fixture generator | WP1 |
+| `tests/fixtures/`, `tests/smb/`, `tests/fault-injection/`, `tests/e2e/`, and the planned `tests/integration/` and `tests/interoperability/` | Cross-crate and system tests | The end-to-end CLI suite (Windows) and its coverage map, the fixture generator and its tests, a disposable Samba share that the storage tests can use (`LOCKWELL_SMB_DIR`), and fault-injection notes. See [tests/README.md](../tests/README.md) |
+| `scripts/` | Developer tools: build and test scripts, the macOS bundle script, the synthetic fixture generator, the dependency-age check | Done |
 | `.github/workflows/` | CI | Windows, macOS and Linux configuration |
 
 ## Building
@@ -186,8 +189,11 @@ cargo build -p lockwell-desktop -p lockwell-launcher
 
 Run `npm --prefix apps/desktop test` for frontend logic. The browser suite uses a
 mocked command layer. Set `LOCKWELL_PLAYWRIGHT_CHANNEL=msedge` to use installed Edge
-(`chrome` for installed Google Chrome, which also works on a Mac whose Playwright browser
-download doesn't match the pinned Playwright), then run `npm --prefix apps/desktop run test:ui`. See the [Explorer registration notes](../packaging/windows/README.md).
+(`chrome` for installed Google Chrome, which also works on a Mac without Playwright's own
+browser, or whose download doesn't match the pinned Playwright), then run
+`npm --prefix apps/desktop run test:ui`. `scripts/test-and-build.sh` runs the frontend logic
+tests but not the browser suite, so run it yourself. See the [Explorer registration
+notes](../packaging/windows/README.md).
 
 ### Windows development CLI
 
@@ -216,8 +222,9 @@ before it changes anything. The policy that applies is printed before the passwo
 prompt, for example `The original will be deleted after verification. Backups and
 snapshots may still contain plaintext.` Deleting doesn't securely wipe the data.
 
-`settings` shows the settings. `--keep-original on|off`, `--idle-timeout <seconds>` and
-`--lock-on-session-lock on|off` change them. While keep-original is on, `settings` also
+`settings` shows the settings. `--keep-original on|off`, `--idle-timeout <seconds>`,
+`--lock-after-sleep on|off` (`--lock-on-session-lock` is the older name, still accepted) and
+`--sync-folders read-only|ask|allow` change them. While keep-original is on, `settings` also
 prints the warning that the desktop app shows under that setting:
 
 > Lockwell won't delete the original. It stays unprotected next to the locked copy.
@@ -243,7 +250,9 @@ program has a file open on the drive, it stops with `OPEN_HANDLES` (exit code `1
 item stays unlocked. Close the file and run `lock` again. For an item this computer hasn't
 unlocked it prints `Error INVALID_SELECTION: This item isn't unlocked on this computer, so
 there's nothing to lock.` (exit code `1`). When the item's claim is still held, the details
-say so and point to `recover-claim`.
+say so and point to `recover-claim`. When the lock finds that another device had taken the
+item over before, it still locks, then warns that changes saved after that may conflict and
+exits with `4`.
 
 `recover-claim <launcher>` is the guided recovery for a claim that a crash, a killed
 controller or a reboot left behind, after which every `open` says `ITEM_BUSY`. It shows the
@@ -258,8 +267,11 @@ the [recovery runbook](recovery-runbook.md) section 8.
 files are open in it, they stop with `OPEN_HANDLES` and change nothing. If another device
 has it open, they stop with `ITEM_BUSY`.
 
-`pending` lists interrupted operations for `recover`, then any journal file it can't read,
-as `Unreadable journal record <path> (<CODE>): <message>`. Those files are never deleted
+`pending` lists interrupted operations for `recover`, 1 per line as
+`<operation ID>  <description> (phase <phase>)`. A description names the item, for example
+`Protecting the folder Finance was interrupted`. ` (may require the vault password)` follows
+when recovery may ask for one. Then it lists any journal file it can't read, as
+`Unreadable journal record <path> (<CODE>): <message>`. Those files are never deleted
 and need a person to look at them. `pending` still exits with `0` in that case, so scripts
 should look for that line. See the [recovery runbook](recovery-runbook.md).
 
@@ -268,9 +280,15 @@ should look for that line. See the [recovery runbook](recovery-runbook.md).
 
 The CLI starts the per-user controller in the background when a command needs it, and
 `shutdown` stops it (locking every item first, and refusing while an item stays unlocked
-or an operation runs). `shutdown` with no controller running does nothing and succeeds.
+or an operation runs). It prints how many items it locked and that the controller stopped.
+When an item stays unlocked, it prints an error that names the item and why, and exits with
+3: the controller keeps running. Like `lock`, `shutdown` warns and exits with 4 when the last
+changes to some files didn't reach storage or another device had taken an item over, and
+exits with 3 when an item's session ended without a clean lock. `shutdown` with no controller
+running says so, does nothing and succeeds.
 The controller also exits by itself after 10 minutes with nothing unlocked, no operation
-running and no client connected. It never exits while an item is unlocked. When it's
+running and no client connected. It never exits while an item is unlocked, unless the OS
+stops it (logout, shutdown, SIGTERM): it then locks what it can first. When it's
 already handling 32 requests, a new command fails with `ITEM_BUSY`, which is safe to retry.
 
 The controller writes a diagnostic log, `controller.log` (rolled over to
@@ -299,15 +317,21 @@ These flags work before or after the command name:
   (see the example). Passwords are never taken from arguments or environment variables.
 - `--yes` answers the confirmation that programs writing to the folder or file are closed
   (the same as `--acknowledge-quiescence` for `protect` and `protect-file`). Without it or
-  that flag, both refuse when standard input isn't a terminal. For `recover-claim` it confirms that no other device
-  has the item open. Without it, `recover-claim` refuses when there's no terminal to ask in.
+  that flag, both refuse when standard input isn't a terminal (exit code `2`). For
+  `recover-claim` it confirms that no other device has the item open. Without it,
+  `recover-claim` refuses when there's no terminal to ask in (exit code `2`).
 
-Exit codes: `0` success, `1` error, `2` usage error, `3` the error needs recovery
-(`RECOVERY_REQUIRED`, `PLAINTEXT_CLEANUP_INCOMPLETE` or `WRITE_OUTCOME_UNKNOWN`), `4` `lock`
-locked the item, but the last changes to some files didn't reach storage (a full disk, a share
-that went away while they were saved). An error prints `Error CODE: <user action>` and then
-`Details: <message>` on standard error. Exit code `4` prints `Warning: <message>`, which says how
-many files, never which.
+Exit codes: `0` success, `1` error, `2` usage error (also `restore` without
+`--acknowledge-plaintext`, an operation ID that isn't one, and `protect`, `protect-file` or
+`recover-claim` with no terminal and no `--yes`), `3` the error needs recovery
+(`RECOVERY_REQUIRED`, `PLAINTEXT_CLEANUP_INCOMPLETE` or `WRITE_OUTCOME_UNKNOWN`), or
+`shutdown` left an item unlocked, `4` `lock` locked the item, but the last changes to some
+files didn't reach storage (a full disk, a share that went away while they were saved), or
+another device had taken the item over before. An error prints `Error CODE: <user action>`
+and then `Details: <message>` on standard error, then `Inside the item: <path>` when the
+error is about 1 file or folder inside the item (a name remove protection can't restore, a
+file it can't read). Exit code `4` prints `Warning: <message>`, which says how many files,
+never which.
 
 `LOCKWELL_HOME=<absolute folder>` keeps the catalogue, journals, crash files and the
 controller endpoint under that folder, so a test never touches the real profile or its
@@ -318,7 +342,9 @@ socket `control.sock`. On Windows the pipe gets a new random name at every start
 controller writes to `control.pipe` there, so look for the pipe through that file. Both hold
 `control.lock` while they run, so 1 controller runs per folder. The controller starts in a
 session of its own (`setsid`) on macOS and Linux, so Ctrl-C in the terminal that started it,
-or closing that terminal, doesn't stop it: stop it with `lockwell shutdown`. The macOS
+or closing that terminal, doesn't stop it: stop it with `lockwell shutdown`. On Windows it's
+started outside the job object of its caller where the job allows it, so closing an SSH
+session or a CI job that started it doesn't stop it either. The macOS
 desktop app keeps its own `desktop.sock` there to hand a second start to the first.
 
 ```powershell

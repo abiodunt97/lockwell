@@ -3,13 +3,14 @@
 //! The dispatcher here is shared. The per-kind logic lives in `protect`, `rewrap` and
 //! `restore`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lockwell_core::{
-    CancelToken, ErrorCode, ItemState, LwError, LwResult, OperationId, OperationKind, ProgressSink, Secret,
+    CancelToken, ErrorCode, ItemKind, ItemState, LwError, LwResult, OperationId, OperationKind, ProgressSink, Secret,
 };
 
 use crate::context::OpContext;
+use crate::journal::JournalRecord;
 
 /// What the user chose in the guided recovery dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,8 @@ pub struct PendingOperation {
     pub kind: OperationKind,
     pub phase: String,
     pub parent: PathBuf,
-    /// Where it stopped and what recovery will do.
+    /// What was interrupted, in words a user knows, naming the item: "Removing protection
+    /// from the folder Finance was interrupted". Where it stopped is `phase`.
     pub description: String,
     pub needs_password: bool,
     pub last_error: Option<ErrorCode>,
@@ -71,7 +73,7 @@ pub fn list_pending(ctx: &OpContext) -> LwResult<PendingReport> {
                     OperationKind::Protect => crate::protect::describe(&record),
                     OperationKind::ChangePassword => crate::rewrap::describe(&record),
                     OperationKind::RemoveProtection => crate::restore::describe(&record),
-                    other => (format!("{} stopped at phase {}", other.as_str(), record.phase), false),
+                    _ => (interrupted(&record), false),
                 };
                 report.operations.push(PendingOperation {
                     operation_id: record.operation_id,
@@ -94,6 +96,51 @@ pub fn list_pending(ctx: &OpContext) -> LwResult<PendingReport> {
         }
     }
     Ok(report)
+}
+
+/// The item an operation works on, as a user knows it: "the folder Finance", "the file
+/// Passport.pdf". A protect knows the original's name. The others know the launcher, whose
+/// name is the item's. This journal is local, so the names stay on this computer.
+fn item_named(record: &JournalRecord) -> String {
+    let noun = match record.item_kind {
+        Some(ItemKind::Directory) => "folder",
+        Some(ItemKind::File) => "file",
+        None => "item",
+    };
+    let name = match record.kind {
+        OperationKind::Protect => record.source_name.clone(),
+        _ => record
+            .launcher_name
+            .as_deref()
+            .and_then(|launcher| lockwell_descriptor::classify(Path::new(launcher)).ok())
+            .map(|launcher| launcher.display_name),
+    };
+    match name {
+        Some(name) => format!("the {noun} {name}"),
+        None if noun == "item" => "an item".to_string(),
+        None => format!("a {noun}"),
+    }
+}
+
+/// What an operation of `kind` on `item` does, as the start of a sentence.
+fn doing(kind: OperationKind, item: &str) -> String {
+    match kind {
+        OperationKind::Protect => format!("Protecting {item}"),
+        OperationKind::RemoveProtection => format!("Removing protection from {item}"),
+        OperationKind::ChangePassword => format!("Changing the password of {item}"),
+        OperationKind::Move => format!("Moving {item}"),
+        OperationKind::Duplicate => format!("Duplicating {item}"),
+        OperationKind::Export => format!("Exporting {item}"),
+        OperationKind::Import => format!("Importing {item}"),
+        OperationKind::Delete => format!("Deleting {item}"),
+        OperationKind::ClearStaleClaim => format!("Clearing the claim on {item}"),
+    }
+}
+
+/// Where an operation of `record` stopped, for the pending list: "Protecting the folder
+/// Finance was interrupted". The phase is reported on its own.
+pub(crate) fn interrupted(record: &JournalRecord) -> String {
+    format!("{} was interrupted", doing(record.kind, &item_named(record)))
 }
 
 /// Reconcile one interrupted operation.
@@ -164,5 +211,56 @@ mod tests {
         assert_eq!(report.unreadable[0].path, corrupt);
         assert_eq!(report.unreadable[0].error.code, ErrorCode::RecoveryRequired);
         assert!(corrupt.exists(), "an unreadable record is never deleted");
+    }
+
+    /// Pending operations are described in words a user knows, naming the item and what was
+    /// interrupted, never by an internal phase name.
+    #[test]
+    fn pending_operations_name_the_item_and_what_was_interrupted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = |kind, phase: &str, item: Option<ItemKind>, source: Option<&str>, launcher: Option<&str>| {
+            let mut record = JournalRecord::new(OperationId::new_random(), kind, phase, tmp.path()).unwrap();
+            record.item_kind = item;
+            record.source_name = source.map(str::to_string);
+            record.launcher_name = launcher.map(str::to_string);
+            record
+        };
+        let folder = Some(ItemKind::Directory);
+        let file = Some(ItemKind::File);
+        for (record, expected) in [
+            (
+                record(OperationKind::Protect, "copying", folder, Some("Finance"), Some("Finance.lwfolder")),
+                "Protecting the folder Finance was interrupted",
+            ),
+            (
+                record(OperationKind::Protect, "retired", file, Some("Passport.pdf"), Some("Document.lwfile")),
+                "Protecting the file Passport.pdf was interrupted",
+            ),
+            (
+                record(
+                    OperationKind::RemoveProtection,
+                    "quarantining",
+                    folder,
+                    Some("Restored"),
+                    Some("Finance.lwfolder"),
+                ),
+                "Removing protection from the folder Finance was interrupted",
+            ),
+            (
+                record(OperationKind::ChangePassword, "committing", file, None, Some("Passport.pdf.lwfile")),
+                "Changing the password of the file Passport.pdf was interrupted",
+            ),
+            (record(OperationKind::Protect, "validated", None, None, None), "Protecting an item was interrupted"),
+            (record(OperationKind::Move, "copying", folder, None, None), "Moving a folder was interrupted"),
+        ] {
+            let description = match record.kind {
+                OperationKind::Protect => crate::protect::describe(&record).0,
+                OperationKind::ChangePassword => crate::rewrap::describe(&record).0,
+                OperationKind::RemoveProtection => crate::restore::describe(&record).0,
+                _ => interrupted(&record),
+            };
+            assert_eq!(description, expected);
+            assert!(!description.contains(&record.phase), "{description}");
+        }
     }
 }

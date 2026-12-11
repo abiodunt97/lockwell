@@ -1,14 +1,18 @@
 //! OS session events (plan sections 6.4 and 9.1).
 //!
-//! The controller locks unlocked items when the session locks, the machine suspends or
-//! the user logs off, and reconciles on resume. This module defines the interface.
+//! This module defines an interface for events the controller can't get without them: a
+//! screen lock, a switch to another user, and a suspend before it happens. Real sources still
+//! have to be written: Windows `WTSRegisterSessionNotification` and
+//! `RegisterSuspendResumeNotification`, macOS `NSWorkspace` notifications, the logind D-Bus
+//! signals on Linux. Until then [`platform_session_events`] returns [`NoSessionEvents`], which
+//! never fires.
 //!
-//! WP3 work: real sources still have to be written. Windows will use
-//! `WTSRegisterSessionNotification` (lock and unlock), `RegisterSuspendResumeNotification`
-//! (suspend and resume) and `WM_QUERYENDSESSION` / `WM_ENDSESSION` (shutdown) on a hidden
-//! message window. macOS will use `NSWorkspace` notifications and Linux the logind D-Bus
-//! signals. Until then [`platform_session_events`] returns [`NoSessionEvents`], which never
-//! fires, and the controller must rely on explicit lock and the inactivity timer.
+//! What the controller covers without this module (`lockwell_controller::server` and
+//! `lockwell_controller::termination`): a wake from sleep, noticed by comparing the wall clock
+//! with the monotonic one, after which every item is checked and, with the setting, locked;
+//! and logout and shutdown, through the termination signals on macOS and Linux and the logoff
+//! and shutdown messages on Windows, after which every item is locked before it stops. A
+//! locked screen or a user switch without sleep isn't noticed (docs/limitations.md).
 
 use std::sync::Arc;
 
@@ -48,7 +52,8 @@ pub trait SessionEvents: Send + Sync {
     fn unsubscribe(&self);
 }
 
-/// Session event source that never fires. Placeholder until WP3 adds real sources.
+/// Session event source that never fires. Placeholder until real sources are written (see
+/// the module docs for what the controller covers meanwhile).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoSessionEvents;
 

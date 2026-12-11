@@ -127,11 +127,15 @@ fn device_label_pattern_matches_the_validator() {
     }
 }
 
-/// One `\uXXXX` escape at the start of `s`, and the rest.
+/// One `\uXXXX` or `\u{X...}` escape at the start of `s`, and the rest.
 fn take_escape(s: &str) -> (char, &str) {
     let hex = s.strip_prefix("\\u").unwrap_or_else(|| panic!("expected \\u in {s:?}"));
-    let code = u32::from_str_radix(&hex[..4], 16).unwrap();
-    (char::from_u32(code).unwrap(), &hex[4..])
+    let (digits, rest) = match hex.strip_prefix('{') {
+        Some(braced) => braced.split_once('}').unwrap_or_else(|| panic!("unclosed \\u{{ in {s:?}")),
+        None => (&hex[..4], &hex[4..]),
+    };
+    let code = u32::from_str_radix(digits, 16).unwrap();
+    (char::from_u32(code).unwrap(), rest)
 }
 
 #[test]

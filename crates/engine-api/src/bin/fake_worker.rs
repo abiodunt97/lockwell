@@ -2,13 +2,16 @@
 //!
 //! It's started exactly like `java`: hardening flags, then `-jar <file>`. The "jar" is a
 //! text file whose first line names the scenario to play. Side files next to it
-//! (`<file>.alive`, `<file>.graceful`) let tests observe the process from outside.
+//! (`<file>.alive`, `<file>.graceful`, `<file>.env` with the names of its environment
+//! variables) let tests observe the process from outside.
 //!
 //! Scenarios: `normal`, `version2`, `other-engine`, `exit-at-start`, `hang-at-start`, `noisy-stderr`,
 //! `crash-on-import`, `hang-on-import`, `hang-on-list`, `slow-import`, `bad-line-on-list`,
 //! `summary-mismatch`, `sticky-mount`, `ignore-eof`, `old-worker` (no single file capabilities),
 //! `wrong-file-entry`, `two-file-entries`, `bad-metadata`, `lost-writes` (2 failed writes),
-//! `vanished` (the mount ends with an uncertain answer).
+//! `vanished` (the mount ends with an uncertain answer), `replace-self` (plays an upgrade that
+//! replaces the running program, writes what [`lockwell_engine_api::program_path`] and
+//! [`lockwell_engine_api::program_replaced`] say to `<file>.program`, and exits).
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -35,8 +38,15 @@ fn main() {
     };
     let scenario = std::fs::read_to_string(&jar).unwrap_or_default().lines().next().unwrap_or("").trim().to_string();
     eprintln!("SCENARIO {scenario}");
+    // The names of the environment variables it was started with, 1 per line, for tests.
+    let names: Vec<String> = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+    let _ = std::fs::write(side_file(&jar, "env"), names.join("\n"));
     if scenario == "exit-at-start" {
         std::process::exit(1);
+    }
+    if scenario == "replace-self" {
+        replace_self(&jar);
+        std::process::exit(0);
     }
     if scenario == "hang-at-start" {
         // Like a JVM that hangs before it reads its first request: stdin is never read and
@@ -96,6 +106,21 @@ fn start_heartbeat(jar: &Path) {
     });
 }
 
+/// A package upgrade while the program runs: a new copy is renamed over it. Then what Lockwell
+/// would make of its own path.
+fn replace_self(jar: &Path) {
+    let me = std::env::current_exe().expect("the program's own path");
+    let new = me.with_file_name("replacement");
+    std::fs::copy(&me, &new).expect("a copy of the program");
+    std::fs::rename(&new, &me).expect("the copy replaces the program");
+    let path = match lockwell_engine_api::program_path() {
+        Ok(path) => path.display().to_string(),
+        Err(error) => format!("error {:?}", error.kind()),
+    };
+    let report = format!("{path}\n{}\n", lockwell_engine_api::program_replaced());
+    let _ = std::fs::write(side_file(jar, "program"), report);
+}
+
 fn side_file(jar: &Path, suffix: &str) -> PathBuf {
     let mut name = jar.as_os_str().to_owned();
     name.push(".");
@@ -149,7 +174,8 @@ impl Worker {
                            "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,
                                            "exportTree":true,"rewrap":true,"importFile":files,"exportFile":files,
                                            "metadata":files,"mountRoot":files,"mountActivity":files,
-                                           "failedWrites":files,"mount":true,"mountProviders":["FakeFs"]}}),
+                                           "failedWrites":files,"readOnlySwitch":files,"mount":true,
+                                           "mountProviders":["FakeFs"]}}),
                 );
             }
             "initialize" => {
@@ -212,6 +238,15 @@ impl Worker {
                 if self.mounted {
                     let failed = if self.scenario == "lost-writes" { 2 } else { 0 };
                     ok(id, json!({"openHandles":0,"idleMillis":10,"failedWrites":failed}));
+                } else {
+                    err(id, "INVALID_SELECTION", "handle isn't mounted");
+                }
+            }
+            "setReadOnly" => {
+                if self.mounted {
+                    // What was switched goes to stderr, so tests can see it reached the worker.
+                    eprintln!("READ-ONLY handle={}", req["handle"]);
+                    ok(id, json!({}));
                 } else {
                     err(id, "INVALID_SELECTION", "handle isn't mounted");
                 }

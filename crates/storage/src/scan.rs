@@ -18,7 +18,7 @@ use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult};
 
 use crate::fsx::{self, EntryType};
 use crate::names::{check_portable_name, collision_key, fold_key, nfc};
-use crate::sys::{self, ExtraData, ScanFacts};
+use crate::sys::{self, ExtraData, Persistent, ScanFacts};
 
 /// A relative path inside a scanned tree, as a list of original (unnormalised) names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -64,7 +64,15 @@ pub struct InventoryEntry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub readonly: bool,
+    /// `None` where the file system doesn't keep file IDs (Linux FAT, exFAT, and CIFS with
+    /// `noserverino`, which number an item anew each time the kernel loads it).
     pub file_id: Option<(u64, u128)>,
+    /// The change time ([`crate::EntryInfo::changed`]). Not compared between scans (a
+    /// metadata change sets it too), only right before the file is deleted. `None` where
+    /// the file system doesn't keep it (Linux FAT and exFAT).
+    pub changed: Option<SystemTime>,
+    /// The creation time ([`crate::EntryInfo::created`]), compared like `changed`.
+    pub created: Option<SystemTime>,
 }
 
 /// Result of a successful scan with no blocking issues.
@@ -97,7 +105,12 @@ impl Inventory {
 /// it's only ever a warning. `MountPoint`: a separate file system (a disk image, a network
 /// share, sshfs, a bind mount) mounted at the entry. Cleanup would delete its files, so it
 /// always blocks. `CantDelete`: something stops this account from deleting the entry, so
-/// cleanup after protecting would stop half-way.
+/// cleanup after protecting would stop half-way. `MountUnknown`: on Linux, the entry's
+/// mount ID can't be read, so a bind mount there can't be ruled out. `SameItem`: 2 paths
+/// reach the same file or folder (its file ID), which on a file server is how a link made
+/// on the server looks to a client. `first` is `.` for the scanned folder itself and `..`,
+/// `../..` and so on for the folders above it. `NetworkShare`: a warning that the folder
+/// is on a network share, where Lockwell can't see links made on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanIssue {
     ReadOnly { rel: String },
@@ -119,6 +132,9 @@ pub enum ScanIssue {
     ChangedDuringScan { rel: String },
     MountPoint { rel: String },
     CantDelete { rel: String, why: DeleteBlocker },
+    MountUnknown { rel: String },
+    SameItem { first: String, second: String },
+    NetworkShare,
 }
 
 /// What stops this account from deleting an entry, or the entries in a folder. Cleanup
@@ -173,6 +189,37 @@ impl fmt::Display for ScanIssue {
                 f,
                 "'{rel}' is a separate file system inside the folder, such as a mounted drive, disk image or share \
                  (unmount it or move it out first)"
+            ),
+            ScanIssue::MountUnknown { rel } if rel == "." => write!(
+                f,
+                "this system doesn't report mount IDs, so Lockwell can't tell whether the folder or anything in it \
+                 is a separate file system (on Linux, /proc must be mounted)"
+            ),
+            ScanIssue::MountUnknown { rel } => write!(
+                f,
+                "this system doesn't report the mount ID of '{rel}', so Lockwell can't tell whether it's a separate \
+                 file system (on Linux, /proc must be mounted)"
+            ),
+            ScanIssue::SameItem { first, second } if first == "." => write!(
+                f,
+                "'{second}' is the folder itself, reached again (a link made on a file server looks like an ordinary \
+                 folder there)"
+            ),
+            ScanIssue::SameItem { first, second } if first.starts_with("..") => write!(
+                f,
+                "'{second}' is a folder that holds the selected folder (a link made on a file server looks like an \
+                 ordinary folder there)"
+            ),
+            ScanIssue::SameItem { first, second } => write!(
+                f,
+                "'{first}' and '{second}' are the same item, reached by 2 paths (a link made on a file server looks \
+                 like an ordinary file or folder there)"
+            ),
+            ScanIssue::NetworkShare => write!(
+                f,
+                "The item is on a network share. Lockwell can't see links made on the server there, so if the share \
+                 follows them (Samba's default), removing the original also deletes what they point to. Turn that off \
+                 on the share (follow symlinks = no) or keep the original"
             ),
             ScanIssue::CantDelete { rel, why } => {
                 let it = subject(rel);
@@ -334,7 +381,8 @@ impl ScanReport {
     /// The inventory if nothing blocks. Otherwise an error listing up to 5 issues, with
     /// the code that matches what the user must do: `PERMISSION_DENIED` when every issue
     /// is an entry this account can't read or can't delete, `SOURCE_CHANGED` when every issue
-    /// is an entry that changed during the scan, and `PATH_UNSAFE` for anything else.
+    /// is an entry that changed during the scan, `UNSUPPORTED_FS` when every issue is a mount
+    /// ID this system can't report, and `PATH_UNSAFE` for anything else.
     pub fn into_inventory(self) -> LwResult<Inventory> {
         if self.blocking.is_empty() {
             return Ok(self.inventory);
@@ -347,6 +395,8 @@ impl ScanReport {
             ErrorCode::PermissionDenied
         } else if self.blocking.iter().all(|i| matches!(i, ScanIssue::ChangedDuringScan { .. })) {
             ErrorCode::SourceChanged
+        } else if self.blocking.iter().all(|i| matches!(i, ScanIssue::MountUnknown { .. })) {
+            ErrorCode::UnsupportedFs
         } else {
             ErrorCode::PathUnsafe
         };
@@ -537,6 +587,49 @@ fn read_issue(rel: String, err: &io::Error, step: &str) -> ScanIssue {
     }
 }
 
+/// What tells 2 items with the same file ID apart where the file ID may be made up (a Mac
+/// on a share whose server sends none): kind, size and times. A link made on the server
+/// shows all of its target's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ItemFacts {
+    kind: Option<InventoryKind>,
+    size: u64,
+    modified: Option<SystemTime>,
+    changed: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
+impl ItemFacts {
+    pub(crate) fn of(info: &crate::EntryInfo) -> ItemFacts {
+        let kind = match info.entry_type {
+            EntryType::File => Some(InventoryKind::File),
+            EntryType::Dir => Some(InventoryKind::Dir),
+            _ => None,
+        };
+        ItemFacts { kind, size: info.len, modified: info.modified, changed: info.changed, created: info.created }
+    }
+
+    fn of_entry(entry: &InventoryEntry) -> ItemFacts {
+        ItemFacts {
+            kind: Some(entry.kind),
+            size: entry.size,
+            modified: entry.modified,
+            changed: entry.changed,
+            created: entry.created,
+        }
+    }
+
+    /// The kind, size and every time both sides know agree.
+    pub(crate) fn agree(&self, other: &ItemFacts) -> bool {
+        let time = |a: Option<SystemTime>, b: Option<SystemTime>| a.zip(b).is_none_or(|(a, b)| a == b);
+        self.kind == other.kind
+            && self.size == other.size
+            && time(self.modified, other.modified)
+            && time(self.changed, other.changed)
+            && time(self.created, other.created)
+    }
+}
+
 fn rel_string(comps: &[String]) -> String {
     if comps.is_empty() {
         ".".to_string()
@@ -569,6 +662,24 @@ struct Scanner<'a> {
     files: u64,
     dirs: u64,
     bytes: u64,
+    /// The file ID of every item seen so far, the scanned folder and the folders above it
+    /// included, with where it was seen first ([`Scanner::note_id`]). An index into
+    /// `entries` rather than a path, so a large tree doesn't hold every path twice.
+    ids: HashMap<(u64, u128), FirstSeen>,
+    /// What the scanned file system keeps of an item's identity. File IDs and change times it
+    /// doesn't keep are left out of the inventory, so nothing compares them later.
+    persistent: Persistent,
+    /// The scanned item is on a network share ([`Scanner::same_item`]).
+    network: bool,
+}
+
+/// Where the scan first saw a file ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstSeen {
+    /// The inventory entry at this index of [`Scanner::entries`].
+    Entry(usize),
+    /// The scanned folder itself (0), or the folder this many levels above it.
+    Above(usize),
 }
 
 /// Why a scan stopped early without an error.
@@ -577,6 +688,110 @@ enum Stop {
 }
 
 impl<'a> Scanner<'a> {
+    fn new(policy: &'a ScanPolicy, cancel: &'a CancelToken) -> Self {
+        Scanner {
+            policy,
+            cancel,
+            entries: Vec::new(),
+            warnings: Vec::new(),
+            blocking: Vec::new(),
+            seen: 0,
+            files: 0,
+            dirs: 0,
+            bytes: 0,
+            ids: HashMap::new(),
+            persistent: Persistent::ALL,
+            network: false,
+        }
+    }
+
+    /// Remember the file ID of the item `info`, found at `here`. Returns where the scan saw
+    /// the same file ID first, when it did.
+    ///
+    /// Nothing on a local disk gives 2 paths to 1 folder (a bind mount is refused as a mount,
+    /// a link as a link), but a file server that follows its own links shows each link as an
+    /// ordinary file or folder with the file ID of its target. Cleanup would delete through
+    /// it, so the second path blocks ([`Scanner::same_item`]). Files with more than 1 hard
+    /// link aren't remembered (`HardLink` reports them), and neither is a file ID of 0, which
+    /// some servers and drivers report for every item, nor any file ID on a file system that
+    /// doesn't keep them.
+    fn note_id(&mut self, info: &crate::EntryInfo, here: FirstSeen) -> Option<FirstSeen> {
+        if !self.persistent.file_ids {
+            return None;
+        }
+        let id = info.file_id.filter(|(_, index)| *index != 0)?;
+        if info.entry_type == EntryType::File && info.nlink.is_some_and(|links| links > 1) {
+            return None;
+        }
+        match self.ids.entry(id) {
+            std::collections::hash_map::Entry::Occupied(first) => Some(*first.get()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(here);
+                None
+            }
+        }
+    }
+
+    /// Remember the scanned folder (`.`) and the folders above it (`..`, `../..` and so on),
+    /// so a folder inside that leads back to one of them blocks too. A folder above that
+    /// can't be read is skipped.
+    fn note_root(&mut self, io_root: &Path, root: &crate::EntryInfo) {
+        self.note_id(root, FirstSeen::Above(0));
+        for (level, ancestor) in io_root.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).enumerate() {
+            if let Ok(info) = sys::lstat(ancestor) {
+                self.note_id(&info, FirstSeen::Above(level + 1));
+            }
+        }
+    }
+
+    /// Whether `second`, which has the file ID of the item first seen at `first`, is that
+    /// item reached again.
+    ///
+    /// Locally it always is. On a network share a Mac makes up file IDs when the server sends
+    /// none (Samba's `fruit` module does so by default): the folder's ID plus a hash of the
+    /// name, so `A/B` and `B/A`, or `2025/01` and `2024/02`, get the same one. A link made on
+    /// the server shows its target's kind, size and times, so there 2 items count as 1 only
+    /// when those match too. A folder above the scanned one always counts: a made-up ID adds
+    /// up the names on the way, a path below practically never adds up to the same, and
+    /// cleanup through a link to it would delete everything in it. A link between 2 items
+    /// inside the folder that this misses deletes nothing that isn't in the protected copy.
+    fn same_item(&self, first: FirstSeen, second: &crate::EntryInfo) -> bool {
+        match first {
+            FirstSeen::Above(_) => true,
+            FirstSeen::Entry(index) => {
+                !self.network
+                    || self
+                        .entries
+                        .get(index)
+                        .is_none_or(|first| ItemFacts::of_entry(first).agree(&ItemFacts::of(second)))
+            }
+        }
+    }
+
+    /// The path the scan first saw an item at, for a message.
+    fn first_rel(&self, first: FirstSeen) -> String {
+        match first {
+            FirstSeen::Entry(index) => self.entries.get(index).map(|e| e.rel.to_slash_string()).unwrap_or_default(),
+            FirstSeen::Above(0) => ".".to_string(),
+            FirstSeen::Above(levels) => vec![".."; levels].join("/"),
+        }
+    }
+
+    /// The inventory entry for `info`, found at `rel`, without what the file system doesn't
+    /// keep.
+    fn inventory_entry(&self, rel: Vec<String>, kind: InventoryKind, info: &crate::EntryInfo) -> InventoryEntry {
+        InventoryEntry {
+            rel: RelPath(rel),
+            kind,
+            size: info.len,
+            modified: info.modified,
+            readonly: info.readonly,
+            file_id: info.file_id.filter(|_| self.persistent.file_ids),
+            changed: info.changed.filter(|_| self.persistent.change_times),
+            created: info.created,
+        }
+    }
+
     /// The checks every entry gets for cleanup: a flag that stops its deletion, a permission
     /// entry that denies it (unless its folder already can't be changed, which is reported
     /// for the folder), and, in a folder with the sticky bit that this account doesn't own,
@@ -619,28 +834,39 @@ impl<'a> Scanner<'a> {
     /// and whether this account may delete what's in it. `None` when the root itself is a
     /// mount or can't be deleted (nothing in it is listed then).
     fn root(&mut self, io_root: &Path) -> LwResult<Option<Pending>> {
-        let facts = match sys::lstat_for_scan(io_root, true) {
-            Ok((_, facts)) => facts,
+        self.note_network_share(io_root);
+        let (info, facts) = match sys::lstat_for_scan(io_root, true) {
+            Ok(found) => found,
             Err(e) if is_network_error(&e) => return Err(network_error("inspecting the folder", &e)),
             Err(e) => {
                 self.blocking.push(read_issue(".".to_string(), &e, ""));
                 return Ok(None);
             }
         };
-        match sys::parent_facts(io_root) {
-            Ok(parent) if parent.crossed_by(&facts) => {
-                self.blocking.push(ScanIssue::MountPoint { rel: ".".to_string() });
-                return Ok(None);
-            }
-            Ok(_) => {}
+        let boundary = match sys::parent_facts(io_root) {
+            Ok(parent) => parent.folder_boundary(&facts),
             Err(e) if is_network_error(&e) => return Err(network_error("inspecting the parent folder", &e)),
-            // Without the parent to compare with, the root's own mount flag (Linux) still counts.
-            Err(_) if facts.mount_root => {
+            // Without the parent to compare with, the root's own mount flag (Linux) still
+            // counts, and so does a missing mount ID.
+            Err(_) if facts.mount_root => Some(true),
+            Err(_) if sys::MOUNT_IDS_REQUIRED && facts.mount_id.is_none() => None,
+            Err(_) => Some(false),
+        };
+        match boundary {
+            Some(false) => {}
+            Some(true) => {
                 self.blocking.push(ScanIssue::MountPoint { rel: ".".to_string() });
                 return Ok(None);
             }
-            Err(_) => {}
+            None => {
+                self.blocking.push(ScanIssue::MountUnknown { rel: ".".to_string() });
+                return Ok(None);
+            }
         }
+        // Everything listed is on this file system: a separate one blocks above. When it
+        // can't be told, every check runs.
+        self.persistent = sys::persistent_facts(io_root).unwrap_or(Persistent::ALL);
+        self.note_root(io_root, &info);
         self.check_deletable(".", &facts, None);
         if facts.flag.is_some() || facts.denied.is_some() {
             // The folder itself can't be renamed aside or deleted, so nothing in it matters,
@@ -648,6 +874,17 @@ impl<'a> Scanner<'a> {
             return Ok(None);
         }
         self.folder(io_root, Vec::new(), facts).map(Some)
+    }
+
+    /// A `NetworkShare` warning when `path` is on a network file system. Links made on the
+    /// file server look like ordinary items to every client, so the scan can't refuse them
+    /// the way it refuses local links. Only those that lead back into the scanned tree or
+    /// above it show, as [`ScanIssue::SameItem`]. A check that fails gives no warning.
+    fn note_network_share(&mut self, path: &Path) {
+        if matches!(sys::is_network_path(path), Ok(true)) {
+            self.network = true;
+            self.warnings.push(ScanIssue::NetworkShare);
+        }
     }
 
     /// Check streams or extended attributes of one entry (or the root, `rel` ".").
@@ -813,18 +1050,34 @@ impl<'a> Scanner<'a> {
                 self.blocking.push(ScanIssue::HardLink { rel: rel_s.clone(), links });
             }
             // Folders only for the device: overlayfs can give a file the device of the layer
-            // it comes from. The Linux mount flag finds a file bind-mounted here too.
-            let mounted = match kind {
-                InventoryKind::Dir => dir.facts.crossed_by(&facts),
-                InventoryKind::File => facts.mount_root,
+            // it comes from. The Linux mount flag and mount ID find a file bind-mounted here too.
+            let boundary = match kind {
+                InventoryKind::Dir => dir.facts.folder_boundary(&facts),
+                InventoryKind::File => dir.facts.file_boundary(&facts),
             };
-            if mounted {
-                // Nothing on the other file system is looked at, let alone listed.
-                self.blocking.push(ScanIssue::MountPoint { rel: rel_s.clone() });
-            } else {
-                self.check_deletable(&rel_s, &facts, Some(dir));
-                self.check_extra_metadata(&path, &rel_s, &facts)?;
-            }
+            // Nothing on another file system, or reached a second time, is looked at, let
+            // alone listed.
+            let enter = match boundary {
+                Some(true) => {
+                    self.blocking.push(ScanIssue::MountPoint { rel: rel_s.clone() });
+                    false
+                }
+                None => {
+                    self.blocking.push(ScanIssue::MountUnknown { rel: rel_s.clone() });
+                    false
+                }
+                Some(false) => match self.note_id(&info, FirstSeen::Entry(self.entries.len())) {
+                    Some(first) if self.same_item(first, &info) => {
+                        self.blocking.push(ScanIssue::SameItem { first: self.first_rel(first), second: rel_s.clone() });
+                        false
+                    }
+                    _ => {
+                        self.check_deletable(&rel_s, &facts, Some(dir));
+                        self.check_extra_metadata(&path, &rel_s, &facts)?;
+                        true
+                    }
+                },
+            };
 
             match kind {
                 InventoryKind::File => {
@@ -836,19 +1089,14 @@ impl<'a> Scanner<'a> {
                 }
                 InventoryKind::Dir => {
                     self.dirs += 1;
-                    if !mounted {
+                    if enter {
                         pending.push(self.folder(&path, rel.clone(), facts)?);
                     }
                 }
             }
-            self.entries.push(InventoryEntry {
-                rel: RelPath(rel),
-                kind,
-                size: info.len,
-                modified: info.modified,
-                readonly: info.readonly,
-                file_id: info.file_id,
-            });
+            // Its index is the one note_id recorded above.
+            let entry = self.inventory_entry(rel, kind, &info);
+            self.entries.push(entry);
         }
         Ok(Ok(()))
     }
@@ -874,7 +1122,22 @@ impl<'a> Scanner<'a> {
 ///   the device of their layer), and on Linux any entry the kernel reports as a mount root
 ///   (bind mounts from the same file system included). The root itself counts when its
 ///   device or mount differs from its parent's (`.`). Cleanup would otherwise delete the
-///   files of whatever is mounted there.
+///   files of whatever is mounted there. On Windows the volume serial number is the device.
+/// * On Linux the mount ID decides (from `statx`, or `/proc/self/fdinfo` on older kernels).
+///   Where neither gives one, `MountUnknown` blocks instead of comparing devices, which
+///   can't see a bind mount of the same file system. For the root that's 1 issue, and
+///   nothing is listed.
+/// * 2 paths that reach the same file or folder (the same file ID) block as `SameItem`,
+///   and so does a folder that is the root itself or a folder above it. That's how a link
+///   made on a file server that follows its links looks to a client. The second path isn't
+///   listed. Files with hard links are left to `HardLink`. On a network share 2 items inside
+///   the folder count as 1 only when their kind, size and times match too, because a Mac
+///   makes up file IDs from the path where the server sends none.
+/// * Where the file system doesn't keep file IDs (Linux FAT, exFAT, CIFS with
+///   `noserverino`) they aren't compared and the inventory has none. Linux FAT and exFAT
+///   don't keep change times either, so the inventory has none of those there.
+/// * A root on a network file system gives a `NetworkShare` warning: links made on the server
+///   that lead anywhere else can't be seen at all.
 /// * Anything that would stop cleanup from deleting an entry blocks as `CantDelete`, so
 ///   protecting never commits a copy it can't finish: the macOS `uchg`, `uappnd`, `schg`,
 ///   `sappnd`, `sunlnk` and `restricted` flags and the Linux immutable and append-only
@@ -895,17 +1158,7 @@ pub fn scan_tree(root: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
     let io_root =
         fsx::verbatim_path(root).map_err(|e| fsx::map_io_error(ErrorCode::PathUnsafe, "resolving the root", &e))?;
 
-    let mut scanner = Scanner {
-        policy,
-        cancel,
-        entries: Vec::new(),
-        warnings: Vec::new(),
-        blocking: Vec::new(),
-        seen: 0,
-        files: 0,
-        dirs: 0,
-        bytes: 0,
-    };
+    let mut scanner = Scanner::new(policy, cancel);
     let mut pending: Vec<Pending> = Vec::new();
     if let Some(root_dir) = scanner.root(&io_root)? {
         scanner.check_extra_metadata(&io_root, ".", &root_dir.facts)?;
@@ -944,13 +1197,15 @@ pub fn scan_tree(root: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
 ///   gives `INVALID_SELECTION`, and so does a missing file or a folder.
 /// * Blocking issues, as for a file in a tree: a symbolic link, junction or other reparse
 ///   point, a cloud placeholder (found from the folder listing first, so a placeholder is
-///   never opened), a special file, more than 1 hard link, a file bind-mounted there (Linux),
+///   never opened), a special file, more than 1 hard link, a file bind-mounted there (Linux,
+///   or `MountUnknown` when its mount ID can't be read),
 ///   a flag that stops it from being deleted (as in [`scan_tree`]), and an alternate data
 ///   stream or extended attribute other than the accepted ones. A `Zone.Identifier` stream
 ///   and a read-only file are warnings.
 /// * The file's own name isn't checked, just as [`scan_tree`] doesn't check its root's
 ///   name: Lockwell scans its own retired and staged copies under reserved names. Callers
 ///   that scan a user's selection check its name themselves.
+/// * A file on a network file system gives a `NetworkShare` warning, as in [`scan_tree`].
 /// * Network failures give `NETWORK_UNAVAILABLE`.
 pub fn scan_file(path: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwResult<ScanReport> {
     cancel.check()?;
@@ -964,17 +1219,10 @@ pub fn scan_file(path: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
         fsx::verbatim_path(parent).map_err(|e| fsx::map_io_error(ErrorCode::PathUnsafe, "resolving the folder", &e))?;
     let io_path = io_parent.join(&name);
 
-    let mut scanner = Scanner {
-        policy,
-        cancel,
-        entries: Vec::new(),
-        warnings: Vec::new(),
-        blocking: Vec::new(),
-        seen: 1,
-        files: 0,
-        dirs: 0,
-        bytes: 0,
-    };
+    let mut scanner = Scanner { seen: 1, ..Scanner::new(policy, cancel) };
+    scanner.note_network_share(&io_parent);
+    // The file is on its folder's file system, or it blocks as a mount below.
+    scanner.persistent = sys::persistent_facts(&io_parent).unwrap_or(Persistent::ALL);
     let rel = vec![name.clone()];
     // The folder listing says whether the file is a placeholder without opening it: opening
     // a placeholder can start a download.
@@ -1052,10 +1300,24 @@ pub fn scan_file(path: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
     {
         scanner.blocking.push(ScanIssue::HardLink { rel: name.clone(), links });
     }
-    if facts.mount_root {
-        // A file bind-mounted here (Linux): its content belongs to another file system.
-        scanner.blocking.push(ScanIssue::MountPoint { rel: name.clone() });
-        return Ok(finish(scanner));
+    // A file bind-mounted here (Linux): its content belongs to another file system.
+    let boundary = match sys::mount_facts(&io_parent) {
+        Ok((_, parent)) => parent.file_boundary(&facts),
+        Err(e) if is_network_error(&e) => return Err(network_error("inspecting the folder", &e)),
+        Err(_) if facts.mount_root => Some(true),
+        Err(_) if sys::MOUNT_IDS_REQUIRED => None,
+        Err(_) => Some(false),
+    };
+    match boundary {
+        Some(false) => {}
+        Some(true) => {
+            scanner.blocking.push(ScanIssue::MountPoint { rel: name.clone() });
+            return Ok(finish(scanner));
+        }
+        None => {
+            scanner.blocking.push(ScanIssue::MountUnknown { rel: name.clone() });
+            return Ok(finish(scanner));
+        }
     }
     // The folder isn't checked: renaming the file aside before the protected copy is
     // committed needs the same permission as deleting it.
@@ -1066,14 +1328,8 @@ pub fn scan_file(path: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
     }
     scanner.files = 1;
     scanner.bytes = info.len;
-    scanner.entries.push(InventoryEntry {
-        rel: RelPath(rel),
-        kind: InventoryKind::File,
-        size: info.len,
-        modified: info.modified,
-        readonly: info.readonly,
-        file_id: info.file_id,
-    });
+    let entry = scanner.inventory_entry(rel, InventoryKind::File, &info);
+    scanner.entries.push(entry);
     Ok(finish(scanner))
 }
 
@@ -1112,7 +1368,9 @@ impl fmt::Display for InventoryChange {
 /// the same size and time (for example a copy that kept the original time) is
 /// `Replaced`, so content that was never verified can't pass as the verified file. Both
 /// scans must be of the same tree on the same volume: a rename keeps file IDs, a copy
-/// gets new ones.
+/// gets new ones. Where the file system doesn't keep file IDs the scan records none. Then
+/// the creation time stands in for the file ID where both entries have one (Linux FAT and
+/// exFAT keep it), and the caller's digests decide the content.
 ///
 /// Changes come out sorted by key.
 pub fn diff_inventories(before: &Inventory, after: &Inventory) -> Vec<InventoryChange> {
@@ -1136,6 +1394,13 @@ pub fn diff_inventories(before: &Inventory, after: &Inventory) -> Vec<InventoryC
                 } else if let (Some(a_id), Some(b_id)) = (x.file_id, y.file_id)
                     && a_id != b_id
                 {
+                    changes.push(InventoryChange::Replaced { key: key.clone() });
+                } else if let (None, None, Some(a_created), Some(b_created)) =
+                    (x.file_id, y.file_id, x.created, y.created)
+                    && a_created != b_created
+                {
+                    // Without file IDs the creation time tells a different item in the same
+                    // place apart: a copy that kept the modification time still gets a new one.
                     changes.push(InventoryChange::Replaced { key: key.clone() });
                 }
             }
@@ -1287,17 +1552,7 @@ mod tests {
     }
 
     fn scanner<'a>(policy: &'a ScanPolicy, cancel: &'a CancelToken) -> Scanner<'a> {
-        Scanner {
-            policy,
-            cancel,
-            entries: Vec::new(),
-            warnings: Vec::new(),
-            blocking: Vec::new(),
-            seen: 0,
-            files: 0,
-            dirs: 0,
-            bytes: 0,
-        }
+        Scanner::new(policy, cancel)
     }
 
     /// A flag blocks on any entry. In a folder with the sticky bit that another account
@@ -1340,17 +1595,46 @@ mod tests {
     }
 
     /// A known Linux mount ID takes precedence over the device number. Bind mount roots
-    /// always block, and other platforms fall back to comparing device numbers.
+    /// always block. Without both mount IDs a different device still proves a mount, and the
+    /// same device proves nothing on Linux, where a bind mount keeps it: the answer is
+    /// "can't tell". Other platforms compare devices (volume serial numbers on Windows).
     #[test]
     fn a_folder_on_another_device_or_mount_is_crossed() {
         let base = ScanFacts { device: Some(1), mount_id: Some(10), ..ScanFacts::PLAIN };
-        assert!(!base.crossed_by(&base));
-        assert!(!base.crossed_by(&ScanFacts { device: Some(2), ..base }));
-        assert!(base.crossed_by(&ScanFacts { device: Some(2), mount_id: None, ..base }));
-        assert!(base.crossed_by(&ScanFacts { mount_id: Some(11), ..base }));
-        assert!(base.crossed_by(&ScanFacts { mount_root: true, ..base }));
-        assert!(!base.crossed_by(&ScanFacts { mount_id: None, ..base }));
-        assert!(!ScanFacts::PLAIN.crossed_by(&ScanFacts::PLAIN));
+        let folder = |child: ScanFacts| base.folder_boundary(&child);
+        assert_eq!(folder(base), Some(false));
+        assert_eq!(folder(ScanFacts { device: Some(2), ..base }), Some(false), "a btrfs subvolume");
+        assert_eq!(folder(ScanFacts { device: Some(2), mount_id: None, ..base }), Some(true));
+        assert_eq!(folder(ScanFacts { mount_id: Some(11), ..base }), Some(true));
+        assert_eq!(folder(ScanFacts { mount_root: true, ..base }), Some(true));
+        let same_device_no_id = if sys::MOUNT_IDS_REQUIRED {
+            None
+        } else {
+            Some(false)
+        };
+        assert_eq!(folder(ScanFacts { mount_id: None, ..base }), same_device_no_id);
+        let windows = ScanFacts { device: Some(0xABCD), ..ScanFacts::PLAIN };
+        assert_eq!(windows.folder_boundary(&ScanFacts { device: Some(0x1234), ..windows }), Some(true));
+        assert_eq!(
+            windows.folder_boundary(&windows),
+            if sys::MOUNT_IDS_REQUIRED {
+                None
+            } else {
+                Some(false)
+            }
+        );
+        let plain = if sys::MOUNT_IDS_REQUIRED {
+            None
+        } else {
+            Some(false)
+        };
+        assert_eq!(ScanFacts::PLAIN.folder_boundary(&ScanFacts::PLAIN), plain);
+        // Files: the device never counts (overlayfs), the mount ID and the mount flag do.
+        let file = |child: ScanFacts| base.file_boundary(&child);
+        assert_eq!(file(ScanFacts { device: Some(2), ..base }), Some(false));
+        assert_eq!(file(ScanFacts { mount_id: Some(11), ..base }), Some(true));
+        assert_eq!(file(ScanFacts { mount_root: true, mount_id: None, ..base }), Some(true));
+        assert_eq!(file(ScanFacts { mount_id: None, ..base }), same_device_no_id);
     }
 
     /// Every new message names the entry, says why cleanup can't go on and how to fix it,
@@ -1395,6 +1679,160 @@ mod tests {
             assert!(text.starts_with("'item' "), "{text}");
             assert!(!text.contains(';') && !text.contains('\u{2014}') && !text.contains("  "), "{text}");
         }
+    }
+
+    /// A file server that follows its own links shows each one as an ordinary item with its
+    /// target's file ID. A second path to an item already seen, to the scanned folder itself
+    /// or to a folder above it, is found. Hard-linked files and file IDs of 0 aren't
+    /// compared.
+    /// An item at `rel` as [`Scanner::scan_dir`] treats it: its file ID noted, then its
+    /// inventory entry added. The first path to the same item, when it's the same item.
+    fn see(scan: &mut Scanner<'_>, info: &crate::EntryInfo, rel: &str) -> Option<String> {
+        let first = scan.note_id(info, FirstSeen::Entry(scan.entries.len()));
+        let same = first.filter(|first| scan.same_item(*first, info)).map(|first| scan.first_rel(first));
+        let kind = if info.entry_type == EntryType::Dir {
+            InventoryKind::Dir
+        } else {
+            InventoryKind::File
+        };
+        let entry = scan.inventory_entry(rel.split('/').map(String::from).collect(), kind, info);
+        scan.entries.push(entry);
+        same
+    }
+
+    fn item(entry_type: EntryType, index: u128, nlink: u64) -> crate::EntryInfo {
+        crate::EntryInfo {
+            entry_type,
+            len: 0,
+            modified: None,
+            changed: None,
+            created: None,
+            readonly: false,
+            hidden: false,
+            nlink: Some(nlink),
+            file_id: Some((7, index)),
+            cloud_placeholder: false,
+        }
+    }
+
+    #[test]
+    fn a_second_path_to_the_same_item_is_found() {
+        let (policy, cancel) = (ScanPolicy::default(), CancelToken::new());
+        let mut scan = scanner(&policy, &cancel);
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share").join("Work");
+        fs::create_dir_all(&root).unwrap();
+        scan.note_root(&root, &sys::lstat(&root).unwrap());
+        assert_eq!(see(&mut scan, &item(EntryType::Dir, 1, 1), "docs"), None);
+        assert_eq!(see(&mut scan, &item(EntryType::Dir, 1, 1), "link-to-docs"), Some("docs".into()));
+        assert_eq!(see(&mut scan, &item(EntryType::File, 2, 1), "a.txt"), None);
+        assert_eq!(see(&mut scan, &item(EntryType::File, 2, 1), "docs/link-to-a"), Some("a.txt".into()));
+        // Hard links are HardLink's business, and 0 is no file ID at all.
+        assert_eq!(see(&mut scan, &item(EntryType::File, 3, 2), "x"), None);
+        assert_eq!(see(&mut scan, &item(EntryType::File, 3, 2), "y"), None);
+        assert_eq!(see(&mut scan, &item(EntryType::Dir, 0, 1), "z"), None);
+        assert_eq!(see(&mut scan, &item(EntryType::Dir, 0, 1), "w"), None);
+        // The scanned folder and the folders above it, as the operating system reports them.
+        let again = |path: &Path| sys::lstat(path).unwrap();
+        assert_eq!(see(&mut scan, &again(&root), "loop"), Some(".".into()));
+        assert_eq!(see(&mut scan, &again(&t.path().join("share")), "up"), Some("..".into()));
+        assert_eq!(see(&mut scan, &again(t.path()), "d/up2"), Some("../..".into()));
+    }
+
+    /// A Mac on a Samba share with `fruit` defaults makes up file IDs from the path, so
+    /// `A/B` and `B/A` share one. On a network share 2 items inside the folder are 1 only
+    /// when their kind, size and times match too, as a link made on the server and its
+    /// target do. A folder above, or the folder itself, always counts.
+    #[test]
+    fn on_a_network_share_the_same_file_id_needs_the_same_times() {
+        let (policy, cancel) = (ScanPolicy::default(), CancelToken::new());
+        let mut scan = scanner(&policy, &cancel);
+        scan.network = true;
+        let at = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let dir = |index, secs| crate::EntryInfo {
+            modified: at(secs),
+            changed: at(secs),
+            created: at(secs),
+            ..item(EntryType::Dir, index, 1)
+        };
+        scan.note_id(&dir(100, 1), FirstSeen::Above(0));
+        assert_eq!(see(&mut scan, &dir(1, 10), "A/B"), None);
+        assert_eq!(see(&mut scan, &dir(1, 20), "B/A"), None, "made-up IDs of 2 folders");
+        assert_eq!(see(&mut scan, &dir(1, 10), "link"), Some("A/B".into()), "a link made on the server");
+        // Each time on its own, and the size and kind, tell items apart.
+        let file = |len, secs| crate::EntryInfo { len, ..dir(2, secs) };
+        let file = |len, secs| crate::EntryInfo { entry_type: EntryType::File, ..file(len, secs) };
+        assert_eq!(see(&mut scan, &file(5, 30), "a.txt"), None);
+        assert_eq!(see(&mut scan, &file(6, 30), "b.txt"), None);
+        assert_eq!(see(&mut scan, &crate::EntryInfo { created: at(31), ..file(5, 30) }, "c.txt"), None);
+        assert_eq!(see(&mut scan, &crate::EntryInfo { changed: at(31), ..file(5, 30) }, "d.txt"), None);
+        assert_eq!(see(&mut scan, &crate::EntryInfo { entry_type: EntryType::Dir, ..file(0, 30) }, "e"), None);
+        // A time either side doesn't know can't tell them apart.
+        assert_eq!(see(&mut scan, &crate::EntryInfo { created: None, ..file(5, 30) }, "f.txt"), Some("a.txt".into()));
+        // The scanned folder: always the same item, whatever its times.
+        assert_eq!(see(&mut scan, &dir(100, 99), "loop"), Some(".".into()));
+        // A local disk doesn't make IDs up: the same ID is the same item.
+        scan.network = false;
+        assert_eq!(see(&mut scan, &dir(1, 40), "C/D"), Some("A/B".into()));
+    }
+
+    /// Where the file system doesn't keep file IDs (Linux FAT and exFAT) the scan neither
+    /// compares nor records them, and leaves out change times the file system doesn't keep.
+    #[test]
+    fn file_ids_the_file_system_doesnt_keep_are_left_out() {
+        let (policy, cancel) = (ScanPolicy::default(), CancelToken::new());
+        let mut scan = scanner(&policy, &cancel);
+        let at = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5));
+        let info = crate::EntryInfo { modified: at, changed: at, created: at, ..item(EntryType::Dir, 1, 1) };
+        scan.persistent = Persistent { file_ids: false, change_times: false };
+        assert_eq!(see(&mut scan, &info, "a"), None);
+        assert_eq!(see(&mut scan, &info, "b"), None);
+        let entry = &scan.entries[0];
+        assert_eq!((entry.file_id, entry.changed, entry.modified, entry.created), (None, None, at, at));
+        // CIFS with noserverino keeps change times.
+        scan.persistent = Persistent { file_ids: false, change_times: true };
+        assert_eq!(see(&mut scan, &info, "c"), None);
+        assert_eq!((scan.entries[2].file_id, scan.entries[2].changed), (None, at));
+        scan.persistent = Persistent::ALL;
+        assert_eq!(see(&mut scan, &info, "d"), None);
+        assert_eq!(see(&mut scan, &info, "e"), Some("d".into()));
+        assert_eq!(scan.entries[3].file_id, Some((7, 1)));
+    }
+
+    #[test]
+    fn same_item_and_mount_messages_say_what_happened() {
+        let same =
+            |first: &str, second: &str| ScanIssue::SameItem { first: first.into(), second: second.into() }.to_string();
+        let text = same("docs", "link");
+        assert!(text.starts_with("'docs' and 'link' are the same item"), "{text}");
+        assert!(text.contains("file server"), "{text}");
+        assert!(same(".", "loop").starts_with("'loop' is the folder itself"));
+        assert!(same("../..", "up").starts_with("'up' is a folder that holds the selected folder"));
+        let unknown = ScanIssue::MountUnknown { rel: "bound".into() }.to_string();
+        assert!(unknown.contains("'bound'") && unknown.contains("mount ID"), "{unknown}");
+        assert!(ScanIssue::MountUnknown { rel: ".".into() }.to_string().contains("the folder or anything in it"));
+        let share = ScanIssue::NetworkShare.to_string();
+        assert!(share.contains("follow symlinks = no") && share.contains("keep the original"), "{share}");
+        assert_eq!(describe_warnings(&[ScanIssue::NetworkShare]), vec![share]);
+        for text in [same("a", "b"), same(".", "b"), same("..", "b"), unknown, ScanIssue::NetworkShare.to_string()] {
+            assert!(!text.contains(';') && !text.contains('\u{2014}') && !text.contains("  "), "{text}");
+        }
+        // A missing mount ID is the system's limit, not something in the folder.
+        let report = |blocking| ScanReport {
+            inventory: Inventory {
+                root: ".".into(),
+                entries: Vec::new(),
+                files: 0,
+                dirs: 0,
+                bytes: 0,
+                warnings: Vec::new(),
+            },
+            blocking,
+        };
+        let unknown = ScanIssue::MountUnknown { rel: ".".into() };
+        assert_eq!(report(vec![unknown.clone()]).into_inventory().unwrap_err().code, ErrorCode::UnsupportedFs);
+        let mixed = vec![unknown, ScanIssue::SameItem { first: "a".into(), second: "b".into() }];
+        assert_eq!(report(mixed).into_inventory().unwrap_err().code, ErrorCode::PathUnsafe);
     }
 
     #[test]

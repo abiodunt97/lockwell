@@ -45,7 +45,8 @@ export function warningsCut(shown: number, total: number): string | undefined {
 }
 
 export type RecoveryDecision = 'automatic' | 'rollForward';
-export type RecoveryOption = { decision: RecoveryDecision; label: string };
+/** `needsPassword`: this choice needs the password even where the other one doesn't ask for it. */
+export type RecoveryOption = { decision: RecoveryDecision; label: string; needsPassword?: boolean };
 export type RecoveryPlan = {
   /** What stopped where, and what recovery does (recovery runbook sections 4 to 6). */
   text: string;
@@ -57,11 +58,11 @@ export type RecoveryPlan = {
 };
 
 const recover: RecoveryOption = { decision: 'automatic', label: 'Recover' };
-const keepPackage: RecoveryOption = { decision: 'automatic', label: 'Keep the encrypted package' };
+const keepPackage: RecoveryOption = { decision: 'automatic', label: 'Keep the encrypted copy' };
 const continueDeletion: RecoveryOption = { decision: 'rollForward', label: 'Continue the deletion' };
 
 function plan(text: string, more: Partial<RecoveryPlan> = {}): RecoveryPlan {
-  return { text, passwordLabel: 'Vault password', twoPasswords: false, options: [recover], ...more };
+  return { text, passwordLabel: 'Password', twoPasswords: false, options: [recover], ...more };
 }
 
 export function recoveryPlan(kind: string, phase: string): RecoveryPlan {
@@ -93,17 +94,17 @@ export function recoveryPlan(kind: string, phase: string): RecoveryPlan {
       });
     }
     if (['published', 'complete'].includes(phase)) {
-      return plan('The restored item was published. Recovery finishes the restore and keeps the encrypted package.');
+      return plan('The restored item was published. Recovery finishes the restore and keeps the encrypted copy.');
     }
     if (phase === 'quarantining') {
-      return plan('The restored item was published and the encrypted package was about to be deleted. Keep the encrypted package to finish the restore without deleting it. Continue the deletion only after checking that nothing is missing from the restored item. If the package was already moved for deletion, only Continue the deletion works.', {
+      return plan('The restored item was published and its encrypted copy was about to be deleted. Keep the encrypted copy to finish the restore without deleting it. Continue the deletion only after checking that nothing is missing from the restored item.', {
         options: [keepPackage, continueDeletion],
       });
     }
     if (['deleting', 'deleted'].includes(phase)) {
-      return plan('The encrypted package was being deleted. Before it deletes the rest, recovery checks that the restored item still matches the copy verified during the restore.', {
-        warning: 'If the restored item is missing or incomplete, don’t continue. The “.deleting-<operation ID>” folder in .lockwell-data may be your only copy. Recover from it with Cryptomator, as the recovery runbook describes in section 3.',
-        options: [continueDeletion],
+      return plan('The encrypted copy was being deleted. Keep the encrypted copy puts it back when nothing of it was deleted yet. Continue the deletion first checks that the restored item still matches the copy checked during the restore. If the restored item changed since and part of the encrypted copy is gone, recovery deletes nothing more and says where the rest is.', {
+        warning: 'If the restored item is missing or incomplete, don’t continue the deletion. What’s left of the encrypted copy is in the “.deleting-<operation ID>” folder in .lockwell-data. Keep it until you’ve checked your files.',
+        options: [{ ...keepPackage, needsPassword: true }, continueDeletion],
       });
     }
   }
@@ -131,33 +132,38 @@ export function kindText(kind: Kind) {
     checking: `Checking protected ${noun}`,
     unlockFailed: `Couldn’t unlock ${noun}`,
     unlocked: `${title} unlocked`,
+    show: kind === 'file' ? 'Open file' : 'Show folder',
     preparing: `Preparing ${noun} protection`,
     scanning: kind === 'file' ? 'Checking the file…' : 'Scanning the folder…',
     prepareFailed: `Couldn’t prepare ${noun}`,
-    acknowledgement: `I’ve closed apps writing to this ${noun} and understand backups may still hold plaintext.`,
+    acknowledgement: `I’ve closed apps that are using this ${noun}, and I understand backups may still hold unencrypted copies.`,
     original: `Original ${noun}`,
     notProtected: `The ${noun} isn’t protected while the original still exists.`,
     keptAt: (path: string) => `The ${noun} isn’t protected while the original still exists at ${path}`,
     lock: `Lock ${noun}`,
     locking: `Locking ${noun}`,
     locked: `${title} locked`,
+    attention: `${title} needs attention`,
     unlockHint: `Open the Lockwell document to unlock this ${noun}.`,
     alreadyLocked: `${title} already locked`,
     nothingToLock: `This ${noun} isn’t unlocked on this computer, so there was nothing to lock.`,
     lockFailed: `Couldn’t lock ${noun}`,
     pendingFirst: `An interrupted operation on this ${noun} needs recovery first.`,
-    usedElsewhere: `Another Lockwell operation or device is using this ${noun}, so it can’t be locked from here.`,
+    usedElsewhere: `This ${noun} is in use on another device, or by another Lockwell task, so it can’t be locked from here.`,
     restoredName: `Restored ${noun} name (optional)`,
-    plaintext: `I understand this creates a plaintext ${noun}.`,
+    plaintext: `I understand the restored ${noun} won’t be encrypted.`,
     restore: `Restore ${noun}`,
     restored: `${title} restored`,
-    packageRemoved: `Encrypted package removed after verifying the restored ${noun}.`,
+    packageRemoved: `The encrypted copy was deleted after the restored ${noun} was checked.`,
     restoreFailed: `Couldn’t restore ${noun}`,
   };
 }
 
-/** The controller's reply to `lock`. `failedWrites` is left out when it's 0. */
-export type LockedReply = { locked: { sessionId: string; failedWrites?: number } };
+/**
+ * The controller's reply to `lock`. `failedWrites` is left out when it's 0. `claimTakenOver`:
+ * another device had cleared or taken over the item's claim before this lock.
+ */
+export type LockedReply = { locked: { sessionId: string; failedWrites?: number; claimTakenOver?: boolean } };
 
 /**
  * A `lockAll` result. `failedWrites` is left out when no locked item lost changes, and
@@ -169,6 +175,7 @@ export type LockAllReply = {
     stillUnlocked: Array<{ displayName: string; code: string; message: string }>;
     failedWrites?: Array<{ sessionId: string; displayName: string; failedWrites: number }>;
     ended?: Array<{ sessionId: string; displayName: string; code: string; message: string }>;
+    claimTakenOver?: Array<{ sessionId: string; displayName: string }>;
   };
 };
 
@@ -184,6 +191,71 @@ export function noticeFor(notices: LockNotice[], launcher: string): LockNotice |
 }
 
 /**
+ * The `dismissLockNotice` request for a notice the user saw. Its time names it: a later lock
+ * of the item adds to the notice and gives it a later time, so the controller keeps that one.
+ */
+export function dismissal(notice: LockNotice): { packageId: string; atUnix: number } {
+  return { packageId: notice.packageId, atUnix: notice.atUnix };
+}
+
+/**
+ * Whether a dialog that's asked for again may run afresh. Only a page that can go out of
+ * date (`stale`: "already locked", a lock notice, the countdown before an automatic lock, an
+ * error) does, never one that reports what an action did: that may be the only copy of a
+ * warning, such as changes that didn't reach storage. And only when it's idle, with no field
+ * the user may be typing in (`fields`), no operation running (`busy`) and nothing it's
+ * waiting for (`pending` requests and message boxes).
+ */
+export function mayRunAgain(page: { stale: boolean; busy: boolean; pending: number; fields: number }): boolean {
+  return page.stale && !page.busy && page.pending === 0 && page.fields === 0;
+}
+
+/** The shortest new password, in characters after Unicode NFC normalisation, as the controller counts. */
+export const NEW_PASSWORD_MIN_CHARS = 12;
+
+/** The rule shown under every new password field. */
+export const NEW_PASSWORD_RULE = `At least ${NEW_PASSWORD_MIN_CHARS} characters. A few unrelated words make a strong one.`;
+
+/**
+ * What's wrong with a new password and its confirmation, checked in the page before anything
+ * is sent, so a mistake never costs the form. The controller checks the same rules again.
+ */
+export function newPasswordProblem(password: string, confirmation: string): string | undefined {
+  const length = Array.from(password.normalize('NFC')).length;
+  if (!length) return 'Enter a password.';
+  if (length < NEW_PASSWORD_MIN_CHARS) return `Use at least ${NEW_PASSWORD_MIN_CHARS} characters. This password has ${length}.`;
+  if (password !== confirmation) return 'The passwords don’t match. Type them again.';
+  return undefined;
+}
+
+/** What the item list says about an item that isn't unlocked on this computer. */
+export type ItemFacts = { claim?: { state: string; purpose?: string }; pendingOperation?: object };
+
+export function itemState(facts: ItemFacts): { text: string; attention: boolean } {
+  if (facts.pendingOperation) return { text: 'Needs recovery', attention: true };
+  const claim = facts.claim;
+  if (claim && claim.state !== 'free') {
+    if (claim.state === 'held' && claim.purpose === 'session') return { text: 'Unlocked on another device', attention: false };
+    if (claim.state === 'held') return { text: 'In use by another Lockwell task', attention: false };
+    return { text: 'In use, or left over from an interruption', attention: true };
+  }
+  return { text: 'Locked', attention: false };
+}
+
+/** The idle timeout as the settings page shows it, in minutes. */
+export function timeoutMinutes(seconds: number): number {
+  return Math.round(seconds / 60);
+}
+
+/**
+ * The idle timeout to save. Minutes the user didn't change keep the stored seconds, so a
+ * timeout set in seconds from the CLI (90, say) isn't rounded by saving another setting.
+ */
+export function timeoutSeconds(minutes: number, shownMinutes: number, storedSeconds: number): number {
+  return minutes === shownMinutes ? storedSeconds : Math.round(minutes * 60);
+}
+
+/**
  * The warning after a lock whose last changes to `files` files didn't reach storage, or
  * undefined when nothing was lost. It says how many files, never which: names from inside a
  * vault never reach the app.
@@ -191,6 +263,14 @@ export function noticeFor(notices: LockNotice[], launcher: string): LockNotice |
 export function lostChangesWarning(displayName: string, files: number | undefined): string | undefined {
   if (!files) return undefined;
   return `${displayName} is locked, but the last changes to ${counted(files, 'file')} didn’t reach storage. Saving them failed, for example because the disk was full or the share went away, and the apps that saved them may not have said so. Open the item and check the files you changed last.`;
+}
+
+/**
+ * The warning after a lock that found another device had taken the item over. Changes saved
+ * here since then may conflict with that device's.
+ */
+export function takenOverWarning(displayName: string): string {
+  return `${displayName} is locked, but another device had taken it over before. Changes saved here after that may conflict with the other device’s changes. Check the files you changed last.`;
 }
 
 /** Always shown under the keep-original setting (ADR-010). */

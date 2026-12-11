@@ -119,10 +119,18 @@ impl Mounter {
     /// Mount a new, empty file system at the existing empty folder `at`.
     #[cfg(target_os = "macos")]
     pub fn new_fs(&self, at: &Path) -> Mounted {
+        self.new_volume(at, "APFS", "2m")
+    }
+
+    /// macOS: mount a new, empty disk image with the file system `fs` (as `hdiutil create
+    /// -fs` names it: `APFS`, `MS-DOS`, `ExFAT`) of `size` (`2m`) at the existing empty
+    /// folder `at`.
+    #[cfg(target_os = "macos")]
+    pub fn new_volume(&self, at: &Path, fs: &str, size: &str) -> Mounted {
         let image_dir = tempfile::tempdir().expect("a folder for the disk image");
         let image = image_dir.path().join("lockwell-test.dmg");
         let created = Command::new("/usr/bin/hdiutil")
-            .args(["create", "-quiet", "-size", "2m", "-fs", "APFS", "-volname", "LockwellTest"])
+            .args(["create", "-quiet", "-size", size, "-fs", fs, "-volname", "LWTEST"])
             .arg(&image)
             .output()
             .expect("run hdiutil create");

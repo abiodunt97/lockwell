@@ -90,6 +90,106 @@ class TreeOpsListTest {
         }
     }
 
+    /**
+     * A name remove protection can't restore names its entry in the error ({@code path}, never in
+     * the message), so the user knows what to rename: a name that isn't portable, the second of 2
+     * names that differ only in letter case or full case folding, and a link.
+     */
+    @Test
+    void exportNamesTheEntryItRefuses() throws Exception {
+        Map<String, String> cases = new java.util.LinkedHashMap<>();
+        cases.put("Meeting 12:08.txt", "Meeting 12:08.txt");
+        cases.put("dir/aux.c", "dir/aux.c");
+        cases.put("dir/sub/trailing.", "dir/sub/trailing.");
+        cases.put("twins/Report.txt|twins/report.txt", "twins/report.txt");
+        cases.put("fold/STRASSE|fold/Straße", "fold/Straße");
+        int n = 0;
+        for (Map.Entry<String, String> c : cases.entrySet()) {
+            Path vault = tmp.resolve("vault" + n);
+            VaultOps vaults = new VaultOps(new MasterkeyFiles(new SecureRandom()));
+            vaults.initialize(vault, PASSWORD.clone());
+            try (CryptoFileSystem fs = vaults.authenticate(vault, PASSWORD.clone()).fs()) {
+                for (String rel : c.getKey().split("\\|")) {
+                    Path file = fs.getPath("/" + rel);
+                    Files.createDirectories(file.getParent());
+                    Files.writeString(file, "made by another client");
+                }
+                OpContext ctx = new OpContext(9, new AtomicBoolean(), new Protocol(new ByteArrayOutputStream()));
+                Path dest = tmp.resolve("restored" + n++);
+                Files.createDirectory(dest);
+                WorkerException e = assertThrows(WorkerException.class,
+                        () -> new TreeOps(ctx).copyTree(fs.getPath("/"), dest, TreeOps.Direction.EXPORT, vault, dest));
+                assertEquals(ErrorCode.PATH_UNSAFE, e.code(), c.getKey());
+                assertEquals(c.getValue(), e.path(), c.getKey());
+                String last = c.getValue().substring(c.getValue().lastIndexOf('/') + 1);
+                assertTrue(!e.getMessage().contains(last), "the message never names it: " + e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void anExportedLinkIsNamedToo() throws Exception {
+        VaultOps.Opened opened = newVault();
+        try (CryptoFileSystem fs = opened.fs()) {
+            Files.createDirectory(fs.getPath("/dir"));
+            Files.createSymbolicLink(fs.getPath("/dir/link"), fs.getPath("/elsewhere"));
+            OpContext ctx = new OpContext(10, new AtomicBoolean(), new Protocol(new ByteArrayOutputStream()));
+            Path dest = Files.createDirectory(tmp.resolve("restored"));
+            WorkerException e = assertThrows(WorkerException.class,
+                    () -> new TreeOps(ctx).copyTree(fs.getPath("/"), dest, TreeOps.Direction.EXPORT, tmp, dest));
+            assertEquals(ErrorCode.PATH_UNSAFE, e.code());
+            assertEquals("dir/link", e.path());
+        }
+    }
+
+    /**
+     * Any error about 1 entry names it, not only a name that can't be restored: an encrypted file
+     * that can't be read (a program made it with mode {@code 0000} before the mount kept
+     * permissions usable) stops remove protection with {@code PERMISSION_DENIED}, and the user
+     * needs to know which file.
+     */
+    @Test
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    void anExportThatCantReadAFileNamesIt() throws Exception {
+        VaultOps.Opened opened = newVault();
+        try (CryptoFileSystem fs = opened.fs()) {
+            Files.createDirectories(fs.getPath("/dir/sub"));
+            Files.writeString(fs.getPath("/dir/sub/a.txt"), "readable");
+            Files.writeString(fs.getPath("/dir/sub/locked.txt"), "made with mode 0000");
+            Path ciphertext = fs.getCiphertextPath(fs.getPath("/dir/sub/locked.txt"));
+            Files.setPosixFilePermissions(ciphertext, java.util.Set.of());
+            try {
+                org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(ciphertext), "root reads every file");
+                OpContext ctx = new OpContext(11, new AtomicBoolean(), new Protocol(new ByteArrayOutputStream()));
+                Path dest = Files.createDirectory(tmp.resolve("restored"));
+                WorkerException e = assertThrows(WorkerException.class,
+                        () -> new TreeOps(ctx).copyTree(fs.getPath("/"), dest, TreeOps.Direction.EXPORT, tmp, dest));
+                assertEquals(ErrorCode.PERMISSION_DENIED, e.code());
+                assertEquals("dir/sub/locked.txt", e.path());
+                assertTrue(!e.getMessage().contains("locked"), "the message never names it: " + e.getMessage());
+            } finally {
+                Files.setPosixFilePermissions(ciphertext, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            }
+        }
+    }
+
+    /** The error line carries {@code path} only when there is one (protocol section 2). */
+    @Test
+    void anErrorLineNamesItsEntryApartFromTheMessage() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Protocol protocol = new Protocol(out);
+        protocol.error(4, ErrorCode.PATH_UNSAFE, "a name contains a character that isn't allowed on every platform", "a/b:c.txt");
+        protocol.error(5, ErrorCode.ITEM_BUSY, "handle is mounted");
+        List<Map<String, Object>> lines = lines(out);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> named = (Map<String, Object>) lines.get(0).get("error");
+        assertEquals(Map.of("code", "PATH_UNSAFE", "message", "a name contains a character that isn't allowed on every platform",
+                "path", "a/b:c.txt"), named);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> plain = (Map<String, Object>) lines.get(1).get("error");
+        assertEquals(Map.of("code", "ITEM_BUSY", "message", "handle is mounted"), plain);
+    }
+
     @Test
     void delAndC1CharactersAreReported() throws Exception {
         VaultOps.Opened opened = newVault();

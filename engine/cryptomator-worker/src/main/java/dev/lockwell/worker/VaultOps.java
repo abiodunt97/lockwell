@@ -23,6 +23,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -251,9 +253,35 @@ final class VaultOps {
         return new WorkerException(ErrorCode.WRITE_OUTCOME_UNKNOWN, "key file replace failed with an unknown outcome");
     }
 
+    /**
+     * Finishes a change whose commit happened, as its own key files show: a staged file that
+     * differs from the live one, or a backup equal to it, means the live key file was never
+     * replaced, so the answer is {@link ErrorCode#RECOVERY_REQUIRED} and nothing changes. Which
+     * password opens the live file never decides that: the 2 passwords may have been entered
+     * the other way round.
+     *
+     * <p>With no live key file, only a staged file without a backup can take its place (the
+     * replace consumed nothing else): a copy of it is written to the live name first. A backup
+     * means the replace never finished, so the change is aborted instead ({@link #rewrapAbort}).
+     */
     boolean rewrapFinish(Path vaultDir, String operationId, char[] newPassword, char[] oldPassword) throws WorkerException {
         requireVaultDirectory(vaultDir);
-        byte[] live = readKeyFile(vaultDir);
+        Optional<byte[]> stagedBytes = readOptional(stagedFile(vaultDir, operationId), "staged key file");
+        Optional<byte[]> backupBytes = readOptional(backupFile(vaultDir, operationId), "key file backup");
+        Optional<byte[]> liveBytes = readOptional(vaultDir.resolve(MasterkeyFiles.FILE_NAME), "key file");
+        if (liveBytes.isEmpty()) {
+            if (stagedBytes.isEmpty() || backupBytes.isPresent()) {
+                throw new WorkerException(ErrorCode.RECOVERY_REQUIRED,
+                        "the live key file is missing and the password change wasn't committed");
+            }
+            liveBytes = Optional.of(restoreLiveKeyFile(vaultDir, stagedBytes.get()));
+        }
+        byte[] live = liveBytes.get();
+        if ((stagedBytes.isPresent() && !MasterkeyFiles.sameBytes(stagedBytes.get(), live))
+                || (backupBytes.isPresent() && MasterkeyFiles.sameBytes(backupBytes.get(), live))) {
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED,
+                    "the password change wasn't committed: its key files show the live key file was never replaced");
+        }
         if (!keys.accepts(live, newPassword)) {
             throw new WorkerException(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID, "live key file doesn't accept the new password");
         }
@@ -323,6 +351,12 @@ final class VaultOps {
      * <p>A backup is only deleted when it has exactly the live file's bytes, so nothing is lost.
      * Leaving it would keep a second copy of the key that opens with the same password for as
      * long as the vault exists, also after a later password change.
+     *
+     * <p>A replace that isn't crash-safe (FAT, exFAT, some SMB servers) can leave no live key
+     * file. The backup is the live file as it was before the change, so a copy of it is written
+     * to the live name first, and the abort goes on from there. Without a backup the staged
+     * file may be the only key file left: nothing is deleted. A staged file with the live
+     * file's bytes is the committed one, left behind by such a replace: also refused.
      */
     void rewrapAbort(Path vaultDir, String operationId) throws WorkerException {
         requireVaultDirectory(vaultDir);
@@ -330,13 +364,23 @@ final class VaultOps {
         Path backupPath = backupFile(vaultDir, operationId);
         Optional<byte[]> stagedBytes = readOptional(staged, "staged key file");
         Optional<byte[]> backup = readOptional(backupPath, "key file backup");
-        if (backup.isPresent()) {
-            byte[] live = readKeyFile(vaultDir);
-            if (!MasterkeyFiles.sameBytes(live, backup.get())) {
-                throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, stagedBytes.isPresent()
-                        ? "live key file differs from the backup, staged file kept"
-                        : "the password change was already committed");
+        Optional<byte[]> liveBytes = readOptional(vaultDir.resolve(MasterkeyFiles.FILE_NAME), "key file");
+        if (liveBytes.isEmpty()) {
+            if (backup.isEmpty()) {
+                throw new WorkerException(ErrorCode.RECOVERY_REQUIRED,
+                        "the live key file is missing and there's no backup to put back, so the staged key file was kept");
             }
+            liveBytes = Optional.of(restoreLiveKeyFile(vaultDir, backup.get()));
+        }
+        byte[] live = liveBytes.get();
+        if (backup.isPresent() && !MasterkeyFiles.sameBytes(live, backup.get())) {
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, stagedBytes.isPresent()
+                    ? "live key file differs from the backup, staged file kept"
+                    : "the password change was already committed");
+        }
+        if (stagedBytes.isPresent() && MasterkeyFiles.sameBytes(live, stagedBytes.get())) {
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED,
+                    "the staged key file is already the live one: the password change was committed");
         }
         deleteIfExists(staged, vaultDir, "deleting the staged key file");
         deleteIfExists(backupPath, vaultDir, "deleting the key file backup");
@@ -345,6 +389,55 @@ final class VaultOps {
         deleteIfExists(backupPath.resolveSibling(backupPath.getFileName() + Fs.TEMP_SUFFIX), vaultDir,
                 "deleting a temporary key file");
         Fs.forceDirectoryBestEffort(vaultDir);
+    }
+
+    /**
+     * Which key files of a password change exist, and how each compares with the live key
+     * file byte for byte: {@code missing}, {@code sameAsLive} or {@code differs} ({@code differs}
+     * too when there's no live file). Recovery decides from this whether the commit happened.
+     * Reads only, needs no password, and unwraps no key.
+     */
+    Map<String, Object> rewrapStatus(Path vaultDir, String operationId) throws WorkerException {
+        requireVaultDirectory(vaultDir);
+        Optional<byte[]> live = readOptional(vaultDir.resolve(MasterkeyFiles.FILE_NAME), "key file");
+        Optional<byte[]> staged = readOptional(stagedFile(vaultDir, operationId), "staged key file");
+        Optional<byte[]> backup = readOptional(backupFile(vaultDir, operationId), "key file backup");
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("live", live.isPresent());
+        result.put("staged", keyFileState(staged, live));
+        result.put("backup", keyFileState(backup, live));
+        return result;
+    }
+
+    private static String keyFileState(Optional<byte[]> file, Optional<byte[]> live) {
+        if (file.isEmpty()) {
+            return "missing";
+        }
+        return live.isPresent() && MasterkeyFiles.sameBytes(file.get(), live.get()) ? "sameAsLive" : "differs";
+    }
+
+    /**
+     * Writes a copy of {@code bytes} (a staged or backup key file of this change) as the live key
+     * file, which is missing, and reads it back. Written as every key file is: temporary file,
+     * forced, renamed without replacing anything. The source file stays until the change is
+     * finished or aborted, so there's never a moment with no key file.
+     */
+    private static byte[] restoreLiveKeyFile(Path vaultDir, byte[] bytes) throws WorkerException {
+        MasterkeyFiles.check(bytes);
+        Path live = vaultDir.resolve(MasterkeyFiles.FILE_NAME);
+        try {
+            Fs.writeNewAtomic(live, bytes);
+        } catch (FileAlreadyExistsException e) {
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, "a live key file appeared while it was being put back");
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.WRITE, vaultDir, "putting the live key file back");
+        }
+        Fs.forceDirectoryBestEffort(vaultDir);
+        byte[] back = readRequired(live, "key file");
+        if (!MasterkeyFiles.sameBytes(back, bytes)) {
+            throw new WorkerException(ErrorCode.VERIFICATION_FAILED, "the key file put back doesn't read back the same");
+        }
+        return back;
     }
 
     // ---------------------------------------------------------------- helpers

@@ -1,16 +1,19 @@
 package dev.lockwell.worker;
 
+import org.cryptomator.frontend.fuse.FileNameTranscoder;
 import org.cryptomator.frontend.fuse.FuseNioAdapter;
 import org.cryptomator.jfuse.api.DirFiller;
 import org.cryptomator.jfuse.api.FileInfo;
 import org.cryptomator.jfuse.api.Stat;
 
+import java.nio.file.Path;
 import java.util.Set;
 
 /**
  * fuse-nio-adapter's file system for a macFUSE mount through FSKit (macOS 15.4 and later), with
- * the 2 things FSKit needs that the kernel extension doesn't, on top of the {@code flush} of
- * {@link LockwellFuseAdapter}. Measured with macFUSE 5.5 on macOS 26 and the libfuse debug log:
+ * the 2 things FSKit needs that the kernel extension doesn't, on top of what
+ * {@link LockwellFuseAdapter} adds. Measured with macFUSE 5.5 on macOS 26 and the libfuse debug
+ * log:
  *
  * <ul>
  * <li>Right after it creates a file or folder, FSKit sets the new item's owner. fuse-nio-adapter
@@ -21,21 +24,26 @@ import java.util.Set;
  * <li>FSKit ignores {@code noappledouble}. A vault keeps no extended attributes, so macOS falls
  * back to AppleDouble files ({@code ._name}) for them, which would land in the vault and come
  * out as stray files on restore. Here those names and {@code .DS_Store} can't be seen or created,
- * which is what {@code noappledouble} does with the kernel extension.</li>
+ * which is what {@code noappledouble} does with the kernel extension. Such files that were
+ * protected with the folder stay in the vault, hidden, so a folder that holds only them looks
+ * empty but can't be deleted ({@code ENOTEMPTY}, see {@link LockwellFuseAdapter#rmdir}).</li>
  * </ul>
+ *
+ * <p>{@code rename} gets no flags from jfuse 0.8.1's macOS binding, and that's not where they're
+ * lost: FSKit hands {@code renamex_np} with {@code RENAME_SWAP} to macFUSE as a plain rename over
+ * the target, also when a {@code renamex} callback is registered, and although the volume
+ * reports no swap support (measured with macFUSE 5.5 on macOS 26). So a swap can't be told from
+ * a plain rename here, and replaces the target. {@code RENAME_EXCL} onto an existing item is
+ * refused by the kernel before it gets here.
  */
 final class FskitAdapter extends LockwellFuseAdapter {
 
-    private final boolean readOnly;
-
-    FskitAdapter(FuseNioAdapter inner) {
-        this(inner, false);
-    }
-
-    /** With {@code readOnly}, {@code chown} is refused like every other change. */
-    FskitAdapter(FuseNioAdapter inner, boolean readOnly) {
-        super(inner);
-        this.readOnly = readOnly;
+    /**
+     * Wraps {@code inner}, which serves {@code root} with {@code names}. With {@code readOnly},
+     * {@code chown} is refused like every other change.
+     */
+    FskitAdapter(FuseNioAdapter inner, Path root, FileNameTranscoder names, boolean readOnly) {
+        super(inner, root, names, readOnly);
     }
 
     /** True for an AppleDouble file ({@code ._name}) or {@code .DS_Store}, judged by the last name of {@code path}. */
@@ -63,6 +71,11 @@ final class FskitAdapter extends LockwellFuseAdapter {
     }
 
     @Override
+    public int chmod(String path, int mode, FileInfo fi) {
+        return isAppleDouble(path) ? -errno().enoent() : super.chmod(path, mode, fi);
+    }
+
+    @Override
     public int getattr(String path, Stat stat, FileInfo fi) {
         return isAppleDouble(path) ? -errno().enoent() : inner.getattr(path, stat, fi);
     }
@@ -75,26 +88,31 @@ final class FskitAdapter extends LockwellFuseAdapter {
 
     @Override
     public int create(String path, int mode, FileInfo fi) {
-        return isAppleDouble(path) ? -errno().eacces() : inner.create(path, mode, fi);
+        return isAppleDouble(path) ? -errno().eacces() : super.create(path, mode, fi);
     }
 
     @Override
     public int mknod(String path, short mode, int rdev) {
-        return isAppleDouble(path) ? -errno().eacces() : inner.mknod(path, mode, rdev);
+        return isAppleDouble(path) ? -errno().eacces() : super.mknod(path, mode, rdev);
     }
 
     @Override
     public int mkdir(String path, int mode) {
-        return isAppleDouble(path) ? -errno().eacces() : inner.mkdir(path, mode);
+        return isAppleDouble(path) ? -errno().eacces() : super.mkdir(path, mode);
     }
 
     @Override
     public int symlink(String targetPath, String linkPath) {
-        return isAppleDouble(linkPath) ? -errno().eacces() : inner.symlink(targetPath, linkPath);
+        return isAppleDouble(linkPath) ? -errno().eacces() : super.symlink(targetPath, linkPath);
+    }
+
+    @Override
+    public int rmdir(String path) {
+        return isAppleDouble(path) ? -errno().enoent() : super.rmdir(path);
     }
 
     @Override
     public int rename(String oldPath, String newPath, int flags) {
-        return isAppleDouble(oldPath) || isAppleDouble(newPath) ? -errno().eacces() : inner.rename(oldPath, newPath, flags);
+        return isAppleDouble(oldPath) || isAppleDouble(newPath) ? -errno().eacces() : renameChecked(oldPath, newPath, flags);
     }
 }

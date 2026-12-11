@@ -25,7 +25,7 @@ import java.util.regex.Pattern;
  * A FUSE mount that the worker builds itself, so it serves fuse-nio-adapter's file system with
  * Lockwell's additions ({@link LockwellFuseAdapter}): macFUSE ({@link MacFuseMount})
  * and Linux ({@link LinuxFuseMount}). It does what fuse-nio-adapter 7.1.0's own mounted volumes
- * do, with 2 differences that keep {@code unmount} honest (protocol section 4.11):
+ * do, with 3 differences that keep {@code unmount} honest (protocol section 4.11):
  *
  * <ul>
  * <li>An unmount command that says nothing is mounted there ends the mount with
@@ -36,6 +36,8 @@ import java.util.regex.Pattern;
  * 0.8.1 releases its resources even then, so a second try would look clean. The mount is gone,
  * but a request may still have been running: {@link #writeStateUnknown()} is true, and
  * {@link MountOps} answers {@code uncertain}.</li>
+ * <li>What was open when the FUSE session ended is kept ({@link #openWhenDestroyed()}): a forced
+ * eject ends it with files open, and they're closed for the program afterwards.</li>
  * </ul>
  */
 abstract class LockwellFuseMount implements Mount {
@@ -81,6 +83,14 @@ abstract class LockwellFuseMount implements Mount {
     /** True when the unmount found that the volume had already gone away without Lockwell. */
     boolean vanished() {
         return vanished;
+    }
+
+    /**
+     * How many files and folders were open through the mount when its FUSE session ended, or 0
+     * if it hasn't ended or that isn't known ({@link LockwellFuseAdapter#openWhenDestroyed()}).
+     */
+    int openWhenDestroyed() {
+        return adapter instanceof LockwellFuseAdapter own ? Math.max(0, own.openWhenDestroyed()) : 0;
     }
 
     /**

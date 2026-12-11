@@ -28,6 +28,6 @@ reason = "Published 2026-12-02, old enough on 2026-12-16. It fixes soundness bug
 
 [[allow]]
 ecosystem = "cargo"
-name = "cookie"
-version = "0.18.3"
-reason = "Published 2026-11-23, old enough on 2026-12-07. It fixes RUSTSEC-2026-0594 (private cookie nonces can repeat after fork), which affects every older 0.18 release."
+name = "serde_json"
+version = "1.0.157"
+reason = "Published 2026-12-07, old enough on 2026-12-21. It fixes RUSTSEC-2026-0649 (RawValue from a Map skips validation), RUSTSEC-2026-0650 (untrusted input can overflow the stack past the nesting limit) and RUSTSEC-2026-0659 (bool map keys can give a non-UTF-8 error message), which affect every older release. Lockwell parses JSON read from shared folders, so 0650 is reachable."

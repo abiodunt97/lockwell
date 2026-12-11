@@ -17,6 +17,7 @@ type TestState = {
   touchIdHeader?: string;
   fuseInstalls: number;
   settingsOpened: number;
+  loads: number;
 };
 
 async function start(page: Page, scenario: string) {
@@ -50,9 +51,15 @@ async function start(page: Page, scenario: string) {
     // The keep-original setting: on, off, or a getSettings that fails.
     let keepOriginal: boolean | undefined = scenario.includes('keep') ? true : scenario === 'protect' || scenario === 'protect-many' ? undefined : false;
     const win = window as unknown as Record<string, unknown>;
+    // How many times the page loaded in this tab: a dialog asked for again reloads itself.
+    const loads = Number(sessionStorage.getItem('loads') ?? '0') + 1;
+    sessionStorage.setItem('loads', String(loads));
+    // The kept lock notices. 'lock-warning-newer': a later lock adds to the notice while it's shown.
+    const notice = (message: string, atUnix: number) => ({ packageId: 'one', launcher: path, displayName: name, message, atUnix });
+    let notices = scenario.startsWith('lock-warning') && scenario !== 'lock-warning-none' ? [notice(`${name} was locked, but the last changes to 2 files couldn't be saved.`, 1)] : [];
     win.enableFuse = () => { fuse.enabled = true; };
     win.testState = () => ({
-      closed, passwordSent, settingsSaved, opened, verbs, decisions, lockedMessages, savedSettings, protectArgs, restoreArgs, touchIdUnlocks, touchIdHeader, fuseInstalls, settingsOpened,
+      closed, passwordSent, settingsSaved, opened, verbs, decisions, lockedMessages, savedSettings, protectArgs, restoreArgs, touchIdUnlocks, touchIdHeader, fuseInstalls, settingsOpened, loads,
       bytesRequests: bodies.length,
       wiped: bodies.every(body => body.every(byte => byte === 0)),
     });
@@ -63,8 +70,8 @@ async function start(page: Page, scenario: string) {
       transformCallback(callback: (payload: unknown) => void) { callbacks.set(++next, callback); return next; },
       unregisterCallback(id: number) { callbacks.delete(id); },
       invoke(command: string, args: unknown, options?: { headers?: Record<string, string> }) {
-        // 'touch-url': a lockwell:// URL asked for the window.
-        if (command === 'boot') return Promise.resolve(scenario === 'touch-url' ? { action, path, fromUrl: true } : { action, path });
+        // 'touch-url' and 'url-unlocked': a lockwell:// URL asked for the window.
+        if (command === 'boot') return Promise.resolve(['touch-url', 'url-unlocked'].includes(scenario) ? { action, path, fromUrl: true } : { action, path });
         if (command === 'close_dialog') { closed = true; return Promise.resolve(); }
         if (command === 'open_dialog') { opened = args; return Promise.resolve(); }
         if (command === 'choose_file') return Promise.resolve('C:\\Fixtures\\Passport.pdf');
@@ -115,6 +122,8 @@ async function start(page: Page, scenario: string) {
             return Promise.reject({ code: 'AUTH_FAILED_OR_KEY_METADATA_INVALID', message: 'The password or key metadata is invalid.' });
           }
           if (scenario === 'unlock-sync') return reply({ needsPassword: { item: { displayName: name, launcher, kind, hasReminder: true, sync: { service: 'OneDrive', policy: 'ask', readOnly: true } } } });
+          // Opening an item that's unlocked already shows it again and resets its idle time.
+          if (scenario === 'url-unlocked') return reply({ alreadyUnlocked: { session: { sessionId: 'session-1', displayName: name, launcher, packageId: 'one', kind, mountPoint: '/Volumes/x' } } });
           return reply({ needsPassword: { item: { displayName: name, launcher, kind, packageId: 'one' } } });
         }
         if (verb === 'getSettings') {
@@ -131,6 +140,8 @@ async function start(page: Page, scenario: string) {
         }
         if (verb === 'removeProtection') {
           restoreArgs = { path: body.path, deletePackage: body.deletePackage, acknowledgedPlaintext: body.acknowledgedPlaintext };
+          // 'restore-unsafe': a name in the item that can't be restored, named by the engine.
+          if (scenario === 'restore-unsafe') return Promise.reject({ code: 'PATH_UNSAFE', message: 'engine: a name contains a character that isn’t allowed on every platform', userAction: 'Remove or rename them and try again.', entry: 'Minutes/Meeting 12:08.txt' });
           return reply({ protectionRemoved: { restored: 'C:\\Fixtures\\Passport.pdf', extraFiles: 'C:\\Fixtures\\Passport.pdf.lockwell-extra-files', package: { retained: { launcher } } } });
         }
         if (verb === 'preflightProtect') {
@@ -141,23 +152,32 @@ async function start(page: Page, scenario: string) {
         if (verb === 'protectFolder') {
           protectArgs = { path: body.path, keepOriginal: body.keepOriginal, acknowledgedQuiescence: body.acknowledgedQuiescence };
           callback?.({ index: 0, message: { operationStarted: { operationId: 'one', kind: 'protect' } } });
-          win.commitFixture = () => callback?.({ index: 1, message: { progress: { operationId: 'one', progress: { phase: 'finalising', filesDone: 2, filesTotal: 8, bytesDone: 1000, bytesTotal: 2048 } } } });
+          // 'protect-refused': the controller turns the request down before it starts work.
+          if (scenario === 'protect-refused') return Promise.reject({ code: 'INVALID_SELECTION', message: 'The reminder can’t contain the password.' });
+          // As the controller does once it has checked the request.
+          callback?.({ index: 1, message: { progress: { operationId: 'one', progress: { phase: 'enumerating', filesDone: 0, filesTotal: 0, bytesDone: 0, bytesTotal: 0 } } } });
+          win.commitFixture = () => callback?.({ index: 2, message: { progress: { operationId: 'one', progress: { phase: 'finalising', filesDone: 2, filesTotal: 8, bytesDone: 1000, bytesTotal: 2048 } } } });
           const original = body.keepOriginal ? { retained: { path: 'C:\\Fixtures\\Retained' } } : { deleted: {} };
           return new Promise(resolve => { win.finishFixture = () => resolve({ protected: { launcher, original } }); });
         }
         if (verb === 'inspectItem') {
-          if (['lock', 'lock-fails', 'lock-lost', 'lock-file', 'auto-lock', 'auto-lock-due'].includes(scenario)) return reply({ item: { displayName: name, launcher, kind, unlockedSession: 'session-1', claim: { state: 'held' } } });
+          // 'lock-again': the item was unlocked after the first page said it's already locked.
+          const unlocked = ['lock', 'lock-fails', 'lock-lost', 'lock-taken', 'lock-file', 'auto-lock', 'auto-lock-due', 'url-unlocked'].includes(scenario) || (scenario === 'lock-again' && loads > 1);
+          if (unlocked) return reply({ item: { displayName: name, launcher, kind, packageId: 'one', unlockedSession: 'session-1', claim: { state: 'held' } } });
           if (scenario === 'lock-busy') return reply({ item: { displayName: name, launcher, kind, claim: { state: 'held', description: 'claimed for maintenance by a device without a label' } } });
+          // The main window checks each item that isn't unlocked here: the file is open on another device.
+          if (scenario === 'manage' && String(body.path).endsWith('.lwfile')) return reply({ item: { displayName: 'Passport.pdf', launcher: body.path, kind: 'file', packageId: 'two', claim: { state: 'held', purpose: 'session', description: 'unlocked by Laptop' } } });
           return reply({ item: { displayName: name, launcher, kind, claim: { state: 'free' } } });
         }
         if (verb === 'lock') {
           if (scenario === 'lock-fails') return Promise.reject({ code: 'OPEN_HANDLES', message: 'Close files to lock.' });
           if (scenario === 'lock-lost') return reply({ locked: { sessionId: body.sessionId, failedWrites: 2 } });
+          if (scenario === 'lock-taken') return reply({ locked: { sessionId: body.sessionId, claimTakenOver: true } });
           return reply({ locked: { sessionId: body.sessionId } });
         }
         if (verb === 'listPendingOperations') return reply({ pendingOperations: { operations: [
-          { operationId: 'one', description: 'Password change interrupted', kind: 'changePassword', phase: 'committing', parent: 'C:\\Fixtures', needsPassword: true },
-          { operationId: 'two', description: 'Restore stopped at phase quarantining', kind: 'removeProtection', phase: 'quarantining', parent: 'C:\\Fixtures', needsPassword: true, lastError: 'VERIFICATION_FAILED' },
+          { operationId: 'one', description: 'Changing the password of the folder Finance was interrupted', kind: 'changePassword', phase: 'committing', parent: 'C:\\Fixtures', needsPassword: true },
+          { operationId: 'two', description: 'Removing protection from the folder Finance was interrupted', kind: 'removeProtection', phase: 'quarantining', parent: 'C:\\Fixtures', needsPassword: true, lastError: 'VERIFICATION_FAILED' },
         ], unreadable: [{ path: 'broken.json', code: 'RECOVERY_REQUIRED', message: 'Invalid journal' }] } });
         if (verb === 'recover') { decisions.push(`${body.decision}${body.password ? ' with password' : ''}`); return reply({ recovered: { message: `Recovered with ${body.decision}` } }); }
         if (verb === 'listKnownItems') return reply({ knownItems: { items: [
@@ -175,13 +195,22 @@ async function start(page: Page, scenario: string) {
             if (calls === 3) return reply({ sessions: { sessions: [], truncated: true } });
             return reply({ sessions: { sessions: [] } });
           }
+          // 'lock-warning-unlocked': a notice about an item that's still unlocked here.
+          if (scenario === 'lock-warning-unlocked') return reply({ sessions: { sessions: [{ sessionId: 'session-1', packageId: 'one', displayName: name, launcher: path, needsAttention: 'RECOVERY_REQUIRED' }] } });
           return reply({ sessions: { sessions: [{ packageId: 'one', needsAttention: 'OPEN_HANDLES' }] } });
         }
         if (verb === 'listLockNotices') {
-          const notices = scenario === 'lock-warning' ? [{ packageId: 'one', launcher: path, displayName: name, message: `${name} was locked, but the last changes to 2 files couldn't be saved.`, atUnix: 1 }] : [];
-          return reply({ lockNotices: { notices } });
+          const listed = reply({ lockNotices: { notices } });
+          // The controller adds a later lock's notice to the one shown, with a later time.
+          if (scenario === 'lock-warning-newer' && notices[0]?.atUnix === 1) notices = [notice(`${notices[0].message} Finance ended without a clean lock.`, 2)];
+          return listed;
         }
-        if (verb === 'dismissLockNotice') { decisions.push(`dismissed ${body.packageId}`); return reply({ lockNoticeDismissed: {} }); }
+        if (verb === 'dismissLockNotice') {
+          decisions.push(`dismissed ${body.packageId} at ${body.atUnix}`);
+          // Only the notice that was shown.
+          notices = notices.filter(kept => kept.packageId !== body.packageId || kept.atUnix !== body.atUnix);
+          return reply({ lockNoticeDismissed: {} });
+        }
         if (verb === 'showReminder') return reply({ reminder: { reminder: 'the street I grew up on' } });
         if (verb === 'setReminder') { restoreArgs = { reminder: body.reminder, password: body.password }; return reply({ reminderSet: { reminder: body.reminder } }); }
         if (verb === 'keepUnlocked') return reply({ keptUnlocked: { session: { sessionId: body.sessionId, packageId: 'one', displayName: name, launcher } } });
@@ -300,13 +329,14 @@ test('unlock focuses, reveals, sends exact input as wiped bytes and clears it af
   await start(page, 'unlock');
   const password = page.getByLabel('Password', { exact: true });
   await expect(password).toBeFocused();
-  await expect(page.getByText('This delay doesn’t stop someone with a copy of the encrypted files from guessing offline.', { exact: false })).toBeVisible();
-  await expect(password).toHaveAttribute('aria-describedby', 'password-note');
+  // What a wrong password costs is said after one, not on every unlock.
+  await expect(page.getByText('guessing offline', { exact: false })).toHaveCount(0);
   await password.fill(' test passphrase ');
   await page.getByRole('button', { name: 'Show or hide password' }).click();
   await expect(password).toHaveAttribute('type', 'text');
   await password.press('Enter');
   await expect(page.getByRole('alert')).toContainText('AUTH_FAILED_OR_KEY_METADATA_INVALID');
+  await expect(page.getByText('That delay doesn’t stop someone with a copy of the encrypted files from guessing offline.', { exact: false })).toBeVisible();
   await expect(password).toHaveValue('');
   await expect(password).toHaveAttribute('type', 'password');
   const after = await state(page);
@@ -333,10 +363,10 @@ test('without the setting, protect requires a cleanup choice, explains it and hi
   await page.getByRole('radio', { name: 'Keep the original' }).check();
   await expect(page.locator('#policy-note')).toHaveText('The folder isn’t protected while the original still exists.');
   await page.getByRole('button', { name: 'Lock folder' }).click();
-  await expect(page.getByRole('button', { name: 'Cancel operation' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
   await expect(page.locator('.progress-panel h2')).toBeFocused();
   await page.evaluate(() => Reflect.get(window, 'commitFixture')());
-  await expect(page.getByRole('button', { name: 'Cancel operation' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeHidden();
   await expect(page.getByText('2 of 8 files', { exact: false })).toBeVisible();
   await page.evaluate(() => Reflect.get(window, 'finishFixture')());
   await expect(page.getByText('The folder isn’t protected', { exact: false })).toBeVisible();
@@ -352,10 +382,10 @@ test('a file is locked with the same safety texts, delete pre-selected from the 
   await expect(page.getByText('2 KiB', { exact: true })).toBeVisible();
   await expect(page.getByRole('radio', { name: 'Delete the original after verification' })).toBeChecked();
   await expect(page.getByRole('group', { name: 'Original file' })).toHaveAttribute('aria-describedby', 'policy-note');
-  await expect(page.locator('#policy-note')).toHaveText('Backups and snapshots may still contain plaintext.');
+  await expect(page.locator('#policy-note')).toHaveText('Backups and snapshots may still hold unencrypted copies.');
   await page.getByLabel('New password', { exact: true }).fill('test password 123');
   await page.getByLabel('Confirm password', { exact: true }).fill('test password 123');
-  await page.getByRole('checkbox', { name: 'I’ve closed apps writing to this file and understand backups may still hold plaintext.' }).check();
+  await page.getByRole('checkbox', { name: 'I’ve closed apps that are using this file, and I understand backups may still hold unencrypted copies.' }).check();
   await page.getByRole('button', { name: 'Lock file', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'File locked' })).toBeVisible();
   await expect(page.getByText('Open the Lockwell document to unlock this file.')).toBeVisible();
@@ -383,7 +413,7 @@ test('the folder dialog follows the setting too, and the user can still switch',
   await expect(page.getByRole('radio', { name: 'Keep the original' })).toBeChecked();
   await expect(page.locator('#policy-note')).toHaveText('The folder isn’t protected while the original still exists.');
   await page.getByRole('radio', { name: 'Delete the original after verification' }).check();
-  await expect(page.locator('#policy-note')).toHaveText('Backups and snapshots may still contain plaintext.');
+  await expect(page.locator('#policy-note')).toHaveText('Backups and snapshots may still hold unencrypted copies.');
 });
 
 test('a protected file unlocks and the controller opens it, so the dialog closes', async ({ page }) => {
@@ -421,18 +451,29 @@ test('lock on a protected file names it in the native message', async ({ page })
 test('restoring a file says where the other files from its unlocked folder went', async ({ page }) => {
   await start(page, 'restore-file');
   await expect(page.getByRole('heading', { name: 'Remove protection' })).toBeVisible();
-  await page.getByLabel('Vault password', { exact: true }).fill('test password 123');
+  await page.getByLabel('Password', { exact: true }).fill('test password 123');
   await expect(page.getByLabel('Restored file name (optional)')).toBeVisible();
   // A name has at most 255 characters, so the request always fits 1 controller message.
   await expect(page.getByLabel('Restored file name (optional)')).toHaveAttribute('maxlength', '255');
-  await page.getByRole('checkbox', { name: 'I understand this creates a plaintext file.' }).check();
-  await page.getByRole('radio', { name: 'Keep the encrypted package' }).check();
+  await page.getByRole('checkbox', { name: 'I understand the restored file won’t be encrypted.' }).check();
+  await page.getByRole('radio', { name: 'Keep the encrypted copy' }).check();
   await page.getByRole('button', { name: 'Restore file' }).click();
   await expect(page.getByRole('heading', { name: 'File restored' })).toBeVisible();
   await expect(page.getByText('The other files from its unlocked folder are in C:\\Fixtures\\Passport.pdf.lockwell-extra-files', { exact: false })).toBeVisible();
   const after = await state(page);
   expect(after.restoreArgs).toEqual({ path: 'C:\\Fixtures\\Passport.pdf.lwfile', deletePackage: false, acknowledgedPlaintext: true });
   expect(after.wiped).toBe(true);
+});
+
+test('a name that can’t be restored is named under the error', async ({ page }) => {
+  await start(page, 'restore-unsafe');
+  await expect(page.getByRole('heading', { name: 'Remove protection' })).toBeVisible();
+  await page.getByLabel('Password', { exact: true }).fill('test password 123');
+  await page.getByRole('checkbox', { name: 'I understand the restored folder won’t be encrypted.' }).check();
+  await page.getByRole('radio', { name: 'Keep the encrypted copy' }).check();
+  await page.getByRole('button', { name: 'Restore folder' }).click();
+  await expect(page.getByRole('alert')).toContainText('PATH_UNSAFE');
+  await expect(page.getByRole('alert').getByText('Inside the item: Minutes/Meeting 12:08.txt', { exact: true })).toBeVisible();
 });
 
 test('protect shows the first warnings at once and says when the list was cut', async ({ page }) => {
@@ -529,14 +570,74 @@ test('the notice of a lock nobody asked for shows until OK, then is dismissed', 
   await expect(page.getByText("Finance was locked, but the last changes to 2 files couldn't be saved.")).toBeVisible();
   await page.getByRole('button', { name: 'OK' }).click();
   await expect.poll(async () => (await state(page)).closed).toBe(true);
-  expect((await state(page)).decisions).toEqual(['dismissed one']);
-  expect((await state(page)).verbs).toEqual(['listLockNotices', 'dismissLockNotice']);
+  expect((await state(page)).decisions).toEqual(['dismissed one at 1']);
+  expect((await state(page)).verbs).toEqual(['listLockNotices', 'listSessions', 'dismissLockNotice', 'listLockNotices', 'listSessions']);
+});
+
+test('a notice about an item that’s still unlocked doesn’t say it’s locked', async ({ page }) => {
+  await start(page, 'lock-warning-unlocked');
+  await expect(page.getByRole('heading', { name: 'Folder needs attention' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Folder locked' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'OK' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+test('a notice that a later lock added to while it was shown isn’t dismissed unseen', async ({ page }) => {
+  await start(page, 'lock-warning-newer');
+  await expect(page.getByText("Finance was locked, but the last changes to 2 files couldn't be saved.", { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'OK' }).click();
+  // OK dismissed only the notice shown. The newer one shows next.
+  await expect(page.getByText('Finance ended without a clean lock.', { exact: false })).toBeVisible();
+  expect((await state(page)).closed).toBe(false);
+  await page.getByRole('button', { name: 'OK' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).decisions).toEqual(['dismissed one at 1', 'dismissed one at 2']);
+});
+
+// Lock now asked for again, after the item was unlocked since the first request said it was
+// already locked: the idle page runs afresh and locks it.
+test('a dialog asked for again runs afresh when it’s idle', async ({ page }) => {
+  await start(page, 'lock-again');
+  await expect(page.getByRole('heading', { name: 'Folder already locked' })).toBeVisible();
+  // As desktop.rs runs it: the page reloads itself, after this call returns.
+  await page.evaluate(() => { window.setTimeout(() => (Reflect.get(window, 'lockwellAgain') as () => void)(), 0); });
+  await expect.poll(async () => (await state(page).catch(() => undefined))?.lockedMessages).toEqual(['Finance']);
+  const after = await state(page);
+  expect(after.loads).toBe(2);
+  expect(after.verbs).toEqual(['inspectItem', 'lock']);
+  // While the message box is open the page waits for it, so it doesn't run again.
+  await page.evaluate(() => (Reflect.get(window, 'lockwellAgain') as () => void)());
+  await page.waitForTimeout(300);
+  expect((await state(page)).loads).toBe(2);
+});
+
+test('a dialog asked for again doesn’t interrupt a password being typed', async ({ page }) => {
+  await start(page, 'unlock');
+  const password = page.getByLabel('Password', { exact: true });
+  await password.fill('half a pass');
+  await page.evaluate(() => (Reflect.get(window, 'lockwellAgain') as () => void)());
+  await page.waitForTimeout(300);
+  await expect(password).toHaveValue('half a pass');
+  expect((await state(page)).loads).toBe(1);
+});
+
+test('a lockwell:// URL for an item that’s unlocked already only shows it after a click', async ({ page }) => {
+  await start(page, 'url-unlocked');
+  await expect(page.getByRole('heading', { name: 'Folder unlocked' })).toBeVisible();
+  await expect(page.getByText('Finance is already unlocked.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Close' })).toBeFocused();
+  // Reopening it would show its files and reset its idle time: nothing happens without a click.
+  await page.waitForTimeout(300);
+  expect((await state(page)).verbs).toEqual(['inspectItem']);
+  await page.getByRole('button', { name: 'Show folder' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+  expect((await state(page)).verbs).toEqual(['inspectItem', 'openProtectedItem']);
 });
 
 test('a lock notice window with nothing to show closes', async ({ page }) => {
   await start(page, 'lock-warning-none');
   await expect.poll(async () => (await state(page)).closed).toBe(true);
-  expect((await state(page)).verbs).toEqual(['listLockNotices']);
+  expect((await state(page)).verbs).toEqual(['listLockNotices', 'listSessions']);
 });
 
 test('lock on an item that isn’t unlocked says so', async ({ page }) => {
@@ -556,19 +657,19 @@ test('lock on an item used elsewhere explains the claim', async ({ page }) => {
 test('recovery shows unreadable records alongside interrupted operations', async ({ page }) => {
   await start(page, 'recovery');
   await expect(page.getByRole('alert')).toContainText('broken.json');
-  await page.getByRole('button', { name: 'Review Password change interrupted' }).click();
+  await page.getByRole('button', { name: 'Review Changing the password of the folder Finance was interrupted' }).click();
   await expect(page.getByLabel('Original password', { exact: true })).toBeVisible();
   await expect(page.getByLabel('Replacement password', { exact: true })).toBeVisible();
 });
 
 test('an interrupted package deletion can keep the package or continue, and Escape goes back', async ({ page }) => {
   await start(page, 'recovery');
-  const review = () => page.getByRole('button', { name: 'Review Restore stopped at phase quarantining' }).click();
-  await expect(page.getByText('Last error: VERIFICATION_FAILED')).toBeVisible();
+  const review = () => page.getByRole('button', { name: 'Review Removing protection from the folder Finance was interrupted' }).click();
+  await expect(page.getByText('The last try stopped with VERIFICATION_FAILED.')).toBeVisible();
   await review();
-  await expect(page.getByText('Keep the encrypted package to finish the restore', { exact: false })).toBeVisible();
+  await expect(page.getByText('Keep the encrypted copy to finish the restore', { exact: false })).toBeVisible();
   await expect(page.getByText('Last error: VERIFICATION_FAILED')).toBeVisible();
-  const keep = page.getByRole('button', { name: 'Keep the encrypted package' });
+  const keep = page.getByRole('button', { name: 'Keep the encrypted copy' });
   const proceed = page.getByRole('button', { name: 'Continue the deletion' });
   await expect(keep).toBeVisible();
   await expect(proceed).toBeVisible();
@@ -583,7 +684,7 @@ test('an interrupted package deletion can keep the package or continue, and Esca
   await expect(page.getByText('Recovered with automatic')).toBeVisible();
   await page.getByRole('button', { name: 'Back to recovery' }).click();
   await review();
-  await page.getByLabel('Vault password', { exact: true }).fill('test password 123');
+  await page.getByLabel('Password', { exact: true }).fill('test password 123');
   await page.getByRole('checkbox').check();
   await proceed.click();
   await expect(page.getByText('Recovered with rollForward')).toBeVisible();
@@ -595,10 +696,11 @@ test('an interrupted package deletion can keep the package or continue, and Esca
 test('management shows local session status, names row actions, filters items and updates settings', async ({ page }) => {
   await page.setViewportSize({ width: 1060, height: 690 });
   await start(page, 'manage');
-  await expect(page.getByText('Still unlocked · needs attention', { exact: false })).toBeVisible();
-  await expect(page.getByText('File · No local session')).toBeVisible();
+  await expect(page.getByText('Folder · Still unlocked, needs attention', { exact: true })).toBeVisible();
+  // Not unlocked here: the controller's view of its launcher says what it's doing.
+  await expect(page.getByText('File · Unlocked on another device')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Lock now Passport.pdf', exact: true })).toBeDisabled();
-  await page.getByRole('button', { name: 'Open Passport.pdf', exact: true }).click();
+  await page.getByRole('button', { name: 'Unlock Passport.pdf', exact: true }).click();
   expect((await state(page)).opened).toEqual({ action: 'open', path: 'C:\\Fixtures\\Passport.pdf.lwfile' });
   await page.getByRole('button', { name: 'Lock file', exact: true }).click();
   await expect.poll(async () => (await state(page)).opened).toEqual({ action: 'protect-file', path: 'C:\\Fixtures\\Passport.pdf' });
@@ -613,11 +715,14 @@ test('management shows local session status, names row actions, filters items an
   for (const name of ['Change password Finance', 'Password reminder Finance', 'Remove protection Finance']) await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Lock now Finance', exact: true }).click();
   expect((await state(page)).opened).toEqual({ action: 'lock', path: 'C:\\Fixtures\\Finance.lwfolder' });
-  await page.getByRole('button', { name: 'Open Finance', exact: true }).click();
+  await page.getByRole('button', { name: 'Show Finance', exact: true }).click();
   expect((await state(page)).opened).toEqual({ action: 'open', path: 'C:\\Fixtures\\Finance.lwfolder' });
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByText('No supported provider detected')).toBeVisible();
-  await expect(page.getByRole('checkbox', { name: 'Lock when I lock my computer' })).toBeDisabled();
+  await expect(page.getByRole('definition').filter({ hasText: 'Not found' }).first()).toBeVisible();
+  // Stored on, but it can't take effect here: shown off and never saved.
+  const sessionLock = page.getByRole('checkbox', { name: 'Lock items after my computer sleeps' });
+  await expect(sessionLock).toBeDisabled();
+  await expect(sessionLock).not.toBeChecked();
   const keep = page.getByRole('checkbox', { name: 'Keep the original after locking' });
   await expect(keep).not.toBeChecked();
   // The disclaimer is there before the setting is turned on, not only after.
@@ -625,7 +730,9 @@ test('management shows local session status, names row actions, filters items an
   await expect(keep).toHaveAttribute('aria-describedby', 'keep-original-note');
   await expect(page.locator('#keep-original-note')).toHaveText("Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can read your files until you delete it yourself.");
   await keep.check();
-  await page.getByRole('spinbutton').fill('600');
+  // Shown in minutes, saved in seconds.
+  await expect(page.getByRole('spinbutton')).toHaveValue('5');
+  await page.getByRole('spinbutton').fill('10');
   const sync = page.getByRole('combobox', { name: 'Items in sync folders (OneDrive, Dropbox and others)' });
   await expect(sync).toHaveValue('readOnly');
   await sync.selectOption('ask');
@@ -633,5 +740,80 @@ test('management shows local session status, names row actions, filters items an
   await expect(page.getByText('Settings saved.')).toBeVisible();
   const after = await state(page);
   expect(after.settingsSaved).toBe(true);
-  expect(after.savedSettings).toEqual({ idleTimeoutSecs: 600, lockOnSessionLock: true, keepOriginal: true, syncFolders: 'ask' });
+  expect(after.savedSettings).toEqual({ idleTimeoutSecs: 600, keepOriginal: true, syncFolders: 'ask' });
+});
+
+test('a page that reports lost changes isn’t run again when the dialog is asked for again', async ({ page }) => {
+  await start(page, 'lock-lost');
+  const warning = page.getByText('the last changes to 2 files didn’t reach storage', { exact: false });
+  await expect(warning).toBeVisible();
+  // The controller keeps no copy of this warning, so running the page again would lose it.
+  await page.evaluate(() => (Reflect.get(window, 'lockwellAgain') as () => void)());
+  await page.waitForTimeout(300);
+  expect((await state(page)).loads).toBe(1);
+  await expect(warning).toBeVisible();
+});
+
+test('a short or mismatched new password is caught in the form, which keeps the user’s choices', async ({ page }) => {
+  await start(page, 'protect-keep');
+  const password = page.getByLabel('New password', { exact: true });
+  const confirmation = page.getByLabel('Confirm password', { exact: true });
+  await expect(password).toHaveAccessibleDescription(/At least 12 characters/);
+  await password.fill('short');
+  await confirmation.fill('short');
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button', { name: 'Lock folder' }).click();
+  await expect(page.getByRole('alert')).toHaveText('Use at least 12 characters. This password has 5.');
+  await expect(password).toBeFocused();
+  await expect(page.getByRole('radio', { name: 'Keep the original' })).toBeChecked();
+  await password.fill('long enough password');
+  await confirmation.fill('long enough passw0rd');
+  await page.getByRole('button', { name: 'Lock folder' }).click();
+  await expect(page.getByRole('alert')).toHaveText('The passwords don’t match. Type them again.');
+  await expect(confirmation).toBeFocused();
+  await expect(confirmation).toHaveValue('');
+  await expect(password).toHaveValue('long enough password');
+  // Nothing was sent, and the folder wasn't scanned again.
+  expect((await state(page)).verbs).toEqual(['preflightProtect', 'getSettings']);
+});
+
+test('a request the controller turns down before it starts stays in the form', async ({ page }) => {
+  await start(page, 'protect-refused');
+  await page.getByLabel('New password', { exact: true }).fill('test password 123');
+  await page.getByLabel('Confirm password', { exact: true }).fill('test password 123');
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button', { name: 'Lock folder' }).click();
+  await expect(page.getByRole('alert')).toContainText('The reminder can’t contain the password.');
+  await expect(page.getByRole('heading', { name: 'Lock Finance' })).toBeVisible();
+  await expect(page.getByRole('radio', { name: 'Delete the original after verification' })).toBeChecked();
+  await expect(page.getByLabel('New password', { exact: true })).toBeFocused();
+  const after = await state(page);
+  expect(after.verbs).toEqual(['preflightProtect', 'getSettings', 'protectFolder']);
+  expect(after.wiped).toBe(true);
+});
+
+test('keyboard focus stays where the user was when the main window is built again', async ({ page }) => {
+  await page.setViewportSize({ width: 1060, height: 690 });
+  await start(page, 'manage');
+  await expect(page.getByRole('heading', { name: 'Protected items' })).toBeFocused();
+  await page.getByRole('button', { name: 'Recovery', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Recovery', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Recovery', exact: true })).toBeFocused();
+  await page.getByRole('button', { name: 'Protected items', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', { name: 'Refresh' })).toBeFocused();
+});
+
+test('a lock that finds another device took the item over warns and stays until OK', async ({ page }) => {
+  await start(page, 'lock-taken');
+  await expect(page.getByRole('heading', { name: 'Folder locked' })).toBeVisible();
+  await expect(page.getByText('Finance is locked, but another device had taken it over before.', { exact: false })).toBeVisible();
+  expect((await state(page)).lockedMessages).toEqual([]);
+  await page.evaluate(() => (Reflect.get(window, 'lockwellAgain') as () => void)());
+  await page.waitForTimeout(300);
+  expect((await state(page)).loads).toBe(1);
+  await page.getByRole('button', { name: 'OK' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
 });

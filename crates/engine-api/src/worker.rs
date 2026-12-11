@@ -10,7 +10,7 @@
 //!   stdin, so the worker closes its vaults, retries graceful unmounts and exits by itself.
 
 use std::collections::{HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -28,15 +28,16 @@ use serde::de::DeserializeOwned;
 
 use crate::client::{ClientState, ClientTimings, ProtocolClient};
 use crate::engine::{
-    CloseReport, EngineCapabilities, EngineInfo, MountActivity, MountInfo, MountTarget, TreeEntry, TreeEntryKind,
-    TreeSummary, UnmountOutcome, VaultAudit, VaultEngine, VaultHandle, absolute_utf8, check_metadata_path,
-    check_password, check_portable_vault_path, check_vault_path, check_volume_name, metadata_json_problem,
-    next_engine_instance,
+    CloseReport, EngineCapabilities, EngineInfo, MountActivity, MountInfo, MountTarget, RewrapStatus, TreeEntry,
+    TreeEntryKind, TreeSummary, UnmountOutcome, VaultAudit, VaultEngine, VaultHandle, absolute_utf8,
+    check_metadata_path, check_password, check_portable_vault_path, check_vault_path, check_volume_name,
+    metadata_json_problem, next_engine_instance,
 };
 use crate::protocol::{
     AuditVaultResult, AuthenticateResult, EmptyResult, EntryEvent, Event, HelloResult, InitializeResult, InnerStr,
-    MountActivityResult, MountResult, PROTOCOL_VERSION, ReadMetadataResult, RequestOp, RewrapFinishResult, SecretStr,
-    TreeResult, UnmountResult, UnmountStatus, WireEntryKind, is_valid_handle, is_valid_vault_path, parse_sha256_hex,
+    MountActivityResult, MountResult, PROTOCOL_VERSION, ReadMetadataResult, RequestOp, RewrapFinishResult,
+    RewrapStatusResult, SecretStr, TreeResult, UnmountResult, UnmountStatus, WireEntryKind, is_valid_handle,
+    is_valid_vault_path, parse_sha256_hex,
 };
 
 /// Size of the stderr ring buffer.
@@ -48,10 +49,85 @@ const SHUTDOWN_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// How long to wait for an exit status after the worker's stdout closed.
 const EXIT_STATUS_WAIT: Duration = Duration::from_secs(2);
 
-/// Environment variables that could inject options or agents into the JVM. They are
-/// removed from the worker's environment.
-const JVM_INJECTION_ENV: [&str; 5] =
-    ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "JAVA_OPTIONS"];
+/// The only variables of the controller's environment the worker gets. The JVM, the C library
+/// and the dynamic linker read many others that load code or change how the worker runs
+/// (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `CLASSPATH`, `_JAVA_SPLASH_FILE`,
+/// `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `LOCPATH`, `GCONV_PATH`, `MALLOC_*`), so the list
+/// names what's needed instead of what's dangerous:
+///
+/// * the search path for the helpers the mount layers start (`fusermount3` is looked for in
+///   fixed folders first), the home and temporary folders, and the user's names,
+/// * the locale, which on Linux sets the character set of file names,
+/// * `XDG_RUNTIME_DIR` on Linux,
+/// * on Windows the system folders and settings that system libraries, the temporary folder
+///   and child processes expect. Windows compares these names without regard to case.
+///
+/// The FUSE layers need nothing else: libfuse sets the variables its mount helpers read
+/// (`_FUSE_COMMFD` and others) itself.
+const WORKER_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_ADDRESS",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_NAME",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "XDG_RUNTIME_DIR",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "ComSpec",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// True when `name` is on [`WORKER_ENV`]. Windows ignores the case of variable names.
+fn worker_env_allows(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    WORKER_ENV.iter().any(|allowed| {
+        if cfg!(windows) {
+            allowed.eq_ignore_ascii_case(name)
+        } else {
+            *allowed == name
+        }
+    })
+}
+
+/// The worker's environment: the variables of `vars` that are on [`WORKER_ENV`].
+fn worker_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    vars.into_iter().filter(|(name, _)| worker_env_allows(name)).collect()
+}
 
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 #[cfg(windows)]
@@ -116,7 +192,9 @@ impl WorkerConfig {
     /// installed next to them. The worker receives every password, so a variable left in
     /// the environment (or set by another program) must never be able to swap it.
     pub fn discover(error_dir: impl Into<PathBuf>) -> LwResult<Self> {
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        // The real program, not a link to it ([`program_path`]): the runtime and the worker
+        // installed with it, never what someone put next to a link.
+        let exe_dir = program_path().ok().and_then(|p| p.parent().map(Path::to_path_buf));
         let from_env = |name: &str| {
             if cfg!(debug_assertions) {
                 std::env::var_os(name)
@@ -130,6 +208,7 @@ impl WorkerConfig {
             exe_dir.as_deref(),
             error_dir.into(),
         )
+        .map_err(after_update)
     }
 
     fn discover_from(
@@ -191,10 +270,133 @@ impl WorkerConfig {
             "--enable-native-access=ALL-UNNAMED".into(),
             "-Dfile.encoding=UTF-8".into(),
             "-Dstdout.encoding=UTF-8".into(),
-            "-jar".into(),
         ];
+        // macOS and Linux: the JVM leaves SIGHUP, SIGINT and SIGTERM alone, so the worker keeps
+        // the dispositions it was started with: ignored ([`ignore_termination_signals`]). At
+        // logout and shutdown every process gets SIGTERM at once, and the controller still
+        // needs its workers to lock their items cleanly.
+        if cfg!(unix) {
+            args.push("-Xrs".into());
+        }
+        args.push("-jar".into());
         args.push(self.jar.clone().into_os_string());
         Ok(args)
+    }
+}
+
+/// This program's own path with every link resolved on macOS and Linux, where a program can
+/// be started through a link (`/usr/local/bin/lockwell` to the app bundle). Everything Lockwell
+/// looks for next to itself (the runtime, the worker, the desktop app, the controller) is then
+/// found next to the real program, never next to the link. Windows keeps the path as Windows
+/// gives it: a canonical path there has a `\\?\` prefix that Java's launcher can't use.
+///
+/// Linux: once the installed program was replaced or removed while this process runs (a
+/// package upgrade), the kernel names it `<path> (deleted)`, which doesn't exist. The path it
+/// was started from is used then: the new version's siblings are there, or nothing is, and
+/// [`program_replaced`] tells the caller so it can say "restart Lockwell".
+pub fn program_path() -> io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    if !cfg!(unix) {
+        return Ok(path);
+    }
+    match fs::canonicalize(&path) {
+        Ok(real) => Ok(real),
+        Err(error) => match without_deleted_suffix(&path) {
+            // The kernel's path has no link in it. Where the new version is a link, follow it.
+            Some(started_from) => Ok(fs::canonicalize(&started_from).unwrap_or(started_from)),
+            None => Err(error),
+        },
+    }
+}
+
+/// True when the program file this process was started from was replaced or removed since
+/// (Linux: an upgrade while Lockwell runs). The runtime, the worker and the other programs
+/// next to it are then of another version, or gone. Always false elsewhere: macOS and Windows
+/// keep naming the path the program was started from.
+pub fn program_replaced() -> bool {
+    cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|path| without_deleted_suffix(&path).is_some())
+}
+
+/// What a user is told to do when [`program_replaced`] says this program is of an older
+/// version than the files next to it.
+pub const RESTART_AFTER_UPDATE: &str =
+    "Lockwell was updated while it was running. Lock every item, then quit Lockwell and start it again";
+
+/// `error` with [`RESTART_AFTER_UPDATE`] added when [`program_replaced`]: a sibling that's
+/// missing or of another version is then why it failed.
+pub fn after_update(error: LwError) -> LwError {
+    if !program_replaced() {
+        return error;
+    }
+    let message = format!("{}. {RESTART_AFTER_UPDATE}", error.message);
+    LwError::new(error.code, message)
+}
+
+/// `path` without the ` (deleted)` that Linux adds to a program's path in `/proc/self/exe`
+/// once its file is gone. `None` for any other path, and for one that exists as it is.
+fn without_deleted_suffix(path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let kept = bytes.strip_suffix(b" (deleted)")?;
+        if kept.is_empty() || fs::symlink_metadata(path).is_ok() {
+            return None;
+        }
+        Some(PathBuf::from(OsStr::from_bytes(kept)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Start the worker with SIGHUP, SIGINT and SIGTERM ignored. Together with `-Xrs` the JVM
+/// keeps them ignored. The controller stops workers through the protocol (stdin), never by
+/// signal, and a worker whose controller is gone ends by itself once its stdin closes.
+#[cfg(unix)]
+fn ignore_termination_signals(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed. `signal` is one, and it can only fail for an
+    // invalid signal number, which these aren't. Ignored dispositions survive exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Windows: start the worker outside the job object this process is in, where the job allows
+/// it ([`spawn_breaking_away`]).
+#[cfg(windows)]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// Start `cmd`. On Windows it breaks away from the job object this process is in: hosts such as
+/// SSH sessions and CI runners close their job when they're done, and that kills every process
+/// in it, a worker that serves a drive included. A job that doesn't allow breaking away refuses
+/// the flag (access denied), and the start is tried again without it.
+pub fn spawn_breaking_away(cmd: &mut Command, base_flags: u32) -> io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                cmd.creation_flags(base_flags);
+                cmd.spawn()
+            }
+            other => other,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base_flags;
+        cmd.spawn()
     }
 }
 
@@ -500,8 +702,12 @@ impl WorkerEngine {
     /// `hello` within `config.start_timeout` (it's killed then). `UNSUPPORTED_FORMAT` if the
     /// worker speaks another protocol version or serves another vault format than
     /// `cryptomator-v8`.
+    ///
+    /// After an upgrade while Lockwell runs ([`program_replaced`]), a failure says to restart
+    /// Lockwell: the runtime and worker next to it are the new version's.
     pub fn spawn(config: &WorkerConfig) -> LwResult<Self> {
         Self::spawn_with_timings(config, ClientTimings::with_inactivity_timeout(config.op_inactivity_timeout))
+            .map_err(after_update)
     }
 
     /// Like [`WorkerEngine::spawn`] with explicit timings for requests
@@ -513,9 +719,7 @@ impl WorkerEngine {
         let args = config.jvm_args()?;
         let mut cmd = Command::new(&config.java);
         cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for name in JVM_INJECTION_ENV {
-            cmd.env_remove(name);
-        }
+        cmd.env_clear().envs(worker_env(std::env::vars_os()));
         // Java on Linux reads and writes file names in the locale's character set. Without a
         // UTF-8 locale (LANG unset, as in some services, SSH sessions and minimal desktops)
         // that's ASCII, and every name outside it fails with PATH_UNSAFE. macOS always uses
@@ -541,8 +745,13 @@ impl WorkerEngine {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd
-            .spawn()
+        #[cfg(unix)]
+        ignore_termination_signals(&mut cmd);
+        #[cfg(windows)]
+        let window_flags = CREATE_NO_WINDOW;
+        #[cfg(not(windows))]
+        let window_flags = 0;
+        let mut child = spawn_breaking_away(&mut cmd, window_flags)
             .map_err(|e| LwError::from_io(ErrorCode::DependencyMissing, "starting the engine worker", &e))?;
 
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -680,6 +889,7 @@ impl WorkerEngine {
                 audit_vault: c.audit_vault,
                 mount_activity: c.mount_activity,
                 failed_writes: c.failed_writes,
+                read_only_switch: c.read_only_switch,
                 mount: c.mount,
                 mount_providers: c.mount_providers,
             },
@@ -711,7 +921,13 @@ impl WorkerEngine {
                 err
             }
             ClientState::Exited => match wait_for_exit(&mut self.child, EXIT_STATUS_WAIT) {
-                Some(status) => LwError::new(err.code, format!("{} (worker {status})", err.message)),
+                Some(status) => {
+                    let with_status = LwError::new(err.code, format!("{} (worker {status})", err.message));
+                    match err.entry() {
+                        Some(entry) => with_status.with_entry(entry.clone()),
+                        None => with_status,
+                    }
+                }
                 None => {
                     if !self.mount_possibly_active() {
                         let _ = self.child.kill();
@@ -847,7 +1063,12 @@ impl WorkerEngine {
         root: Option<&str>,
     ) -> LwResult<MountInfo> {
         vault.check_owner(self.instance)?;
-        self.require(self.info.capabilities.mount, "mounting (no local mount provider is available)")?;
+        if !self.info.capabilities.mount {
+            return Err(LwError::new(
+                ErrorCode::DependencyMissing,
+                format!("no local mount provider is available. {}", lockwell_core::error::MOUNT_PROVIDER_NEEDED),
+            ));
+        }
         if root.is_some() {
             self.require(self.info.capabilities.mount_root, "mounting a vault folder")?;
         }
@@ -1032,6 +1253,14 @@ impl VaultEngine for WorkerEngine {
         Ok(())
     }
 
+    fn rewrap_status(&mut self, vault_dir: &Path, op: OperationId) -> LwResult<RewrapStatus> {
+        self.require(self.info.capabilities.rewrap, "password changes")?;
+        let vault_dir = absolute_utf8(vault_dir, "vault directory")?;
+        let r: RewrapStatusResult =
+            self.run(RequestOp::RewrapStatus { vault_dir, operation_id: op }, None, &mut reject_events)?;
+        Ok(RewrapStatus { live: r.live, staged: r.staged, backup: r.backup })
+    }
+
     fn mount(
         &mut self,
         vault: &VaultHandle,
@@ -1139,6 +1368,13 @@ impl VaultEngine for WorkerEngine {
         })
     }
 
+    fn set_read_only(&mut self, vault: &VaultHandle) -> LwResult<()> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.read_only_switch, "switching a drive to read-only")?;
+        let _: EmptyResult = self.run(RequestOp::SetReadOnly { handle: vault.wire() }, None, &mut reject_events)?;
+        Ok(())
+    }
+
     fn unmount(&mut self, vault: &VaultHandle) -> LwResult<CloseReport> {
         self.unmount_outcome(vault).map(|outcome| outcome.report)
     }
@@ -1212,15 +1448,86 @@ impl Drop for WorkerEngine {
         if !self.mount_possibly_active() {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            return;
         }
         // With a mount possibly active the process is left running on purpose. It retries a
-        // graceful unmount every 10 seconds and exits by itself.
+        // graceful unmount every 10 seconds and exits by itself, and is then waited for, so
+        // it doesn't stay behind as a zombie while Lockwell runs.
+        reap_in_background(self.child.id());
     }
+}
+
+/// Wait for the process `pid`, a child of this process that's left running, on a thread of
+/// its own. Nothing else waits for it: `Child` only waits when asked. Windows keeps no zombies.
+fn reap_in_background(pid: u32) {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return };
+        // A thread that can't be started leaves a zombie until Lockwell exits, nothing worse.
+        let _ = thread::Builder::new().name("lockwell-engine-reap".into()).spawn(move || {
+            let mut status = 0;
+            // SAFETY: waits for 1 child of this process by its ID, which nothing else waits for.
+            // The status is written to the local above.
+            while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {}
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker's environment is an allow-list: what injects code or options into the JVM, the
+    /// C library or the dynamic linker never reaches it, whatever its name.
+    #[test]
+    fn the_worker_gets_only_the_variables_it_needs() {
+        let vars = |names: &[&str]| -> Vec<(OsString, OsString)> {
+            names.iter().map(|name| (OsString::from(name), OsString::from("value"))).collect()
+        };
+        let kept =
+            ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "XDG_RUNTIME_DIR", "SystemRoot", "TEMP", "TMP"];
+        let refused = [
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "JAVA_OPTIONS",
+            "CLASSPATH",
+            "JAVA_HOME",
+            "_JAVA_SPLASH_FILE",
+            "_JAVA_SPLASH_JAR",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "LOCPATH",
+            "GCONV_PATH",
+            "MALLOC_CONF",
+            "LOCKWELL_JAVA",
+            "LOCKWELL_WORKER_JAR",
+            "LC_ALL_EXTRA",
+            "PATH ",
+        ];
+        let all: Vec<&str> = kept.iter().chain(refused.iter()).copied().collect();
+        let names: Vec<OsString> = worker_env(vars(&all)).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, kept.iter().map(OsString::from).collect::<Vec<_>>());
+        // Windows compares names without regard to case, so `Path` is the search path there.
+        assert_eq!(worker_env(vars(&["Path", "systemroot"])).len(), if cfg!(windows) { 2 } else { 0 });
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let odd = OsString::from_vec(vec![b'P', b'A', 0xff, b'H']);
+            assert!(
+                worker_env([(odd, OsString::from("x"))]).is_empty(),
+                "a name that isn't UTF-8 is never on the list"
+            );
+        }
+    }
 
     #[test]
     fn the_locale_counts_as_utf8_only_when_it_names_utf8() {
@@ -1331,7 +1638,7 @@ mod tests {
         let args: Vec<String> = cfg.jvm_args().unwrap().into_iter().map(|a| a.into_string().unwrap()).collect();
         let error_file = Path::new(&err_dir.to_str().unwrap().replace('%', "%%")).join("hs_err_%p.log");
         let replay_file = Path::new(&err_dir.to_str().unwrap().replace('%', "%%")).join("replay_pid%p.log");
-        let expected = vec![
+        let mut expected = vec![
             "-XX:+DisableAttachMechanism".to_string(),
             "-XX:-CreateCoredumpOnCrash".to_string(),
             "-XX:+DisplayVMOutputToStderr".to_string(),
@@ -1347,9 +1654,13 @@ mod tests {
             "--enable-native-access=ALL-UNNAMED".to_string(),
             "-Dfile.encoding=UTF-8".to_string(),
             "-Dstdout.encoding=UTF-8".to_string(),
-            "-jar".to_string(),
-            dir.path().join("w.jar").to_str().unwrap().to_string(),
         ];
+        // macOS and Linux: the termination signals the worker is started with stay ignored.
+        if cfg!(unix) {
+            expected.push("-Xrs".to_string());
+        }
+        expected.push("-jar".to_string());
+        expected.push(dir.path().join("w.jar").to_str().unwrap().to_string());
         assert_eq!(args, expected);
         assert!(args.iter().any(|a| a.starts_with("-XX:ErrorFile=") && a.contains("100%% private")));
         // `-Xlog:disable` clears the default `all=warning:stdout` output, so it must come first.
@@ -1388,6 +1699,38 @@ mod tests {
         let lone = OsString::from_wide(&[u16::from(b'C'), 0xD800, u16::from(b'x')]);
         assert!(!fits_code_page(65001, &lone));
         assert!(!fits_code_page(1252, &lone));
+    }
+
+    /// Siblings are looked for next to the real program, so the path has no link in it on
+    /// macOS and Linux.
+    #[test]
+    fn the_program_path_is_the_real_program() {
+        let path = program_path().unwrap();
+        assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+        if cfg!(unix) {
+            assert_eq!(fs::canonicalize(&path).unwrap(), path);
+        }
+    }
+
+    /// Audit 2026-12-09 finding 10: after an upgrade replaced the program, Linux names it
+    /// `<path> (deleted)`. The path it was started from is used then.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_program_is_found_where_it_was_started_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("lockwell");
+        let gone = dir.path().join("lockwell (deleted)");
+        assert_eq!(without_deleted_suffix(&gone).as_deref(), Some(program.as_path()));
+        assert_eq!(without_deleted_suffix(&program), None);
+        assert_eq!(without_deleted_suffix(Path::new(" (deleted)")), None);
+        // A file that really has that name is that file.
+        fs::write(&gone, b"synthetic").unwrap();
+        assert_eq!(without_deleted_suffix(&gone), None);
+        // Nothing was replaced while this test runs.
+        assert!(!program_replaced());
+        let error =
+            LwError::new(ErrorCode::DependencyMissing, "the bundled Java runtime wasn't found next to Lockwell");
+        assert_eq!(after_update(error.clone()), error);
     }
 
     #[test]
