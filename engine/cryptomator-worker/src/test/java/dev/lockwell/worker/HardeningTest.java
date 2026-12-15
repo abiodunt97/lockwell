@@ -24,6 +24,14 @@ class HardeningTest {
         Hardening.keepSecretsOutOfDumps(LoggerFactory.getLogger(HardeningTest.class));
     }
 
+    /** At shutdown Windows ends programs first (0x280), then the controller (0x200), then the worker and its drive. */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsEndsTheWorkerAfterTheController() throws Throwable {
+        Hardening.endAfterTheController(LoggerFactory.getLogger(HardeningTest.class));
+        assertEquals(0x180, Hardening.processShutdownLevel());
+    }
+
     /** A crash collector behind a pipe in {@code core_pattern} ignores the core limit, so the worker isn't dumpable either. */
     @Test
     @EnabledOnOs(OS.LINUX)

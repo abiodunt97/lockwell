@@ -11,7 +11,7 @@ Distribution is blocked: read `LICENSE-GATE.md` first.
 
 ## Build and test
 
-Needs JDK 25 and Maven 3.9.
+Needs JDK 25 and Maven 3.9.2 or later.
 
 ```powershell
 $env:JAVA_HOME = "$env:USERPROFILE\.jdks\jdk-25.0.5.1+2"
@@ -24,9 +24,14 @@ with merged `META-INF/services` files) and then runs the end-to-end tests (`*IT.
 start that jar as a child process and talk the protocol over pipes.
 `independent.IndependentRecoveryIT` reopens a worker-made vault with upstream APIs only.
 
-`bash scripts/build-worker.sh` from the repository root (what CI runs) does the same, and
-also checks every Maven artifact against its SHA-256 in `.mvn/checksums/checksums.sha256`.
-`--update-pins` writes that file again after a version change
+Every `mvn` in this folder checks each Maven artifact against its SHA-256 in
+`.mvn/checksums/checksums.sha256`, because `.mvn/maven.config` holds the options for it. A file
+with another hash, or one that isn't listed, fails the build. `scripts\build-worker.ps1` and
+`bash scripts/build-worker.sh` (what CI runs) from the repository root run `mvn -B -ntp verify` with
+the newest JDK 25 they find, and check that both files are there. They compile into
+`target/script-classes`, so nothing an editor put in `target/classes` gets into the jar. After a
+version change,
+`bash scripts/build-worker.sh --update-pins` adds the new hashes
 ([docs/dev-setup.md](../../docs/dev-setup.md), section 2b).
 
 ## Layout
@@ -34,14 +39,15 @@ also checks every Maven artifact against its SHA-256 in `.mvn/checksums/checksum
 | Class | Role |
 | --- | --- |
 | `Main` | Entry point. Keeps a private handle on stdout and points `System.out` at stderr. |
-| `Hardening` | Keeps the worker's memory out of crash dumps: no core file, and on Linux not dumpable. |
+| `Hardening` | Keeps the worker's memory out of crash dumps: no core file, and on Linux not dumpable. On Windows, has it ended after the programs and the controller at shutdown. |
 | `Worker` | Reader thread plus one executor thread. Answers `cancel` at once. Cleans up on EOF. |
 | `LineReader` | `\n` framing with a hard 1 MiB limit. Wipes consumed bytes. |
 | `RequestParser`, `Request` | Strict Jackson streaming parse. Passwords copied out as `char[]`. |
 | `Passwords` | Structural checks, NFC normalisation, wiping. |
 | `MasterkeyFiles` | KDF bounds check before any scrypt, then cryptolib load, persist and rewrap. |
-| `VaultOps` | `initialize`, `authenticate`, `rewrapStage`, `rewrapCommit`, `rewrapFinish`, `rewrapAbort`. |
-| `TreeOps` | No-follow, no-replace tree copy and listing with SHA-256, progress and cancel. Also the one-file copy. |
+| `VaultOps` | `initialize`, `authenticate`, `rewrapStage`, `rewrapCommit`, `rewrapFinish`, `rewrapAbort`, and the spare copy of the key file. |
+| `TreeOps` | No-follow, no-replace tree copy and listing with SHA-256, progress and cancel. Can skip damaged entries. Also the one-file copy. |
+| `VaultAudit`, `StoredSizes` | `auditVault`: counts the storage, so nothing a listing leaves out goes unnoticed. The sizes an encrypted file can have. |
 | `FileOps` | `importFile` and `exportFile`: one regular file in or out, never following a link, never overwriting. |
 | `Metadata` | `writeMetadata` and `readMetadata` under `.lockwell/`: the strict JSON rule, atomic replace, bounded read. |
 | `VaultPaths` | The grammar of vault paths in requests, and folder checks that never follow a link. |

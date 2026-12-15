@@ -278,9 +278,25 @@ impl WorkerConfig {
         if cfg!(unix) {
             args.push("-Xrs".into());
         }
+        if let Some(cache) = self.aot_cache() {
+            let mut arg = OsString::from("-XX:AOTCache=");
+            arg.push(cache.as_os_str());
+            args.push(arg);
+        }
         args.push("-jar".into());
         args.push(self.jar.clone().into_os_string());
         Ok(args)
+    }
+
+    /// The worker's startup cache, `lockwell-worker.aot` beside the jar, when it's there. The
+    /// build makes it from a training run of this jar on this runtime (`scripts/worker_aot.py`),
+    /// so Java starts with the worker's classes already loaded and linked: about half a second
+    /// less for each lock and unlock. It's as trusted as the jar beside it. Java checks that it
+    /// was made from this runtime and this jar, with these options, and starts without it when
+    /// it wasn't (a warning on stderr), so a stale cache only costs speed.
+    pub fn aot_cache(&self) -> Option<PathBuf> {
+        let cache = self.jar.with_extension("aot");
+        cache.is_file().then_some(cache)
     }
 }
 
@@ -633,6 +649,7 @@ fn wait_for_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
 struct EntryRules {
     hash_required: bool,
     links_allowed: bool,
+    damaged_allowed: bool,
 }
 
 fn violation(why: &str) -> LwError {
@@ -644,6 +661,10 @@ fn violation(why: &str) -> LwError {
 fn convert_entry(e: EntryEvent, rules: EntryRules) -> LwResult<TreeEntry> {
     if !is_valid_vault_path(&e.path) {
         return Err(violation("entry path breaks the protocol path rules"));
+    }
+    if e.damaged {
+        // A damaged entry goes to its own callback ([`WorkerEngine::tree_op`]).
+        return Err(violation("damaged entry reported by an operation that doesn't skip them"));
     }
     let sha256 = match e.sha256.as_deref() {
         Some(text) => {
@@ -675,6 +696,15 @@ fn convert_entry(e: EntryEvent, rules: EntryRules) -> LwResult<TreeEntry> {
         e.size
     };
     Ok(TreeEntry { path: e.path, kind, size, mtime_ms: e.mtime_ms, sha256 })
+}
+
+/// For an operation whose progress nobody shows. Its lines still tell the client that the
+/// storage answers, so a long one isn't taken for a stalled one.
+fn progress_only(event: Event) -> LwResult<()> {
+    match event {
+        Event::Progress(_) => Ok(()),
+        Event::Entry(_) => Err(violation("entry sent for an operation that has none")),
+    }
 }
 
 fn reject_events(_: Event) -> LwResult<()> {
@@ -890,6 +920,7 @@ impl WorkerEngine {
                 mount_activity: c.mount_activity,
                 failed_writes: c.failed_writes,
                 read_only_switch: c.read_only_switch,
+                skip_damaged: c.skip_damaged,
                 mount: c.mount,
                 mount_providers: c.mount_providers,
             },
@@ -964,10 +995,12 @@ impl WorkerEngine {
         phase: ProgressPhase,
         rules: EntryRules,
         on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
         progress: &mut dyn ProgressSink,
         cancel: &CancelToken,
     ) -> LwResult<TreeSummary> {
         let mut seen = TreeSummary::default();
+        let (mut damaged, mut damaged_files, mut damaged_dirs) = (0u64, 0u64, 0u64);
         let result: TreeResult = {
             let mut handler = |event: Event| -> LwResult<()> {
                 match event {
@@ -979,6 +1012,18 @@ impl WorkerEngine {
                             bytes_done: p.bytes_done,
                             bytes_total: p.bytes_total,
                         });
+                        Ok(())
+                    }
+                    Event::Entry(e) if e.damaged && rules.damaged_allowed => {
+                        if !is_valid_vault_path(&e.path) || e.sha256.is_some() {
+                            return Err(violation("damaged entry breaks the protocol rules"));
+                        }
+                        damaged += 1;
+                        match e.kind {
+                            WireEntryKind::Dir => damaged_dirs += 1,
+                            _ => damaged_files += 1,
+                        }
+                        on_damaged(e.path);
                         Ok(())
                     }
                     Event::Entry(e) => {
@@ -1001,7 +1046,11 @@ impl WorkerEngine {
             };
             self.run(op, Some(cancel), &mut handler)?
         };
-        if result.files != seen.files || result.dirs != seen.dirs || result.bytes != seen.bytes {
+        // The worker's counts include the damaged entries, without a size. The caller gets the
+        // counts of what it can use.
+        if (result.files, result.dirs, result.bytes, result.damaged_entries)
+            != (seen.files + damaged_files, seen.dirs + damaged_dirs, seen.bytes, damaged)
+        {
             return Err(self.fail_contract("tree summary doesn't match the entries reported"));
         }
         Ok(seen)
@@ -1017,7 +1066,7 @@ impl WorkerEngine {
         progress: &mut dyn ProgressSink,
         cancel: &CancelToken,
     ) -> LwResult<TreeEntry> {
-        let rules = EntryRules { hash_required: true, links_allowed: false };
+        let rules = EntryRules { hash_required: true, links_allowed: false, damaged_allowed: false };
         let mut found: Option<TreeEntry> = None;
         let result: TreeResult = {
             let mut handler = |event: Event| -> LwResult<()> {
@@ -1131,7 +1180,7 @@ impl VaultEngine for WorkerEngine {
         if !is_valid_handle(&r.handle) {
             return Err(self.fail_contract("handle isn't 32 lowercase hex digits"));
         }
-        Ok(VaultHandle::new(r.handle, r.engine_vault_id, self.instance))
+        Ok(VaultHandle::new(r.handle, r.engine_vault_id, self.instance).with_key_file_restored(r.key_file_restored))
     }
 
     fn import_tree(
@@ -1145,12 +1194,13 @@ impl VaultEngine for WorkerEngine {
         vault.check_owner(self.instance)?;
         self.require(self.info.capabilities.import_tree, "importing")?;
         let source_root = absolute_utf8(source_root, "source folder")?;
-        let rules = EntryRules { hash_required: true, links_allowed: false };
+        let rules = EntryRules { hash_required: true, links_allowed: false, damaged_allowed: false };
         self.tree_op(
             RequestOp::ImportTree { handle: vault.wire(), source_root },
             ProgressPhase::Encrypting,
             rules,
             on_entry,
+            &mut |_| {},
             progress,
             cancel,
         )
@@ -1166,13 +1216,46 @@ impl VaultEngine for WorkerEngine {
     ) -> LwResult<TreeSummary> {
         vault.check_owner(self.instance)?;
         self.require(self.info.capabilities.list_tree, "listing")?;
-        let rules = EntryRules { hash_required: hashes, links_allowed: true };
+        let rules = EntryRules { hash_required: hashes, links_allowed: true, damaged_allowed: false };
         let phase = if hashes {
             ProgressPhase::Verifying
         } else {
             ProgressPhase::Enumerating
         };
-        self.tree_op(RequestOp::ListTree { handle: vault.wire(), hashes }, phase, rules, on_entry, progress, cancel)
+        let op = RequestOp::ListTree { handle: vault.wire(), hashes, skip_damaged: false };
+        self.tree_op(op, phase, rules, on_entry, &mut |_| {}, progress, cancel)
+    }
+
+    fn list_readable(
+        &mut self,
+        vault: &VaultHandle,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.skip_damaged, "listing past damaged items")?;
+        let rules = EntryRules { hash_required: true, links_allowed: true, damaged_allowed: true };
+        let op = RequestOp::ListTree { handle: vault.wire(), hashes: true, skip_damaged: true };
+        self.tree_op(op, ProgressPhase::Verifying, rules, on_entry, on_damaged, progress, cancel)
+    }
+
+    fn export_readable(
+        &mut self,
+        vault: &VaultHandle,
+        dest_root: &Path,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        vault.check_owner(self.instance)?;
+        self.require(self.info.capabilities.skip_damaged, "exporting past damaged items")?;
+        let dest_root = absolute_utf8(dest_root, "destination folder")?;
+        let rules = EntryRules { hash_required: true, links_allowed: false, damaged_allowed: true };
+        let op = RequestOp::ExportTree { handle: vault.wire(), dest_root, skip_damaged: true };
+        self.tree_op(op, ProgressPhase::Decrypting, rules, on_entry, on_damaged, progress, cancel)
     }
 
     fn export_tree(
@@ -1186,12 +1269,13 @@ impl VaultEngine for WorkerEngine {
         vault.check_owner(self.instance)?;
         self.require(self.info.capabilities.export_tree, "exporting")?;
         let dest_root = absolute_utf8(dest_root, "destination folder")?;
-        let rules = EntryRules { hash_required: true, links_allowed: false };
+        let rules = EntryRules { hash_required: true, links_allowed: false, damaged_allowed: false };
         self.tree_op(
-            RequestOp::ExportTree { handle: vault.wire(), dest_root },
+            RequestOp::ExportTree { handle: vault.wire(), dest_root, skip_damaged: false },
             ProgressPhase::Decrypting,
             rules,
             on_entry,
+            &mut |_| {},
             progress,
             cancel,
         )
@@ -1348,7 +1432,7 @@ impl VaultEngine for WorkerEngine {
         vault.check_owner(self.instance)?;
         self.require(self.info.capabilities.audit_vault, "auditing vaults")?;
         let r: AuditVaultResult =
-            self.run(RequestOp::AuditVault { handle: vault.wire() }, Some(cancel), &mut reject_events)?;
+            self.run(RequestOp::AuditVault { handle: vault.wire() }, Some(cancel), &mut progress_only)?;
         Ok(VaultAudit { listed_items: r.listed_items, stored_items: r.stored_items, hidden_items: r.hidden_items })
     }
 
@@ -1672,6 +1756,50 @@ mod tests {
         assert_eq!(relative.jvm_args().unwrap_err().code, ErrorCode::DependencyMissing);
     }
 
+    /// The startup cache beside the jar goes to Java just before `-jar`, and only when it's
+    /// there: a build without one, or a development jar, starts as before.
+    #[test]
+    fn the_startup_cache_beside_the_jar_is_used_when_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkerConfig::new(dir.path().join("java"), dir.path().join("w.jar"), dir.path().join("err"));
+        let args = |cfg: &WorkerConfig| -> Vec<String> {
+            cfg.jvm_args().unwrap().into_iter().map(|a| a.into_string().unwrap()).collect()
+        };
+        assert_eq!(cfg.aot_cache(), None);
+        let without = args(&cfg);
+        assert!(!without.iter().any(|a| a.starts_with("-XX:AOTCache")));
+        fs::create_dir(dir.path().join("w.aot")).unwrap();
+        assert_eq!(cfg.aot_cache(), None, "a folder isn't a cache");
+        fs::remove_dir(dir.path().join("w.aot")).unwrap();
+        fs::write(dir.path().join("w.aot"), b"synthetic").unwrap();
+        let mut with_cache = args(&cfg);
+        let jar = with_cache.iter().position(|a| a == "-jar").unwrap();
+        assert_eq!(with_cache.remove(jar - 1), format!("-XX:AOTCache={}", dir.path().join("w.aot").display()));
+        assert_eq!(with_cache, without, "the cache adds 1 option and changes nothing else");
+    }
+
+    /// Java refuses a startup cache made with other module or garbage collector options than
+    /// the worker starts with. The build makes the cache with the options in
+    /// `scripts/worker_aot.py`, so every option here must be there too.
+    #[test]
+    fn the_startup_cache_is_made_with_the_options_the_worker_starts_with() {
+        let script =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/worker_aot.py")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkerConfig::new(dir.path().join("java"), dir.path().join("w.jar"), dir.path().join("err"));
+        let args: Vec<String> = cfg.jvm_args().unwrap().into_iter().map(|a| a.into_string().unwrap()).collect();
+        let options = args
+            .iter()
+            .take_while(|a| *a != "-jar")
+            .filter(|a| !a.starts_with("-XX:ErrorFile=") && !a.starts_with("-XX:ReplayDataFile="));
+        for option in options {
+            assert!(
+                script.contains(&format!("\"{option}\"")),
+                "scripts/worker_aot.py doesn't start Java with {option}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn code_page_check_needs_an_exact_mapping() {
@@ -1767,9 +1895,10 @@ mod tests {
             size: 3,
             mtime_ms: Some(5),
             sha256: sha.map(str::to_string),
+            damaged: false,
         };
-        let strict = EntryRules { hash_required: true, links_allowed: false };
-        let lax = EntryRules { hash_required: false, links_allowed: true };
+        let strict = EntryRules { hash_required: true, links_allowed: false, damaged_allowed: false };
+        let lax = EntryRules { hash_required: false, links_allowed: true, damaged_allowed: false };
         let ok = convert_entry(file("a/b", Some(&hash)), strict).unwrap();
         assert_eq!(ok.kind, TreeEntryKind::File);
         assert_eq!(ok.sha256, Some([0u8; 32]));
@@ -1777,7 +1906,14 @@ mod tests {
         assert!(convert_entry(file("a/b", None), lax).is_ok());
         assert!(convert_entry(file("../b", Some(&hash)), strict).is_err());
         assert!(convert_entry(file("a/b", Some(&hash.to_uppercase().replace('0', "A"))), strict).is_err());
-        let link = EntryEvent { path: "l".into(), kind: WireEntryKind::Symlink, size: 0, mtime_ms: None, sha256: None };
+        let link = EntryEvent {
+            path: "l".into(),
+            kind: WireEntryKind::Symlink,
+            size: 0,
+            mtime_ms: None,
+            sha256: None,
+            damaged: false,
+        };
         assert!(convert_entry(link.clone(), strict).is_err());
         assert_eq!(convert_entry(link, lax).unwrap().kind, TreeEntryKind::Symlink);
         let dir_with_hash = EntryEvent {
@@ -1786,9 +1922,17 @@ mod tests {
             size: 9,
             mtime_ms: None,
             sha256: Some(hash.clone()),
+            damaged: false,
         };
         assert!(convert_entry(dir_with_hash, lax).is_err());
-        let dir = EntryEvent { path: "d".into(), kind: WireEntryKind::Dir, size: 9, mtime_ms: None, sha256: None };
+        let dir = EntryEvent {
+            path: "d".into(),
+            kind: WireEntryKind::Dir,
+            size: 9,
+            mtime_ms: None,
+            sha256: None,
+            damaged: false,
+        };
         assert_eq!(convert_entry(dir, strict).unwrap().size, 0);
         // Messages never repeat the (decrypted) path.
         let err = convert_entry(file("secret-name/../x", Some(&hash)), strict).unwrap_err();

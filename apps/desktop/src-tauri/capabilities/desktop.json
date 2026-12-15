@@ -16,6 +16,8 @@
     "allow-unlock-with-touch-id",
     "allow-macfuse-status",
     "allow-install-macfuse",
-    "allow-open-macfuse-settings"
+    "allow-open-macfuse-settings",
+    "allow-about",
+    "allow-open-web-page"
   ]
 }

@@ -16,18 +16,23 @@ use std::time::{Duration, Instant};
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult};
 use serde::de::DeserializeOwned;
 
-use crate::protocol::{self, Event, Incoming, MAX_LINE_BYTES, Request, RequestOp};
+use crate::protocol::{self, Event, EventLine, Incoming, MAX_LINE_BYTES, Request, RequestOp};
 
 /// Timing rules for one client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientTimings {
     /// How often the client wakes up to check the cancel token and the inactivity clock.
     pub poll_interval: Duration,
-    /// Time without any line from the worker after which the client sends `cancel`.
+    /// Time without a sign of life from the worker after which the client sends `cancel`.
     pub inactivity_timeout: Duration,
-    /// Time after that `cancel` before the worker is declared unresponsive.
+    /// Time after a `cancel` (that one or the user's) without one before the worker is
+    /// declared unresponsive.
     pub cancel_grace: Duration,
 }
+
+/// How much longer than asked for a wait for the worker may take before it counts as the
+/// computer having slept. A busy computer is late by much less.
+const SLEEP_GAP: Duration = Duration::from_secs(5);
 
 impl ClientTimings {
     pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -206,12 +211,17 @@ impl<W: Write> ProtocolClient<W> {
     ///
     /// * `cancel`: if it's already set, nothing is sent and the call fails with `CANCELLED`.
     ///   Otherwise it's polled every `poll_interval`. Once set, one `cancel` request is sent
-    ///   for the running id and the call waits for the worker's final answer.
-    /// * Inactivity: with no line for `inactivity_timeout`, one `cancel` is sent. Without a
+    ///   for the running id and the call waits for the worker's final answer, as long as the
+    ///   worker shows signs of life: after `cancel_grace` without one, it's given up on as
+    ///   below, so a cancel always ends the call.
+    /// * Inactivity: a sign of life is any line except a `progress` event that repeats the
+    ///   counts before it, because a worker that waits for stalled storage can still write
+    ///   those. Without one for `inactivity_timeout`, one `cancel` is sent. Without a
     ///   final answer within `cancel_grace`, the client becomes
     ///   [`ClientState::Unresponsive`] and the call fails with `NETWORK_UNAVAILABLE`, or
     ///   `WRITE_OUTCOME_UNKNOWN` for operations that write data. A `CANCELLED` answer to an
-    ///   inactivity cancel is reported the same way, since the caller didn't cancel.
+    ///   inactivity cancel is reported the same way, since the caller didn't cancel. Time in
+    ///   which this process didn't run either (the computer slept) doesn't count.
     /// * The worker exiting fails the call with `INTERNAL`, or `WRITE_OUTCOME_UNKNOWN` for
     ///   operations that write data.
     /// * An error returned by `on_event` marks the client broken. If the request writes
@@ -274,16 +284,38 @@ impl<W: Write> ProtocolClient<W> {
         drop(line);
 
         let mut last_activity = Instant::now();
+        let mut last_counts = None;
         let mut cancel_sent = false;
+        let mut user_cancelled: Option<Instant> = None;
         let mut stalled_since: Option<Instant> = None;
+        let mut deadline = deadline;
         loop {
-            match self.lines.recv_timeout(self.timings.poll_interval) {
+            let polled = Instant::now();
+            let received = self.lines.recv_timeout(self.timings.poll_interval);
+            if let Some(slept) = polled.elapsed().checked_sub(self.timings.poll_interval + SLEEP_GAP) {
+                // A wait this much longer than asked for means the computer slept. On Windows
+                // the clock runs on meanwhile, and the worker couldn't do anything either.
+                last_activity += slept;
+                for time in [&mut user_cancelled, &mut stalled_since, &mut deadline].into_iter().flatten() {
+                    *time += slept;
+                }
+            }
+            match received {
                 Ok(LineMsg::Line(bytes)) => {
-                    last_activity = Instant::now();
                     let incoming = match protocol::decode_line(&bytes) {
                         Ok(incoming) => incoming,
                         Err(e) => return Err(self.fail_broken(e.describe(), writes_data)),
                     };
+                    let counts = match &incoming {
+                        Incoming::Event(EventLine { event: Event::Progress(p), .. }) => {
+                            Some((p.files_done, p.bytes_done))
+                        }
+                        _ => None,
+                    };
+                    if counts.is_none() || counts != last_counts {
+                        last_activity = Instant::now();
+                    }
+                    last_counts = counts.or(last_counts);
                     match incoming {
                         Incoming::Event(ev) if ev.id == id => {
                             if let Err(e) = on_event(ev.event) {
@@ -331,6 +363,13 @@ impl<W: Write> ProtocolClient<W> {
             if !cancel_sent && cancel.is_some_and(CancelToken::is_cancelled) {
                 self.send_cancel(id, writes_data)?;
                 cancel_sent = true;
+                user_cancelled = Some(Instant::now());
+            }
+            if let Some(since) = user_cancelled
+                && since.max(last_activity).elapsed() >= self.timings.cancel_grace
+            {
+                self.state = ClientState::Unresponsive;
+                return Err(stall_error(writes_data, "the operation was cancelled, but the storage doesn't answer"));
             }
             match stalled_since {
                 None if last_activity.elapsed() >= self.timings.inactivity_timeout => {
@@ -580,15 +619,83 @@ mod tests {
         });
         let mut events = Vec::new();
         let result: TreeResult = client
-            .call(RequestOp::ListTree { handle: "h", hashes: false }, None, &mut |e| {
+            .call(RequestOp::ListTree { handle: "h", hashes: false, skip_damaged: false }, None, &mut |e| {
                 events.push(e);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(result, TreeResult { files: 1, dirs: 1, bytes: 5 });
+        assert_eq!(result, TreeResult { files: 1, dirs: 1, bytes: 5, damaged_entries: 0 });
         assert_eq!(events.len(), 3);
         let _: EmptyResult = client.call(RequestOp::Close { handle: "h" }, None, &mut no_events()).unwrap();
         assert_eq!(client.state(), ClientState::Ready);
+        worker.join().unwrap();
+    }
+
+    fn progress(id: &Value, files: u64, bytes: u64) -> Value {
+        json!({"v":1,"id":id,"event":"progress","filesDone":files,"filesTotal":0,"bytesDone":bytes,"bytesTotal":0})
+    }
+
+    /// Audit 2026-12-15, finding 10: a worker that waits for stalled storage can go on writing
+    /// the same counts. That's not a sign of life, so the operation still ends.
+    #[test]
+    fn progress_that_repeats_its_counts_is_a_stall() {
+        let timings = ClientTimings {
+            poll_interval: Duration::from_millis(10),
+            inactivity_timeout: Duration::from_millis(200),
+            cancel_grace: Duration::from_millis(200),
+        };
+        let (mut client, worker) = harness(timings, |mut lines, mut out| {
+            let id = lines.next_json().unwrap()["id"].clone();
+            // New counts keep it alive, for longer than the timeout.
+            for files in 0..8 {
+                send(&mut out, progress(&id, files, 0));
+                thread::sleep(Duration::from_millis(50));
+            }
+            // Then nothing moves any more.
+            for _ in 0..40 {
+                if out.write_all(&[serde_json::to_vec(&progress(&id, 7, 0)).unwrap(), vec![b'\n']].concat()).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let started = Instant::now();
+        let op = RequestOp::ListTree { handle: "h", hashes: true, skip_damaged: false };
+        let error = client.call::<TreeResult>(op, None, &mut no_events()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NetworkUnavailable, "{error}");
+        assert_eq!(client.state(), ClientState::Unresponsive);
+        assert!(started.elapsed() >= Duration::from_millis(600), "{:?}", started.elapsed());
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    /// A cancel always ends the call, also when the storage never answers again.
+    #[test]
+    fn a_cancel_is_never_waited_for_forever() {
+        let timings = ClientTimings { cancel_grace: Duration::from_millis(150), ..fast() };
+        let (mut client, worker) = harness(timings, |mut lines, mut out| {
+            let id = lines.next_json().unwrap()["id"].clone();
+            assert_eq!(lines.next_json().unwrap()["op"], "cancel");
+            for _ in 0..40 {
+                let line = [serde_json::to_vec(&progress(&id, 1, 1)).unwrap(), vec![b'\n']].concat();
+                if out.write_all(&line).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let cancel = CancelToken::new();
+        let later = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            later.cancel();
+        });
+        let op = RequestOp::ImportTree { handle: "h", source_root: "/s" };
+        let error = client.call::<TreeResult>(op, Some(&cancel), &mut no_events()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::WriteOutcomeUnknown, "{error}");
+        assert_eq!(client.state(), ClientState::Unresponsive);
+        canceller.join().unwrap();
+        drop(client);
         worker.join().unwrap();
     }
 
@@ -755,7 +862,11 @@ mod tests {
             send(&mut out, json!({"v":1,"id":req["id"],"ok":true,"result":{"files":"three"}}));
         });
         let err = client
-            .call::<TreeResult>(RequestOp::ExportTree { handle: "h", dest_root: "/d" }, None, &mut no_events())
+            .call::<TreeResult>(
+                RequestOp::ExportTree { handle: "h", dest_root: "/d", skip_damaged: false },
+                None,
+                &mut no_events(),
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::WriteOutcomeUnknown);
         assert_eq!(client.state(), ClientState::Broken);
@@ -769,7 +880,11 @@ mod tests {
             send(&mut out, json!({"v":1,"id":req["id"],"ok":true,"result":{"files":"three"}}));
         });
         let err = client
-            .call::<TreeResult>(RequestOp::ListTree { handle: "h", hashes: false }, None, &mut no_events())
+            .call::<TreeResult>(
+                RequestOp::ListTree { handle: "h", hashes: false, skip_damaged: false },
+                None,
+                &mut no_events(),
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal);
         assert_eq!(client.state(), ClientState::Broken);
@@ -783,7 +898,11 @@ mod tests {
             drop(out);
         });
         let err = client
-            .call::<EmptyResult>(RequestOp::ListTree { handle: "h", hashes: false }, None, &mut no_events())
+            .call::<EmptyResult>(
+                RequestOp::ListTree { handle: "h", hashes: false, skip_damaged: false },
+                None,
+                &mut no_events(),
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal);
         assert_eq!(client.state(), ClientState::Exited);
@@ -921,8 +1040,13 @@ mod tests {
             );
             send(&mut out, json!({"v":1,"id":next["id"],"ok":true,"result":{}}));
         });
-        let r: TreeResult =
-            client.call(RequestOp::ListTree { handle: "h", hashes: false }, Some(&token), &mut no_events()).unwrap();
+        let r: TreeResult = client
+            .call(
+                RequestOp::ListTree { handle: "h", hashes: false, skip_damaged: false },
+                Some(&token),
+                &mut no_events(),
+            )
+            .unwrap();
         assert_eq!(r.files, 0);
         let _: EmptyResult = client.call(RequestOp::Close { handle: "h" }, None, &mut no_events()).unwrap();
         assert_eq!(client.state(), ClientState::Ready);
@@ -947,7 +1071,11 @@ mod tests {
         });
         let started = Instant::now();
         let err = client
-            .call::<TreeResult>(RequestOp::ExportTree { handle: "h", dest_root: "/d" }, None, &mut no_events())
+            .call::<TreeResult>(
+                RequestOp::ExportTree { handle: "h", dest_root: "/d", skip_damaged: false },
+                None,
+                &mut no_events(),
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::WriteOutcomeUnknown);
         assert!(started.elapsed() >= Duration::from_millis(300));
@@ -1013,7 +1141,11 @@ mod tests {
             send(&mut out, json!({"v":1,"id":req["id"],"ok":false,"error":{"code":"CANCELLED","message":"cancelled"}}));
         });
         let err = client
-            .call::<TreeResult>(RequestOp::ListTree { handle: "h", hashes: true }, None, &mut no_events())
+            .call::<TreeResult>(
+                RequestOp::ListTree { handle: "h", hashes: true, skip_damaged: false },
+                None,
+                &mut no_events(),
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NetworkUnavailable);
         assert_eq!(client.state(), ClientState::Ready);
@@ -1058,9 +1190,11 @@ mod tests {
             send(&mut out, json!({"v":1,"id":req["id"],"event":"entry","path":"a","kind":"dir"}));
         });
         let err = client
-            .call::<TreeResult>(RequestOp::ListTree { handle: "h", hashes: false }, None, &mut |_| {
-                Err(LwError::internal("bad entry"))
-            })
+            .call::<TreeResult>(
+                RequestOp::ListTree { handle: "h", hashes: false, skip_damaged: false },
+                None,
+                &mut |_| Err(LwError::internal("bad entry")),
+            )
             .unwrap_err();
         assert_eq!(err.message, "bad entry");
         assert_eq!(client.state(), ClientState::Broken);

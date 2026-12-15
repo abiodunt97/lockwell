@@ -24,6 +24,19 @@ use std::pin::Pin;
 /// What [`requested`] resolves with when the console window of the controller closes
 /// (Windows only).
 pub const CONSOLE_CLOSE: &str = "console close";
+/// The reasons a logoff or a shutdown of Windows gives.
+#[cfg(windows)]
+const SESSION_END: [&str; 3] = ["logoff", "shutdown", "session end"];
+
+/// True for a reason after which Windows ends the controller within about 5 seconds. Never on
+/// macOS and Linux, which give more.
+pub fn is_hurried(why: &str) -> bool {
+    #[cfg(windows)]
+    let session_end = SESSION_END.contains(&why);
+    #[cfg(not(windows))]
+    let session_end = false;
+    session_end || why == CONSOLE_CLOSE
+}
 
 /// Resolves when the OS asks the controller to stop, with the name of what asked.
 pub fn requested() -> Pin<Box<dyn Future<Output = &'static str> + Send>> {
@@ -132,14 +145,21 @@ mod window {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+    use windows_sys::Win32::System::Threading::SetProcessShutdownParameters;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, TranslateMessage,
         WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
     };
 
-    /// How long `WM_ENDSESSION` waits for the locks. Windows shows its "apps are preventing
-    /// shutdown" screen meanwhile, with the reason below.
+    /// The longest `WM_ENDSESSION` waits for the locks. Windows ends a program without a visible
+    /// window after about 5 seconds, so the controller is done before that
+    /// ([`super::is_hurried`]). This only bounds the wait where Windows gives more.
     const END_SESSION_WAIT: Duration = Duration::from_secs(20);
+
+    /// Windows ends programs in the order of these levels, highest first. Apps have 0x280, so
+    /// they save and close their files on the drives before the controller locks. The engine's
+    /// workers have 0x180 (`Hardening.java`), so they're still there to unmount.
+    const SHUTDOWN_LEVEL: u32 = 0x200;
 
     struct Ending {
         notify: Arc<Notify>,
@@ -177,6 +197,10 @@ mod window {
     }
 
     fn run() {
+        // SAFETY: plain numbers. A refusal leaves the default order.
+        if unsafe { SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0) } == 0 {
+            tracing::warn!("Windows may end Lockwell before the apps that use its drives");
+        }
         let class = wide("LockwellControllerSessionEnd");
         // SAFETY: a null module name asks for this program's own module handle.
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };

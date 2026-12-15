@@ -15,6 +15,7 @@
 //! choice of default app wins over this registration.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr;
 
 use lockwell_core::{ErrorCode, LwError, LwResult};
@@ -26,7 +27,10 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 
-use crate::assoc::{DOCUMENT_TYPES, RegistryData, RegistryValue, windows_owned_trees};
+use crate::assoc::{
+    DOCUMENT_TYPES, RegistryData, RegistryValue, WINDOWS_APPLIES_TO, WINDOWS_LOCK_NOW_VERB, WINDOWS_NO_ITEM_QUERY,
+    WINDOWS_OPEN_UNLOCKED_VERB, windows_owned_trees, windows_unlocked_query,
+};
 use crate::win::wide_str;
 
 /// Root of the per-user class registrations.
@@ -253,10 +257,62 @@ fn remove_values(root_subkey: &str) -> LwResult<()> {
     Ok(())
 }
 
+/// Show the entries for an unlocked item on exactly the protected items at `items`: Open
+/// (their double-click action) and Lock, in place of Unlock. Every other protected item gets
+/// Unlock. It changes only the `AppliesTo` conditions
+/// ([`crate::assoc::windows_unlocked_query`]) of an existing registration below
+/// `HKCU\<root_subkey>`, and nothing when they're already right, so it can run often.
+///
+/// A ProgID registered without the Open entry, by an older build, is left alone: hiding its
+/// Unlock would make Lock the double-click action. The conditions change in an order that
+/// gives every item Unlock or Open at every moment, so a double-click never runs Lock or
+/// Remove protection, even while they change.
+pub fn show_unlocked(root_subkey: &str, items: &[PathBuf]) -> LwResult<()> {
+    check_root(root_subkey)?;
+    let unlocked = windows_unlocked_query(items);
+    let locked = (unlocked != WINDOWS_NO_ITEM_QUERY).then(|| format!("NOT ({unlocked})"));
+    for d in &DOCUMENT_TYPES {
+        let shell = join(root_subkey, &format!(r"{}\shell", d.prog_id));
+        let unlock_path = format!(r"{shell}\open");
+        let open_path = format!(r"{shell}\{WINDOWS_OPEN_UNLOCKED_VERB}");
+        let lock_path = format!(r"{shell}\{WINDOWS_LOCK_NOW_VERB}");
+        let (Some(unlock), Some(open), Some(lock)) =
+            (open_key(&unlock_path)?, open_key(&open_path)?, open_key(&lock_path)?)
+        else {
+            continue;
+        };
+        let condition = |path: &str| read_string(path, Some(WINDOWS_APPLIES_TO));
+        let open_before = condition(&open_path)?;
+        if condition(&unlock_path)? == locked
+            && open_before.as_deref() == Some(unlocked.as_str())
+            && condition(&lock_path)?.as_deref() == Some(unlocked.as_str())
+        {
+            continue;
+        }
+        let set = |key: &Key, query: String| set_value(key, Some(WINDOWS_APPLIES_TO), &RegistryData::String(query));
+        // 1. Open on the items unlocked before and now, so the next step leaves none without
+        //    Unlock or Open.
+        let before = open_before.unwrap_or_else(|| WINDOWS_NO_ITEM_QUERY.to_owned());
+        if before != unlocked {
+            set(&open, format!("({before}) OR ({unlocked})"))?;
+        }
+        // 2. Unlock on every item that isn't unlocked now.
+        match &locked {
+            Some(query) => set(&unlock, query.clone())?,
+            None => delete_value(&unlock, Some(WINDOWS_APPLIES_TO))?,
+        }
+        // 3. Open and Lock on the items unlocked now.
+        set(&open, unlocked.clone())?;
+        set(&lock, unlocked.clone())?;
+    }
+    Ok(())
+}
+
 /// Register the desktop app at `desktop_exe` below `HKCU\<root_subkey>`
 /// ([`crate::assoc::windows_desktop_registration`]): both document types and the "Lock
-/// folder..." and "Lock file..." verbs. It replaces whatever Lockwell registered there
-/// before, so on a machine registered by an older build every verb runs the desktop app.
+/// folder" and "Lock file" verbs. It replaces whatever Lockwell registered there before, so
+/// on a machine registered by an older build every verb runs the desktop app. Every item
+/// counts as locked until the controller says which are unlocked ([`show_unlocked`]).
 pub fn register_desktop(root_subkey: &str, desktop_exe: &std::path::Path) -> LwResult<()> {
     let values = crate::assoc::windows_desktop_registration(desktop_exe)?;
     replace_registry(root_subkey, &values)
@@ -434,18 +490,22 @@ mod tests {
         let values = windows_desktop_registration(exe).unwrap();
         apply_registry(&root.0, &values).unwrap();
         for prog_id in ["Lockwell.ProtectedFolder", "Lockwell.ProtectedFile"] {
-            for (verb_key, verb) in [
-                ("open", "open"),
-                ("Lockwell.LockNow", "lock"),
-                ("Lockwell.ChangePassword", "change-password"),
-                ("Lockwell.RemoveProtection", "restore"),
+            for (verb_key, verb, label) in [
+                ("open", "open", "Unlock"),
+                ("Lockwell.Open", "open", "Open"),
+                ("Lockwell.LockNow", "lock", "Lock"),
+                ("Lockwell.RemoveProtection", "restore", "Remove protection"),
             ] {
+                let key = join(&root.0, &format!(r"{prog_id}\shell\{verb_key}"));
                 assert_eq!(
-                    read_string(&join(&root.0, &format!(r"{prog_id}\shell\{verb_key}\command")), None).unwrap(),
+                    read_string(&format!(r"{key}\command"), None).unwrap(),
                     Some(format!("\"{}\" {verb} \"%1\"", exe.display())),
                     "{prog_id} {verb}"
                 );
+                assert_eq!(read_string(&key, None).unwrap().as_deref(), Some(label));
+                assert_eq!(read_string(&key, Some("Icon")).unwrap(), Some(format!("\"{}\",0", exe.display())));
             }
+            assert!(!key_exists(&join(&root.0, &format!(r"{prog_id}\shell\Lockwell.ChangePassword"))).unwrap());
             assert_eq!(
                 read_string(&join(&root.0, &format!(r"{prog_id}\DefaultIcon")), None).unwrap(),
                 Some(format!("\"{}\",0", exe.display()))
@@ -467,7 +527,7 @@ mod tests {
         assert_eq!(
             read_string(&join(&root.0, r"*\shell\Lockwell.LockFile"), Some("AppliesTo")).unwrap(),
             Some(crate::assoc::windows_not_a_launcher_query()),
-            "Lock file… stays off protected items"
+            "Lock file stays off protected items"
         );
         assert_eq!(read_string(&join(&root.0, ".lwfile"), None).unwrap().as_deref(), Some("Lockwell.ProtectedFile"));
         assert!(!key_exists(&join(&root.0, r".lwfolder\UserChoice")).unwrap());
@@ -661,10 +721,7 @@ mod tests {
         }
         for prog_id in ["Lockwell.ProtectedFolder", "Lockwell.ProtectedFile"] {
             let shell = join(&root.0, &format!(r"{prog_id}\shell"));
-            assert_eq!(
-                subkeys(&shell),
-                ["Lockwell.ChangePassword", "Lockwell.LockNow", "Lockwell.RemoveProtection", "open"]
-            );
+            assert_eq!(subkeys(&shell), ["Lockwell.LockNow", "Lockwell.Open", "Lockwell.RemoveProtection", "open"]);
             for verb in subkeys(&shell) {
                 let command = read_string(&format!(r"{shell}\{verb}\command"), None).unwrap().unwrap();
                 assert!(command.starts_with(r#""C:\Lockwell\lockwell-desktop.exe" "#), "{prog_id} {verb}: {command}");
@@ -686,6 +743,62 @@ mod tests {
         apply_registry(&root.0, &console).unwrap();
         assert!(register_desktop(&root.0, Path::new(r"C:\100%1\lockwell-desktop.exe")).is_err());
         assert!(key_exists(&join(&root.0, "Lockwell.ProtectedFolder")).unwrap(), "nothing removed");
+    }
+
+    /// The `AppliesTo` condition of `verb` on `prog_id`, `None` when there's none.
+    fn condition(root: &TestRoot, prog_id: &str, verb: &str) -> Option<String> {
+        read_string(&join(&root.0, &format!(r"{prog_id}\shell\{verb}")), Some(WINDOWS_APPLIES_TO)).unwrap()
+    }
+
+    #[test]
+    fn unlocked_items_get_open_and_lock_in_place_of_unlock() {
+        let root = TestRoot::new();
+        register_desktop(&root.0, Path::new(r"C:\Lockwell\lockwell-desktop.exe")).unwrap();
+        let folders = "Lockwell.ProtectedFolder";
+        // Registered, every item counts as locked.
+        assert_eq!(condition(&root, folders, "open"), None);
+        assert_eq!(condition(&root, folders, "Lockwell.Open").as_deref(), Some(WINDOWS_NO_ITEM_QUERY));
+        assert_eq!(condition(&root, folders, "Lockwell.LockNow").as_deref(), Some(WINDOWS_NO_ITEM_QUERY));
+
+        let items = [PathBuf::from(r"\\?\C:\Users\Sam\Tax.lwfolder"), PathBuf::from(r"C:\Users\Sam\Scan.pdf.lwfile")];
+        show_unlocked(&root.0, &items).unwrap();
+        let unlocked = r#"System.ItemPathDisplay:="C:\Users\Sam\Tax.lwfolder" OR System.ItemPathDisplay:="C:\Users\Sam\Scan.pdf.lwfile""#;
+        for prog_id in ["Lockwell.ProtectedFolder", "Lockwell.ProtectedFile"] {
+            assert_eq!(condition(&root, prog_id, "open"), Some(format!("NOT ({unlocked})")));
+            assert_eq!(condition(&root, prog_id, "Lockwell.Open").as_deref(), Some(unlocked));
+            assert_eq!(condition(&root, prog_id, "Lockwell.LockNow").as_deref(), Some(unlocked));
+            assert_eq!(
+                condition(&root, prog_id, "Lockwell.RemoveProtection"),
+                None,
+                "Remove protection is on every item"
+            );
+        }
+        // The same items again change nothing.
+        show_unlocked(&root.0, &items).unwrap();
+        assert_eq!(condition(&root, folders, "Lockwell.Open").as_deref(), Some(unlocked));
+
+        // All locked again: back to how registering left it.
+        show_unlocked(&root.0, &[]).unwrap();
+        assert_eq!(condition(&root, folders, "open"), None);
+        assert_eq!(condition(&root, folders, "Lockwell.Open").as_deref(), Some(WINDOWS_NO_ITEM_QUERY));
+        assert_eq!(condition(&root, folders, "Lockwell.LockNow").as_deref(), Some(WINDOWS_NO_ITEM_QUERY));
+    }
+
+    /// An older build's registration has no Open entry, so its Unlock stays on every item:
+    /// hiding it would make Lock the double-click action. Without a registration nothing is
+    /// written.
+    #[test]
+    fn a_registration_without_open_is_left_alone() {
+        let root = TestRoot::new();
+        show_unlocked(&root.0, &[PathBuf::from(r"C:\Tax.lwfolder")]).unwrap();
+        assert!(!key_exists(&root.0).unwrap(), "no registration, nothing written");
+        apply_registry(&root.0, &windows_registration(Path::new(r"C:\Lockwell\lockwell.exe")).unwrap()).unwrap();
+        show_unlocked(&root.0, &[PathBuf::from(r"C:\Tax.lwfolder")]).unwrap();
+        for prog_id in ["Lockwell.ProtectedFolder", "Lockwell.ProtectedFile"] {
+            assert_eq!(condition(&root, prog_id, "open"), None);
+            assert_eq!(condition(&root, prog_id, "Lockwell.LockNow"), None);
+        }
+        assert!(show_unlocked(r"Software\Microsoft", &[]).is_err());
     }
 
     #[test]

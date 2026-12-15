@@ -128,10 +128,10 @@ what was checked. From 2026-12-16 it's an ordinary pin.
 The worker's artifacts are pinned by hash too, like `Cargo.lock` and `package-lock.json`.
 `engine/cryptomator-worker/.mvn/checksums/checksums.sha256` holds the SHA-256 of every file
 the build resolves: dependencies, plugins, the test plugins' providers and all their POMs.
-`scripts/build-worker.sh`, which CI runs, turns on Maven's own check (the resolver's trusted
-checksums, Maven 3.9 or later): a file with another hash, or one that isn't listed, fails the
-build, also when it's already in `~/.m2`. A plain `mvn verify` in the worker folder doesn't
-check. After changing a version in `pom.xml`:
+`engine/cryptomator-worker/.mvn/maven.config` turns on Maven's own check (the resolver's trusted
+checksums, Maven 3.9.2 or later) for both build scripts and for `mvn` in the worker folder: a
+file with another hash, or one that isn't listed, fails the build, also when it's already in
+`~/.m2`. After changing a version in `pom.xml`:
 
 ```sh
 bash scripts/build-worker.sh --update-pins
@@ -203,8 +203,8 @@ mvn -B verify
 `engine/cryptomator-worker/target/lockwell-worker.jar` and then runs the
 integration tests against that jar as a child process.
 
-The jar contains upstream AGPLv3 code. Don't share it outside the development team. See
-[licensing-gate.md](licensing-gate.md).
+The jar contains upstream AGPLv3 code. Share it only in a release that meets
+[licensing-gate.md](licensing-gate.md), which comes with its notices and source.
 
 The worker contract is [engine-worker-protocol.md](engine-worker-protocol.md).
 
@@ -287,7 +287,17 @@ approval, so their mount tests skip and FSKit mounts are tested only on a develo
   [native/macos-finder/README.md](../native/macos-finder/README.md).
 - Linux: `target/debug/lockwell register-shell` registers `lockwell-desktop` from the same
   folder for your user. `unregister-shell` removes it. See
-  [packaging/linux/README.md](../packaging/linux/README.md).
+  [packaging/linux/README.md](../packaging/linux/README.md). The file manager starts it
+  without the `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR` that `dev-env.sh` set in your
+  terminal, so its entries fail with "the bundled Java runtime wasn't found next to
+  Lockwell". Test them with an installer build instead.
+- Windows: the same goes for `target\debug\lockwell.exe register-shell`. File Explorer
+  doesn't have `dev-env.ps1`'s paths, so test its entries with the setup program, which
+  replaces a debug build's entries.
+- Installers: `scripts/build-installer.ps1` on Windows and `scripts/build-installer.sh` on
+  macOS and Linux build release installers with a bundled Java runtime. See "Build the setup
+  programs" in the [README](../README.md#build-the-setup-programs). Releases come from
+  `.github/workflows/release.yml` ([releasing.md](releasing.md)).
 
 Point `LOCKWELL_HOME` at a short folder (for example under `/tmp`) when you try things by
 hand: the controller's socket path must fit in 103 bytes, and the macOS temp folder is too

@@ -5,7 +5,7 @@
 
     <groupId>dev.lockwell</groupId>
     <artifactId>lockwell-worker</artifactId>
-    <version>0.1.0</version>
+    <version>1.4.0</version>
     <packaging>jar</packaging>
     <name>Lockwell engine worker</name>
     <description>
@@ -27,10 +27,19 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <maven.compiler.release>25</maven.compiler.release>
+        <!-- The folder in target the classes go to (the test classes next to it, with "test-").
+             scripts/build-worker.* use one of their own: an editor's Java support (Eclipse, VS
+             Code) compiles into target/classes as well, also code it can't resolve, and Maven
+             takes class files newer than their source for up to date and packs them. -->
+        <worker.classes>classes</worker.classes>
 
         <!-- Runtime dependencies. Versions are pinned exactly. -->
-        <cryptofs.version>2.8.0</cryptofs.version>
-        <cryptolib.version>2.2.0</cryptolib.version>
+        <!-- Never go back below cryptofs 2.12.1 (2026-11-23): 2.8.0 could make a saved file
+             unreadable for good and freeze the drive (docs/audit-2026-12-15.md, finding 1).
+             CryptofsDataSafetyTest holds each of those bugs. 2.12.1 needs cryptolib 2.4.0
+             (2026-10-26). Both were signed with the Cryptomator release key named below. -->
+        <cryptofs.version>2.12.1</cryptofs.version>
+        <cryptolib.version>2.4.0</cryptolib.version>
         <integrations-api.version>1.10.1</integrations-api.version>
         <!-- 7.1.0 (2026-12-02) and the jfuse 0.8.1 it brings (2026-12-01) were taken before they
              were 14 days old (docs/dev-setup.md, section 2b), because macOS editing through
@@ -149,6 +158,8 @@
 
     <build>
         <finalName>lockwell-worker</finalName>
+        <outputDirectory>${project.build.directory}/${worker.classes}</outputDirectory>
+        <testOutputDirectory>${project.build.directory}/test-${worker.classes}</testOutputDirectory>
         <resources>
             <resource>
                 <directory>src/main/resources</directory>

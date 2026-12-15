@@ -9,9 +9,13 @@
 //! | `mime/packages/lockwell.xml` | The 2 MIME types and their `*.lwfolder` and `*.lwfile` globs |
 //! | `icons/hicolor/256x256/apps/lockwell.png` | The icon the desktop entry names |
 //! | `lockwell/file-manager-action` | The script every file manager entry below runs ([`crate::assoc::file_manager_action_script`]) |
-//! | `nautilus/scripts/…` | Nautilus (GNOME Files): right-click, Scripts, Lock with Lockwell…, Unlock with Lockwell and Lock now with Lockwell |
-//! | `kio/servicemenus/lockwell-*.desktop` | Dolphin (KDE): Lock folder…, Lock file…, and Unlock, Lock now, Change password… and Remove protection… on protected items |
+//! | `nautilus/scripts/…` | Nautilus (GNOME Files): right-click, Scripts, Lock with Lockwell, Unlock with Lockwell and Remove protection with Lockwell |
+//! | `kio/servicemenus/lockwell-*.desktop` | Dolphin (KDE): Lock folder, Lock file, and Unlock, Lock and Remove protection on protected items, each with the app's icon |
 //! | `nemo/actions/lockwell-*.nemo_action` | Nemo (Cinnamon): the same entries as Dolphin |
+//!
+//! These file managers can't show an entry on 1 file and not on another, so a protected item
+//! gets both Unlock and Lock whether it's locked or not. Unlock on an unlocked item shows its
+//! unlocked view.
 //!
 //! The data comes from [`crate::assoc`]. After writing, the MIME and desktop databases are
 //! refreshed and Lockwell is made the default for its own 2 types, each with the usual
@@ -43,14 +47,15 @@ const ICON_PNG: &[u8] = include_bytes!("../../../apps/desktop/src-tauri/icons/ic
 /// [`dolphin_service_menus`] and [`nemo_actions`], so unregistering finds every one even
 /// when the script's path can't be written into them.
 const DOLPHIN_FILES: [&str; 3] = ["lockwell-folder.desktop", "lockwell-file.desktop", "lockwell-item.desktop"];
-const NEMO_FILES: [&str; 6] = [
+const NEMO_FILES: [&str; 5] = [
     "lockwell-lock-folder.nemo_action",
     "lockwell-lock-file.nemo_action",
     "lockwell-unlock.nemo_action",
     "lockwell-lock-now.nemo_action",
-    "lockwell-change-password.nemo_action",
     "lockwell-remove-protection.nemo_action",
 ];
+/// Nemo actions older builds wrote, removed on registration and unregistration.
+const LEGACY_NEMO_FILES: [&str; 1] = ["lockwell-change-password.nemo_action"];
 
 /// The name of the lists of default apps, which unregistering takes Lockwell out of.
 const MIMEAPPS_FILE: &str = "mimeapps.list";
@@ -126,7 +131,7 @@ impl XdgFiles {
         let scripts = NAUTILUS_SCRIPTS.iter().map(|(name, _)| *name).chain(LEGACY_NAUTILUS_SCRIPTS);
         files.extend(scripts.map(|name| self.nautilus_scripts().join(name)));
         files.extend(DOLPHIN_FILES.iter().map(|name| self.dolphin_menus().join(name)));
-        files.extend(NEMO_FILES.iter().map(|name| self.nemo_actions().join(name)));
+        files.extend(NEMO_FILES.iter().chain(&LEGACY_NEMO_FILES).map(|name| self.nemo_actions().join(name)));
         files
     }
 
@@ -198,6 +203,9 @@ pub(crate) fn write_files(files: &XdgFiles, desktop_exe: &Path) -> LwResult<Vec<
     }
     for name in LEGACY_NAUTILUS_SCRIPTS {
         remove_file(&files.nautilus_scripts().join(name))?;
+    }
+    for name in LEGACY_NEMO_FILES {
+        remove_file(&files.nemo_actions().join(name))?;
     }
     if let Some((dolphin, nemo)) = menus {
         // KIO only runs service menus in the user's folder that are executable.
@@ -388,7 +396,7 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
-    use crate::assoc::{ACTION_PROTECT, CMD_LOCK, CMD_OPEN};
+    use crate::assoc::{ACTION_LOCK_ANY, CMD_OPEN, CMD_RESTORE};
 
     fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
         move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| OsString::from(v))
@@ -431,12 +439,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let files = files_in(tmp.path());
         let exe = Path::new("/opt/lockwell/lockwell-desktop");
-        // An older build's script, which locked a protected item now under the name "Lock".
-        let legacy = files.nautilus_scripts().join("Lock with Lockwell");
-        std::fs::create_dir_all(files.nautilus_scripts()).unwrap();
-        std::fs::write(&legacy, b"#!/bin/sh\n").unwrap();
+        // Older builds' entries, with names this build no longer uses.
+        let legacy = [
+            files.nautilus_scripts().join("Lock with Lockwell\u{2026}"),
+            files.nautilus_scripts().join("Lock now with Lockwell"),
+            files.nemo_actions().join("lockwell-change-password.nemo_action"),
+        ];
+        for old in &legacy {
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::fs::write(old, b"#!/bin/sh\n").unwrap();
+        }
         assert_eq!(write_files(&files, exe).unwrap(), Vec::<String>::new());
-        assert!(!legacy.exists(), "the old script is gone");
+        for old in &legacy {
+            assert!(!old.exists(), "{} is gone", old.display());
+        }
         let entry = std::fs::read_to_string(files.desktop_file()).unwrap();
         assert!(entry.contains("\nExec=\"/opt/lockwell/lockwell-desktop\" %f\n"), "{entry}");
         assert_eq!(std::fs::read_to_string(files.mime_package()).unwrap(), linux_mime_xml());
@@ -504,7 +520,7 @@ mod tests {
         assert_eq!(dolphin, DOLPHIN_FILES);
         let nemo: Vec<&str> = nemo_actions(helper).unwrap().into_iter().map(|(name, _)| name).collect();
         assert_eq!(nemo, NEMO_FILES);
-        assert_eq!(NAUTILUS_SCRIPTS.map(|(_, action)| action), [ACTION_PROTECT, CMD_OPEN, CMD_LOCK]);
+        assert_eq!(NAUTILUS_SCRIPTS.map(|(_, action)| action), [ACTION_LOCK_ANY, CMD_OPEN, CMD_RESTORE]);
     }
 
     /// A data folder whose path a menu's Exec line can't hold still gets everything else.

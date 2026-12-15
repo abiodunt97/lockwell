@@ -10,8 +10,14 @@ Windows:
     lockwell                    the CLI and the controller
     lockwell-desktop            the app
     engine/lockwell-worker.jar
+    engine/lockwell-worker.aot  the worker's startup cache (optional, see below)
     runtime/bin/java            a Java 25 runtime (a JRE, or one made with jlink)
 ```
+
+The installer's build makes `lockwell-worker.aot` with `scripts/worker_aot.py` when `python3`
+is on PATH: a Java ahead-of-time cache that starts the worker about half a second sooner. Java
+uses it only with the exact runtime and jar it was made from, so it's left out of an install
+by hand with another runtime. Without it Lockwell works the same, only slower to start.
 
 A release build only ever starts the runtime and worker in that folder. Debug builds also
 honour `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR`.
@@ -19,6 +25,37 @@ honour `LOCKWELL_JAVA` and `LOCKWELL_WORKER_JAR`.
 The desktop app needs WebKitGTK 4.1 and GTK 3 at run time (`libwebkit2gtk-4.1-0` on
 Ubuntu 24.04). File dialogs go through the XDG desktop portal, which GNOME and KDE
 provide. Mounting needs FUSE 3 (`fuse3`) and access to `/dev/fuse`.
+
+## The installer
+
+`scripts/build-installer.sh` on Linux builds `target/installer/lockwell-<version>-linux-<arch>.run`:
+[`setup.sh`](setup.sh), a line `__LOCKWELL_PAYLOAD__`, and a `.tar.gz` of the install folder
+above with a runtime trimmed by jlink, `LICENSE.txt` and `NOTICE.md`. The release workflow
+builds it on Ubuntu 22.04, for x86_64 and aarch64, so it needs glibc 2.35 or later. Before
+packing, the script runs `lockwell doctor`
+from that folder. `sudo sh` on the file:
+
+1. offers FUSE 3 and WebKitGTK 4.1 when they're missing, with apt, dnf, zypper or pacman,
+2. stops Lockwell when it runs from `/opt/lockwell` (`/proc/*/exe` names `lockwell` or
+   `runtime/bin/java` there), if the user agrees: it ends the app, runs
+   `lockwell shutdown --unattended` as the user and waits up to 30 seconds. The option keeps
+   lost-change warnings as notices for the app. A Lockwell from before it answers with exit
+   code 2 and gets `lockwell shutdown`. It's asked again every 10 seconds, because it refuses
+   while an operation is still being undone,
+3. swaps in `/opt/lockwell`, owned by root, and links `lockwell` and `lockwell-desktop` into
+   `/usr/local/bin` (a file there that isn't a link stays),
+4. runs `lockwell register-shell` as the user who ran sudo, with `XDG_RUNTIME_DIR` set to
+   `/run/user/<uid>`. Lockwell refuses to run as root.
+
+It keeps itself, without the files, as `/opt/lockwell/setup.sh`. `sudo /opt/lockwell/uninstall`
+says that locked items stay locked and what opens them, asks, stops Lockwell the same way,
+runs `unregister-shell` as the user, and removes the folder and the 2 links. Questions need a
+terminal: without one, every answer is no, except that an uninstall goes on when Lockwell
+isn't running. The binaries need the glibc of the system that built them, or newer.
+
+Setup and uninstall show a silver padlock banner in colour terminals at least 44 columns
+wide that support 256 colours or true colour. Narrow terminals, plain terminals and logs
+get a single text heading. Set `NO_COLOR` in the installer's environment to force plain text.
 
 ## Registration for 1 user
 
@@ -35,9 +72,9 @@ rights:
 | `mime/packages/lockwell.xml` | The types `application/x-lockwell-folder` and `application/x-lockwell-file` |
 | `icons/hicolor/256x256/apps/lockwell.png` | The icon |
 | `lockwell/file-manager-action` | The script every file manager entry below runs |
-| `nautilus/scripts/Lock with Lockwell…`, `Unlock with Lockwell`, `Lock now with Lockwell` | Nautilus (GNOME Files): right-click, **Scripts** |
+| `nautilus/scripts/Lock with Lockwell`, `Unlock with Lockwell`, `Remove protection with Lockwell` | Nautilus (GNOME Files): right-click, **Scripts** |
 | `kio/servicemenus/lockwell-folder.desktop`, `lockwell-file.desktop`, `lockwell-item.desktop` | Dolphin (KDE Plasma 5.24 and later, KIO 5.85): right-click, **Actions** |
-| `nemo/actions/lockwell-*.nemo_action` (6 files) | Nemo (Cinnamon): right-click |
+| `nemo/actions/lockwell-*.nemo_action` (5 files) | Nemo (Cinnamon): right-click |
 
 Then it runs `update-mime-database`, `update-desktop-database` and
 `xdg-mime default lockwell.desktop` for the 2 types, each only if it's installed. The
@@ -48,24 +85,32 @@ those, the Dolphin and Nemo entries are left out (their `Exec` lines can't hold 
 
 ### The right-click entries
 
-Each entry says what it does on the item it's shown for. "Lock" always means protecting a
-folder or file, "Lock now" closing an unlocked item, as on Windows and macOS.
+Each entry says what it does on the item it's shown for, with no "…". "Lock folder" and
+"Lock file" protect a folder or file, "Lock" closes an unlocked item, as on Windows and
+macOS. Dolphin and Nemo show the app's icon beside each entry. Nautilus scripts can't have
+one. Change password is in the app's main window, not in these menus.
 
 | File manager | Ordinary folder | Ordinary file | Protected item (`.lwfolder`, `.lwfile`) |
 | --- | --- | --- | --- |
-| Dolphin | Lock folder… | Lock file… | Unlock, Lock now, Change password…, Remove protection… |
-| Nemo | Lock folder… | Lock file… | Unlock, Lock now, Change password…, Remove protection… |
-| Nautilus, under Scripts | Lock with Lockwell… | Lock with Lockwell… | Unlock with Lockwell, Lock now with Lockwell |
+| Dolphin | Lock folder | Lock file | Unlock, Lock, Remove protection |
+| Nemo | Lock folder | Lock file | Unlock, Lock, Remove protection |
+| Nautilus, under Scripts | Lock with Lockwell | Lock with Lockwell | Lock with Lockwell, Unlock with Lockwell, Remove protection with Lockwell |
 
-Dolphin leaves the protected item types out of "Lock file…" (`ExcludeServiceTypes`), and
+On Windows and macOS a locked item offers only Unlock and an unlocked one only Lock. These
+file managers can't show an entry on 1 file and not on another, so a protected item gets
+both. Unlock on an unlocked item shows its unlocked view, and Lock on a locked item says
+it's locked. Nautilus's "Lock with Lockwell" protects a folder or a file and locks a
+protected item.
+
+Dolphin leaves the protected item types out of "Lock file" (`ExcludeServiceTypes`), and
 shows the entries only for 1 local item (`X-KDE-MaxNumberOfUrls=1`,
 `X-KDE-Protocols=file`). Nemo shows them for 1 item, but can't leave the protected types out
-of "Lock file…". Nautilus shows every script for every item. Where an entry can't be hidden,
+of "Lock file". Nautilus shows every script for every item. Where an entry can't be hidden,
 the script refuses the wrong kind of item with a message that names the right entry.
 
 The script (`file-manager-action`) gets the action and the selection. It runs the desktop
-app with `protect-folder`, `protect-file`, `open`, `lock`, `change-password` or `restore`
-and the item's full path as 1 argument, never as part of a command. It refuses, with a
+app with `protect-folder`, `protect-file`, `open`, `lock` or `restore` and the item's full
+path as 1 argument, never as part of a command. It refuses, with a
 message instead of doing nothing:
 
 - more than 1 selected item (Lockwell works on 1 at a time),

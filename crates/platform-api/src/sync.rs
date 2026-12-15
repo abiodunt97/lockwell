@@ -36,12 +36,66 @@
 //!   its settings (`$XDG_CONFIG_HOME/onedrive/config`), or `~/OneDrive` once it's set up
 //!   ([`linux_onedrive_root`]).
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long [`sync_service`] keeps an answer for a folder. Looking lists every folder above an
+/// item, and the desktop app's list asks about each locked item again and again. Short enough
+/// that a sync service that starts copying a folder is soon noticed.
+const ANSWER_KEPT: Duration = Duration::from_secs(120);
+
+/// The answers of [`sync_service`], per folder.
+type Answers = Mutex<HashMap<PathBuf, Answer>>;
+
+struct Answer {
+    at: Instant,
+    /// When the folder itself last changed: a sync service that puts its marker in it is
+    /// noticed at once.
+    changed: SystemTime,
+    service: Option<String>,
+}
 
 /// The name of the sync service that copies the folder `dir` (or a folder above it) to
-/// other devices, or `None` when none is found.
+/// other devices, or `None` when none is found. The answer is at most [`ANSWER_KEPT`] old.
 pub fn sync_service(dir: &Path) -> Option<String> {
+    static ANSWERS: LazyLock<Answers> = LazyLock::new(Mutex::default);
+    kept_answer(&ANSWERS, dir, Instant::now(), || sync_service_now(dir))
+}
+
+/// The answer for `dir`: the kept one while it's younger than [`ANSWER_KEPT`] and the folder
+/// hasn't changed since, else what `look` finds now. A folder that can't be read, and one
+/// whose real place isn't known ([`UNRESOLVED`]), is looked at every time: a share that's away
+/// for a moment mustn't decide anything for minutes. Nothing is read while the answers are
+/// held, so a share that doesn't answer never holds up other folders.
+fn kept_answer(answers: &Answers, dir: &Path, now: Instant, look: impl FnOnce() -> Option<String>) -> Option<String> {
+    let changed = std::fs::metadata(dir).and_then(|md| md.modified()).ok();
+    let held = || answers.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut answers = held();
+        answers.retain(|_, answer| now.saturating_duration_since(answer.at) < ANSWER_KEPT);
+        if let Some(answer) = answers.get(dir)
+            && Some(answer.changed) == changed
+        {
+            return answer.service.clone();
+        }
+    }
+    let service = look();
+    match changed {
+        Some(changed) if service.as_deref() != Some(UNRESOLVED) => {
+            held().insert(dir.to_path_buf(), Answer { at: now, changed, service: service.clone() });
+        }
+        _ => {
+            held().remove(dir);
+        }
+    }
+    service
+}
+
+/// [`sync_service`], looked up now.
+pub(crate) fn sync_service_now(dir: &Path) -> Option<String> {
     #[cfg(windows)]
     if let Some(name) = windows::sync_root_provider(dir) {
         return Some(name);
@@ -607,39 +661,96 @@ mod tests {
         None
     }
 
+    /// The app's list asks for the same folders again and again. The answer is looked up once,
+    /// then again after [`ANSWER_KEPT`], when the folder changed, and always while it isn't
+    /// certain.
+    #[test]
+    fn an_answer_is_kept_for_a_few_minutes_per_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (work, home) = (tmp.path().join("Work"), tmp.path().join("Home"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let answers = Answers::default();
+        let looks = std::cell::Cell::new(0);
+        let ask = |dir: &Path, now: Instant, found: Option<&str>| {
+            kept_answer(&answers, dir, now, || {
+                looks.set(looks.get() + 1);
+                found.map(str::to_owned)
+            })
+        };
+        let start = Instant::now();
+        assert_eq!(ask(&work, start, None), None);
+        assert_eq!(ask(&work, start + ANSWER_KEPT / 2, Some("Dropbox")), None, "kept");
+        assert_eq!(looks.get(), 1);
+        assert_eq!(ask(&home, start, Some("Syncthing")).as_deref(), Some("Syncthing"), "each folder has its own");
+        assert_eq!(looks.get(), 2);
+        // A sync service that started meanwhile is found once the answer is old.
+        assert_eq!(ask(&work, start + ANSWER_KEPT, Some("Dropbox")).as_deref(), Some("Dropbox"));
+        assert_eq!(looks.get(), 3);
+
+        // A marker in the folder itself changes the folder, so it's found at once. Some file
+        // systems only count time in steps of a few milliseconds.
+        let later = start + ANSWER_KEPT + Duration::from_secs(1);
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::create_dir(work.join(".stfolder")).unwrap();
+        assert_eq!(ask(&work, later, Some("Syncthing")).as_deref(), Some("Syncthing"));
+        assert_eq!(looks.get(), 4);
+
+        // Never kept: a folder that's gone or can't be read, and a place that isn't known.
+        let gone = tmp.path().join("Gone");
+        for _ in 0..2 {
+            assert_eq!(ask(&gone, later, None), None);
+            assert_eq!(ask(&home, start + ANSWER_KEPT, Some(UNRESOLVED)).as_deref(), Some(UNRESOLVED));
+        }
+        assert_eq!(looks.get(), 8);
+    }
+
+    /// The kept answers are behind the function everyone calls.
+    #[test]
+    fn sync_service_keeps_its_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = tmp.path().join("Shared").join("Work");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(sync_service(&inner), None);
+        // In the folder above, so the item's own folder doesn't change.
+        std::fs::write(tmp.path().join("Shared").join(".dropbox"), b"{}").unwrap();
+        assert_eq!(sync_service(&inner), None, "the answer is still young");
+        assert_eq!(sync_service_now(&inner).as_deref(), Some("Dropbox"));
+    }
+
     #[test]
     fn markers_in_the_folder_or_above_are_found() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Dropbox");
         let inner = root.join("Work").join("Taxes");
         std::fs::create_dir_all(&inner).unwrap();
-        assert_eq!(sync_service(&inner), None);
+        assert_eq!(sync_service_now(&inner), None);
         std::fs::write(root.join(".dropbox"), b"{}").unwrap();
-        assert_eq!(sync_service(&inner).as_deref(), Some("Dropbox"));
-        assert_eq!(sync_service(&root).as_deref(), Some("Dropbox"));
+        assert_eq!(sync_service_now(&inner).as_deref(), Some("Dropbox"));
+        assert_eq!(sync_service_now(&root).as_deref(), Some("Dropbox"));
 
         let other = tmp.path().join("Shared");
         std::fs::create_dir_all(other.join(".stfolder")).unwrap();
-        assert_eq!(sync_service(&other).as_deref(), Some("Syncthing"));
+        assert_eq!(sync_service_now(&other).as_deref(), Some("Syncthing"));
 
         let mirror = tmp.path().join("Mirror");
         std::fs::create_dir_all(mirror.join(".tmp.drivedownload")).unwrap();
-        assert_eq!(sync_service(&mirror.join("Taxes")).as_deref(), Some("Google Drive"));
+        assert_eq!(sync_service_now(&mirror.join("Taxes")).as_deref(), Some("Google Drive"));
     }
 
     #[test]
     fn known_locations_are_found() {
         let cloud = Path::new("/Users/someone/Library/CloudStorage/GoogleDrive-someone@example.com/My Drive");
-        assert_eq!(sync_service(cloud).as_deref(), Some("Google Drive"));
+        assert_eq!(sync_service_now(cloud).as_deref(), Some("Google Drive"));
         let onedrive = Path::new("/Users/someone/Library/CloudStorage/OneDrive-Personal/Documents");
-        assert_eq!(sync_service(onedrive).as_deref(), Some("OneDrive"));
+        assert_eq!(sync_service_now(onedrive).as_deref(), Some("OneDrive"));
         let icloud = Path::new("/Users/someone/Library/Mobile Documents/com~apple~CloudDocs/Notes");
-        assert_eq!(sync_service(icloud).as_deref(), Some("iCloud Drive"));
+        assert_eq!(sync_service_now(icloud).as_deref(), Some("iCloud Drive"));
         // Typed in another case than the volume keeps, which macOS's volumes accept.
         let lower = Path::new("/users/someone/library/cloudstorage/googledrive-someone@example.com/My Drive");
-        assert_eq!(sync_service(lower).as_deref(), Some("Google Drive"));
+        assert_eq!(sync_service_now(lower).as_deref(), Some("Google Drive"));
         let upper = Path::new("/USERS/SOMEONE/LIBRARY/MOBILE DOCUMENTS/com~apple~CloudDocs/Notes");
-        assert_eq!(sync_service(upper).as_deref(), Some("iCloud Drive"));
+        assert_eq!(sync_service_now(upper).as_deref(), Some("iCloud Drive"));
     }
 
     /// Synology Drive, MEGA, FreeFileSync (both database names) and OneDrive's classic

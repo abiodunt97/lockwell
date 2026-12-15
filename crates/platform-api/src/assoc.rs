@@ -27,28 +27,46 @@ pub const LINUX_MIME_PACKAGE_FILE_NAME: &str = "lockwell.xml";
 /// Nautilus scripts: each file name is its menu label (right-click, Scripts), with the
 /// [file manager action](FILE_MANAGER_ACTIONS) it runs. Nautilus shows every script for
 /// every item, so each name says what it does, and the action refuses items of the wrong
-/// kind with a message ([`file_manager_action_script`]).
+/// kind with a message ([`file_manager_action_script`]). "Lock with Lockwell" locks
+/// anything: it protects a folder or a file, and locks an unlocked protected item.
 pub const NAUTILUS_SCRIPTS: [(&str, &str); 3] = [
-    ("Lock with Lockwell\u{2026}", ACTION_PROTECT),
+    ("Lock with Lockwell", ACTION_LOCK_ANY),
     ("Unlock with Lockwell", CMD_OPEN),
-    ("Lock now with Lockwell", CMD_LOCK),
+    ("Remove protection with Lockwell", CMD_RESTORE),
 ];
-/// Nautilus scripts older builds wrote, removed on registration and unregistration. "Lock
-/// with Lockwell" locked a protected item now, which its name didn't say.
-pub const LEGACY_NAUTILUS_SCRIPTS: [&str; 1] = ["Lock with Lockwell"];
+/// Nautilus scripts older builds wrote, removed on registration and unregistration.
+pub const LEGACY_NAUTILUS_SCRIPTS: [&str; 2] = ["Lock with Lockwell\u{2026}", "Lock now with Lockwell"];
 /// The file manager action that protects: Lock folder for a folder, Lock file for a file.
 pub const ACTION_PROTECT: &str = "protect";
-/// The actions [`file_manager_action_script`] takes: [`ACTION_PROTECT`], and the desktop
-/// app's verbs for a protected item.
-pub const FILE_MANAGER_ACTIONS: [&str; 5] = [ACTION_PROTECT, CMD_OPEN, CMD_LOCK, CMD_CHANGE_PASSWORD, CMD_RESTORE];
+/// The file manager action that locks whatever it gets: [`ACTION_PROTECT`] for a folder or a
+/// file, [`CMD_LOCK`] for a protected item.
+pub const ACTION_LOCK_ANY: &str = "lock-any";
+/// The actions [`file_manager_action_script`] takes: [`ACTION_PROTECT`], [`ACTION_LOCK_ANY`],
+/// and then [`PROTECTED_ITEM_VERBS`], the desktop app's verbs for a protected item.
+pub const FILE_MANAGER_ACTIONS: [&str; 5] = [ACTION_PROTECT, ACTION_LOCK_ANY, CMD_OPEN, CMD_LOCK, CMD_RESTORE];
+/// The desktop app's verbs the file manager entries offer on a protected item. Change
+/// password is in the app's main window, not in the right-click menus.
+pub const PROTECTED_ITEM_VERBS: [&str; 3] = [CMD_OPEN, CMD_LOCK, CMD_RESTORE];
 /// Prefix of the macOS uniform type identifiers. A placeholder until the bundle ID is chosen.
 pub const UTI_PREFIX: &str = "app.lockwell";
 /// The URL scheme of the macOS app. Its Finder extension sends `lockwell://<verb>?path=<path>`
 /// with 1 of [`FINDER_VERBS`] (`native/macos-finder/LockwellMenu.swift`).
 pub const MACOS_URL_SCHEME: &str = "lockwell";
 /// The verbs the macOS Finder extension sends, the only ones a `lockwell://` request may use.
-pub const FINDER_VERBS: [&str; 6] =
-    [CMD_PROTECT_FOLDER, CMD_PROTECT_FILE, CMD_OPEN, CMD_LOCK, CMD_CHANGE_PASSWORD, CMD_RESTORE];
+pub const FINDER_VERBS: [&str; 5] = [CMD_PROTECT_FOLDER, CMD_PROTECT_FILE, CMD_OPEN, CMD_LOCK, CMD_RESTORE];
+/// The file in the macOS app folder (`~/Library/Application Support/Lockwell`) that lists
+/// the unlocked items, as a JSON array of their paths. The controller keeps it up to date
+/// ([`crate::menus`]), and the Finder extension reads it to offer Unlock or Lock.
+pub const UNLOCKED_ITEMS_FILE: &str = "unlocked-items.json";
+
+/// The right-click menu labels, the same on every platform that has them.
+pub const LABEL_LOCK_FOLDER: &str = "Lock folder";
+pub const LABEL_LOCK_FILE: &str = "Lock file";
+pub const LABEL_UNLOCK: &str = "Unlock";
+pub const LABEL_LOCK: &str = "Lock";
+pub const LABEL_REMOVE_PROTECTION: &str = "Remove protection";
+/// Windows only: an unlocked item's double-click action, in place of Unlock.
+pub const LABEL_OPEN: &str = "Open";
 
 /// Open (unlock, or show the existing unlocked view) a protected item.
 pub const CMD_OPEN: &str = "open";
@@ -123,11 +141,19 @@ pub fn document_type(kind: ItemKind) -> &'static DocumentType {
 pub const WINDOWS_FOLDER_VERB_KEY: &str = r"Directory\shell\Lockwell.Lock";
 /// Legacy context menu verb on ordinary files.
 pub const WINDOWS_FILE_VERB_KEY: &str = r"*\shell\Lockwell.LockFile";
-/// Verb names on the ProgIDs.
+/// Verb names on the ProgIDs. `open` is Unlock, shown on locked items.
 pub const WINDOWS_LOCK_NOW_VERB: &str = "Lockwell.LockNow";
+/// Older builds' Change password entry. Registering removes it with the rest of the ProgID.
 pub const WINDOWS_CHANGE_PASSWORD_VERB: &str = "Lockwell.ChangePassword";
 /// Legacy Explorer verb that removes protection from a protected folder or file.
 pub const WINDOWS_REMOVE_PROTECTION_VERB: &str = "Lockwell.RemoveProtection";
+/// Open, an unlocked item's double-click action in place of Unlock. Explorer makes 1 shown
+/// entry the double-click action, so without it an unlocked item's would be Lock.
+pub const WINDOWS_OPEN_UNLOCKED_VERB: &str = "Lockwell.Open";
+/// The registry value that holds an entry's condition ([`windows_unlocked_query`]).
+pub const WINDOWS_APPLIES_TO: &str = "AppliesTo";
+/// An `AppliesTo` condition that no item meets: no path holds a `|`.
+pub const WINDOWS_NO_ITEM_QUERY: &str = r#"System.ItemPathDisplay:="|""#;
 
 /// Data of one registry value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +232,9 @@ fn windows_command(quoted_exe: &str, subcommand: &str) -> String {
     format!("{quoted_exe} {subcommand} \"%1\"")
 }
 
-/// Every value of the per-user Windows registration for the launcher at `exe`.
+/// Every value of an older build's per-user Windows registration, for the console launcher
+/// at `exe`. Nothing registers it any more: tests use it to check that registering the
+/// desktop app ([`windows_desktop_registration`]) replaces it.
 ///
 /// Registers both ProgIDs with their type name, icon and verbs (Open, Lock now, Change
 /// password), links the extensions to them (default value and `OpenWithProgids`), and adds
@@ -260,7 +288,7 @@ pub fn windows_registration(exe: &Path) -> LwResult<Vec<RegistryValue>> {
 }
 
 /// The Advanced Query Syntax condition (`AppliesTo`, Windows 7 and later) that keeps "Lock
-/// file…" off protected items: their own verbs are Unlock and Lock now, and protecting a
+/// file" off protected items: their own entries are Unlock or Lock, and protecting a
 /// launcher is refused anyway. `NOT System.FileExtension:=.lwfolder AND NOT …`, the form
 /// Microsoft documents. The extension compares without case.
 pub fn windows_not_a_launcher_query() -> String {
@@ -274,30 +302,95 @@ pub fn windows_not_a_launcher_query() -> String {
 /// Legacy Explorer registration for the desktop dialogs, for folders and single files.
 ///
 /// Both document types (`.lwfolder` with `Lockwell.ProtectedFolder`, `.lwfile` with
-/// `Lockwell.ProtectedFile`) get Unlock, Lock now, Change password... and Remove
-/// protection..., each for 1 selected item, and the desktop app's icon. Ordinary folders
-/// get "Lock folder..." and ordinary files "Lock file...". Every command runs the desktop
-/// app at `exe` with the verb and `"%1"`.
+/// `Lockwell.ProtectedFile`) get the desktop app's icon and these entries, each for 1
+/// selected item and each with the app's icon:
+///
+/// * Unlock (`open`) on a locked item, its double-click action.
+/// * Open ([`WINDOWS_OPEN_UNLOCKED_VERB`]) on an unlocked item, its double-click action, which
+///   shows the unlocked view. Explorer makes 1 shown entry the double-click action, so
+///   without it an unlocked item's would be Lock.
+/// * Lock ([`WINDOWS_LOCK_NOW_VERB`]) on an unlocked item.
+/// * Remove protection on both.
+///
+/// Registered, every item counts as locked: Open and Lock have a condition no item meets
+/// ([`WINDOWS_NO_ITEM_QUERY`]). The controller then names the unlocked items in the
+/// conditions ([`crate::registry::show_unlocked`]). Ordinary folders get "Lock folder" and
+/// ordinary files "Lock file". Every command runs the desktop app at `exe` with the verb and
+/// `"%1"`. `UserChoice` is never written.
 pub fn windows_desktop_registration(exe: &Path) -> LwResult<Vec<RegistryValue>> {
     let quoted = quote_windows_exe(exe)?;
-    let mut values = windows_registration(exe)?;
+    let icon = format!("{quoted},0");
+    let mut v = Vec::new();
     for d in &DOCUMENT_TYPES {
-        let prog_id = d.prog_id;
-        for value in &mut values {
-            if value.key == format!(r"{prog_id}\shell\open") {
-                value.data = RegistryData::String("Unlock".into());
-            } else if value.key == format!(r"{prog_id}\DefaultIcon") {
-                value.data = RegistryData::String(format!("{quoted},0"));
+        let ext_key = format!(".{}", d.extension);
+        v.push(RegistryValue::string(&ext_key, None, d.prog_id));
+        v.push(RegistryValue::string(&ext_key, Some("Content Type"), d.mime_type));
+        v.push(RegistryValue::empty(format!(r"{ext_key}\OpenWithProgids"), d.prog_id));
+
+        let p = d.prog_id;
+        v.push(RegistryValue::string(p, None, d.description));
+        v.push(RegistryValue::string(p, Some("FriendlyTypeName"), d.description));
+        v.push(RegistryValue::string(format!(r"{p}\DefaultIcon"), None, &icon));
+        // The double-click action is the first of these that the item gets.
+        v.push(RegistryValue::string(format!(r"{p}\shell"), None, format!("open,{WINDOWS_OPEN_UNLOCKED_VERB}")));
+        for (verb, label, command, unlocked_only) in [
+            ("open", LABEL_UNLOCK, CMD_OPEN, false),
+            (WINDOWS_OPEN_UNLOCKED_VERB, LABEL_OPEN, CMD_OPEN, true),
+            (WINDOWS_LOCK_NOW_VERB, LABEL_LOCK, CMD_LOCK, true),
+            (WINDOWS_REMOVE_PROTECTION_VERB, LABEL_REMOVE_PROTECTION, CMD_RESTORE, false),
+        ] {
+            let key = format!(r"{p}\shell\{verb}");
+            v.push(RegistryValue::string(&key, None, label));
+            v.push(RegistryValue::string(&key, Some("Icon"), &icon));
+            v.push(RegistryValue::string(&key, Some("MultiSelectModel"), "Single"));
+            if unlocked_only {
+                v.push(RegistryValue::string(&key, Some(WINDOWS_APPLIES_TO), WINDOWS_NO_ITEM_QUERY));
             }
-        }
-        let restore = format!(r"{prog_id}\shell\{WINDOWS_REMOVE_PROTECTION_VERB}");
-        values.push(RegistryValue::string(&restore, None, "Remove protection\u{2026}"));
-        values.push(RegistryValue::string(format!(r"{restore}\command"), None, windows_command(&quoted, CMD_RESTORE)));
-        for verb in ["open", WINDOWS_LOCK_NOW_VERB, WINDOWS_CHANGE_PASSWORD_VERB, WINDOWS_REMOVE_PROTECTION_VERB] {
-            values.push(RegistryValue::string(format!(r"{prog_id}\shell\{verb}"), Some("MultiSelectModel"), "Single"));
+            v.push(RegistryValue::string(format!(r"{key}\command"), None, windows_command(&quoted, command)));
         }
     }
-    Ok(values)
+    for (key, label, command) in [
+        (WINDOWS_FOLDER_VERB_KEY, LABEL_LOCK_FOLDER, CMD_PROTECT_FOLDER),
+        (WINDOWS_FILE_VERB_KEY, LABEL_LOCK_FILE, CMD_PROTECT_FILE),
+    ] {
+        v.push(RegistryValue::string(key, None, label));
+        v.push(RegistryValue::string(key, Some("Icon"), &icon));
+        // Multi-selection is off in the first release (plan section 9.1).
+        v.push(RegistryValue::string(key, Some("MultiSelectModel"), "Single"));
+        v.push(RegistryValue::string(format!(r"{key}\command"), None, windows_command(&quoted, command)));
+    }
+    v.push(RegistryValue::string(WINDOWS_FILE_VERB_KEY, Some(WINDOWS_APPLIES_TO), windows_not_a_launcher_query()));
+    Ok(v)
+}
+
+/// The `AppliesTo` condition (Advanced Query Syntax) that the protected items at `items`
+/// meet and no other item does: `System.ItemPathDisplay:="<path>" OR …`, which compares
+/// without case. [`WINDOWS_NO_ITEM_QUERY`] when there's none. A path that can't be in the
+/// condition ([`windows_display_path`]) is left out: that item keeps Unlock, which shows its
+/// unlocked view.
+pub fn windows_unlocked_query(items: &[std::path::PathBuf]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .filter_map(|item| windows_display_path(item))
+        .map(|path| format!(r#"System.ItemPathDisplay:="{path}""#))
+        .collect();
+    if parts.is_empty() {
+        WINDOWS_NO_ITEM_QUERY.to_owned()
+    } else {
+        parts.join(" OR ")
+    }
+}
+
+/// `path` as Explorer shows it, without a `\\?\` or `\\?\UNC\` prefix. `None` for a path
+/// that isn't an absolute drive or UNC path, isn't valid Unicode, or holds a `"` or a
+/// control character, which a quoted query value can't hold.
+fn windows_display_path(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(s).to_owned(),
+    };
+    (is_windows_absolute(&s) && !s.chars().any(|c| c == '"' || c.is_control())).then_some(s)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -409,6 +502,7 @@ fn shell_single_quote(text: &str) -> String {
 ///
 /// * [`ACTION_PROTECT`]: a folder gets [`CMD_PROTECT_FOLDER`], any other file
 ///   [`CMD_PROTECT_FILE`]. A protected item (a `.lwfolder` or `.lwfile` file) is refused.
+/// * [`ACTION_LOCK_ANY`]: like [`ACTION_PROTECT`], but a protected item gets [`CMD_LOCK`].
 /// * The other actions: only a protected item, which gets that verb.
 ///
 /// No item (a remote location Nautilus or Nemo opened itself passes none), more than 1
@@ -423,7 +517,7 @@ pub fn file_manager_action_script(exe: &Path) -> LwResult<String> {
     quote_desktop_exec(exe)?;
     let app = shell_single_quote(exe.to_str().unwrap_or_default());
     let launchers = launcher_case_pattern();
-    let protected = FILE_MANAGER_ACTIONS[1..].join("|");
+    let protected = PROTECTED_ITEM_VERBS.join("|");
     Ok(format!(
         r#"#!/bin/sh
 # Lockwell's entries in Nautilus, Dolphin and Nemo run this. Written by "lockwell register-shell",
@@ -468,12 +562,16 @@ fi
 case "$action" in
   {protect})
     if [ -n "$launcher" ]; then
-      fail "This item is already protected by Lockwell. To open it, choose Unlock. To lock it again after unlocking, choose Lock now."
+      fail "This item is already protected by Lockwell. To open it, choose Unlock. To lock it again after unlocking, choose Lock."
     fi
     if [ -d "$item" ]; then verb={protect_folder}; else verb={protect_file}; fi ;;
+  {lock_any})
+    if [ -n "$launcher" ]; then verb={lock}
+    elif [ -d "$item" ]; then verb={protect_folder}
+    else verb={protect_file}; fi ;;
   {protected})
     if [ -z "$launcher" ]; then
-      fail "Unlock, Lock now, Change password and Remove protection work on an item Lockwell protects, a .lwfolder or .lwfile file. To protect this folder or file, choose Lock."
+      fail "Unlock, Lock and Remove protection work on an item Lockwell protects, a .lwfolder or .lwfile file. To protect this folder or file, choose Lock."
     fi
     verb="$action" ;;
   *)
@@ -483,6 +581,8 @@ exec "$app" "$verb" "$item"
 "#,
         actions = FILE_MANAGER_ACTIONS.join("|"),
         protect = ACTION_PROTECT,
+        lock_any = ACTION_LOCK_ANY,
+        lock = CMD_LOCK,
         protect_folder = CMD_PROTECT_FOLDER,
         protect_file = CMD_PROTECT_FILE,
     ))
@@ -504,22 +604,22 @@ pub fn nautilus_script(name: &str, helper: &Path, action: &str) -> LwResult<Stri
 }
 
 /// The verbs Dolphin and Nemo show on a protected item, with their labels: the Windows
-/// Explorer and Finder ones.
-const PROTECTED_ITEM_ENTRIES: [(&str, &str, &str); 4] = [
-    (CMD_OPEN, "Unlock", "lockwellUnlock"),
-    (CMD_LOCK, "Lock now", "lockwellLockNow"),
-    (CMD_CHANGE_PASSWORD, "Change password\u{2026}", "lockwellChangePassword"),
-    (CMD_RESTORE, "Remove protection\u{2026}", "lockwellRemoveProtection"),
+/// Explorer and Finder ones. Dolphin and Nemo can't tell a locked item from an unlocked one,
+/// so they show Unlock and Lock on both. Unlock on an unlocked item shows its unlocked view.
+const PROTECTED_ITEM_ENTRIES: [(&str, &str, &str); 3] = [
+    (CMD_OPEN, LABEL_UNLOCK, "lockwellUnlock"),
+    (CMD_LOCK, LABEL_LOCK, "lockwellLock"),
+    (CMD_RESTORE, LABEL_REMOVE_PROTECTION, "lockwellRemoveProtection"),
 ];
 
 /// Dolphin's service menus (KDE, KIO 5.85 and later), as `(file name, contents)` for
 /// `$XDG_DATA_HOME/kio/servicemenus`. Each runs the [`file_manager_action_script`] at the
-/// absolute path `helper`:
+/// absolute path `helper`, and has the app's icon:
 ///
-/// * folders get "Lock folder…" (`inode/directory`),
-/// * other files "Lock file…" (`application/octet-stream`, which KIO matches for every
+/// * folders get "Lock folder" (`inode/directory`),
+/// * other files "Lock file" (`application/octet-stream`, which KIO matches for every
 ///   file, with the 2 protected item types excluded through `ExcludeServiceTypes`),
-/// * protected items Unlock, Lock now, Change password… and Remove protection….
+/// * protected items Unlock, Lock and Remove protection.
 ///
 /// Only for local items (`X-KDE-Protocols=file`) and 1 at a time (`X-KDE-MaxNumberOfUrls`).
 /// KIO needs these files to be executable. `PATH_UNSAFE` for a path [`quote_desktop_exec`]
@@ -547,14 +647,14 @@ pub fn dolphin_service_menus(helper: &Path) -> LwResult<Vec<(&'static str, Strin
     Ok(vec![
         (
             "lockwell-folder.desktop",
-            menu("inode/directory;", None, &[(ACTION_PROTECT, "Lock folder\u{2026}", "lockwellLockFolder")]),
+            menu("inode/directory;", None, &[(ACTION_PROTECT, LABEL_LOCK_FOLDER, "lockwellLockFolder")]),
         ),
         (
             "lockwell-file.desktop",
             menu(
                 "application/octet-stream;",
                 Some(launcher_types.join(",")),
-                &[(ACTION_PROTECT, "Lock file\u{2026}", "lockwellLockFile")],
+                &[(ACTION_PROTECT, LABEL_LOCK_FILE, "lockwellLockFile")],
             ),
         ),
         ("lockwell-item.desktop", menu(&item_types, None, &PROTECTED_ITEM_ENTRIES)),
@@ -562,10 +662,10 @@ pub fn dolphin_service_menus(helper: &Path) -> LwResult<Vec<(&'static str, Strin
 }
 
 /// Nemo's actions (Cinnamon), as `(file name, contents)` for `$XDG_DATA_HOME/nemo/actions`:
-/// "Lock folder…" on folders, "Lock file…" on other files, and Unlock, Lock now, Change
-/// password… and Remove protection… on protected items, each for 1 selected item. Each runs
-/// the [`file_manager_action_script`] at the absolute path `helper`. Nemo can't leave the
-/// protected item types out of "Lock file…", so the script refuses them with a message.
+/// "Lock folder" on folders, "Lock file" on other files, and Unlock, Lock and Remove
+/// protection on protected items, each for 1 selected item and with the app's icon. Each
+/// runs the [`file_manager_action_script`] at the absolute path `helper`. Nemo can't leave
+/// the protected item types out of "Lock file", so the script refuses them with a message.
 /// Nemo splits `Exec` into arguments itself, without a shell, and escapes each path.
 /// `PATH_UNSAFE` for a path [`quote_desktop_exec`] refuses.
 pub fn nemo_actions(helper: &Path) -> LwResult<Vec<(&'static str, String)>> {
@@ -577,17 +677,13 @@ pub fn nemo_actions(helper: &Path) -> LwResult<Vec<(&'static str, String)>> {
         )
     };
     let mut out = vec![
-        ("lockwell-lock-folder.nemo_action", action("Lock folder\u{2026}", ACTION_PROTECT, "Extensions=dir;")),
-        ("lockwell-lock-file.nemo_action", action("Lock file\u{2026}", ACTION_PROTECT, "Extensions=nodirs;")),
+        ("lockwell-lock-folder.nemo_action", action(LABEL_LOCK_FOLDER, ACTION_PROTECT, "Extensions=dir;")),
+        ("lockwell-lock-file.nemo_action", action(LABEL_LOCK_FILE, ACTION_PROTECT, "Extensions=nodirs;")),
     ];
-    for (file, (verb, label, _)) in [
-        "lockwell-unlock.nemo_action",
-        "lockwell-lock-now.nemo_action",
-        "lockwell-change-password.nemo_action",
-        "lockwell-remove-protection.nemo_action",
-    ]
-    .into_iter()
-    .zip(PROTECTED_ITEM_ENTRIES)
+    for (file, (verb, label, _)) in
+        ["lockwell-unlock.nemo_action", "lockwell-lock-now.nemo_action", "lockwell-remove-protection.nemo_action"]
+            .into_iter()
+            .zip(PROTECTED_ITEM_ENTRIES)
     {
         out.push((file, action(label, verb, &format!("Mimetypes={item_types}"))));
     }
@@ -835,7 +931,8 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("verb=protect-folder; else verb=protect-file;"), "{script}");
-        assert!(script.contains("\n  open|lock|change-password|restore)\n"), "{script}");
+        assert!(script.contains("\n  open|lock|restore)\n"), "{script}");
+        assert!(script.contains("\n  lock-any)\n    if [ -n \"$launcher\" ]; then verb=lock\n"), "{script}");
         assert!(script.ends_with("exec \"$app\" \"$verb\" \"$item\"\n"), "{script}");
         // Every expansion of the selection is quoted.
         for unquoted in [" $1", "=$1", " $item", "=$item", "$@"] {
@@ -905,6 +1002,11 @@ mod tests {
             (vec!["open", "Taxes.LWFOLDER"], sent("open", &work.join("Taxes.LWFOLDER"))),
             (vec!["lock", "Scan.pdf.lwfile"], sent("lock", &work.join("Scan.pdf.lwfile"))),
             (vec!["restore", "Scan.pdf.lwfile"], sent("restore", &work.join("Scan.pdf.lwfile"))),
+            // Lock with Lockwell: a protected item is locked, anything else protected.
+            (vec!["lock-any", "Taxes.LWFOLDER"], sent("lock", &work.join("Taxes.LWFOLDER"))),
+            (vec!["lock-any", "Finance"], sent("protect-folder", &work.join("Finance"))),
+            (vec!["lock-any", "Odd.lwfolder"], sent("protect-folder", &work.join("Odd.lwfolder"))),
+            (vec!["lock-any", "Tax return.pdf"], sent("protect-file", &work.join("Tax return.pdf"))),
             // Refused: a protected item to protect, a plain item to unlock, 0 or 2 items, a
             // missing item, an unknown action. Without a dialog tool the app says so.
             (vec!["protect", "Scan.pdf.lwfile"], refused("protect")),
@@ -914,6 +1016,8 @@ mod tests {
             (vec!["protect", "Finance", "Tax return.pdf"], refused("protect")),
             (vec!["open", "Gone.lwfolder"], refused("open")),
             (vec!["format", "Finance"], refused("format")),
+            (vec!["change-password", "Taxes.LWFOLDER"], refused("change-password")),
+            (vec!["lock-any", "Gone.lwfolder"], refused("lock-any")),
         ] {
             assert_eq!(run(&bin, &args), expected, "{args:?}");
         }
@@ -940,10 +1044,11 @@ mod tests {
             "{script}"
         );
         assert!(nautilus_script("x", Path::new("relative"), CMD_OPEN).is_err());
-        // Each name says what the script does, the protect one with an ellipsis for its
-        // dialog. None is the old "Lock with Lockwell", which locked a protected item now.
+        // Each name says what the script does, with no "…" and no "Lock now". The older
+        // names are removed.
         let names: Vec<&str> = NAUTILUS_SCRIPTS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["Lock with Lockwell\u{2026}", "Unlock with Lockwell", "Lock now with Lockwell"]);
+        assert_eq!(names, ["Lock with Lockwell", "Unlock with Lockwell", "Remove protection with Lockwell"]);
+        assert_eq!(LEGACY_NAUTILUS_SCRIPTS, ["Lock with Lockwell\u{2026}", "Lock now with Lockwell"]);
         assert!(NAUTILUS_SCRIPTS.iter().all(|(name, _)| !LEGACY_NAUTILUS_SCRIPTS.contains(name)));
         for (_, action) in NAUTILUS_SCRIPTS {
             assert!(FILE_MANAGER_ACTIONS.contains(&action));
@@ -959,22 +1064,17 @@ mod tests {
         let exec = |verb: &str| format!("\nExec=\"{}\" {verb} %F\n", helper.display());
         let (_, folder) = &menus[0];
         assert!(folder.starts_with("[Desktop Entry]\nType=Service\nMimeType=inode/directory;\n"), "{folder}");
-        assert!(folder.contains("\nName=Lock folder\u{2026}\n") && folder.contains(&exec("protect")), "{folder}");
+        assert!(folder.contains("\nName=Lock folder\n") && folder.contains(&exec("protect")), "{folder}");
         let (_, file) = &menus[1];
         assert!(file.contains("\nMimeType=application/octet-stream;\n"), "{file}");
         assert!(
             file.contains("\nExcludeServiceTypes=application/x-lockwell-folder,application/x-lockwell-file\n"),
             "{file}"
         );
-        assert!(file.contains("\nName=Lock file\u{2026}\n") && file.contains(&exec("protect")), "{file}");
+        assert!(file.contains("\nName=Lock file\n") && file.contains(&exec("protect")), "{file}");
         let (_, item) = &menus[2];
         assert!(item.contains("\nMimeType=application/x-lockwell-folder;application/x-lockwell-file;\n"), "{item}");
-        for (verb, label) in [
-            ("open", "Unlock"),
-            ("lock", "Lock now"),
-            ("change-password", "Change password\u{2026}"),
-            ("restore", "Remove protection\u{2026}"),
-        ] {
+        for (verb, label) in [("open", "Unlock"), ("lock", "Lock"), ("restore", "Remove protection")] {
             assert!(item.contains(&format!("\nName={label}\n")) && item.contains(&exec(verb)), "{verb} in {item}");
         }
         for (_, menu) in &menus {
@@ -983,6 +1083,9 @@ mod tests {
                 "{menu}"
             );
             assert!(!menu.contains("Lock with Lockwell"));
+            assert!(!menu.contains('\u{2026}'), "{menu}");
+            let entries = menu.matches("\n[Desktop Action ").count();
+            assert_eq!(menu.matches("\nIcon=lockwell\n").count(), entries, "every entry has the icon: {menu}");
         }
         assert!(
             !item.contains("Lock folder") && !item.contains("Lock file"),
@@ -994,11 +1097,11 @@ mod tests {
     fn nemo_actions_offer_each_kind_its_own_entries() {
         let helper = Path::new("/home/sam/.local/share/lockwell/file-manager-action");
         let actions = nemo_actions(helper).unwrap();
-        assert_eq!(actions.len(), 6);
+        assert_eq!(actions.len(), 5);
         let by_name =
             |name: &str| actions.iter().find(|(file, _)| *file == name).map(|(_, text)| text.as_str()).unwrap();
         let folder = by_name("lockwell-lock-folder.nemo_action");
-        assert!(folder.contains("\nName=Lock folder\u{2026}\n") && folder.contains("\nExtensions=dir;\n"), "{folder}");
+        assert!(folder.contains("\nName=Lock folder\n") && folder.contains("\nExtensions=dir;\n"), "{folder}");
         let file = by_name("lockwell-lock-file.nemo_action");
         assert!(file.contains("\nExtensions=nodirs;\n"), "{file}");
         let unlock = by_name("lockwell-unlock.nemo_action");
@@ -1009,6 +1112,7 @@ mod tests {
         assert!(unlock.contains(&format!("\nExec=\"{}\" open %F\n", helper.display())), "{unlock}");
         for (_, text) in &actions {
             assert!(text.starts_with("[Nemo Action]\n") && text.contains("\nSelection=s\n"), "{text}");
+            assert!(text.contains("\nIcon-Name=lockwell\n") && !text.contains('\u{2026}'), "{text}");
         }
     }
 
@@ -1058,39 +1162,80 @@ mod tests {
         let v = windows_desktop_registration(Path::new(exe)).unwrap();
         let s = |t: &str| RegistryData::String(t.to_owned());
         let command = |verb: &str| s(&format!(r#""{exe}" {verb} "%1""#));
-        assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", None), &s("Lock file\u{2026}"));
+        let icon = s(&format!(r#""{exe}",0"#));
+        assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", None), &s("Lock file"));
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile\command", None), &command("protect-file"));
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", Some("MultiSelectModel")), &s("Single"));
         assert_eq!(find(&v, r"*\shell\Lockwell.LockFile", Some("AppliesTo")), &s(&windows_not_a_launcher_query()));
+        assert_eq!(find(&v, r"Directory\shell\Lockwell.Lock", None), &s("Lock folder"));
         assert_eq!(find(&v, r"Directory\shell\Lockwell.Lock\command", None), &command("protect-folder"));
+        for key in [WINDOWS_FOLDER_VERB_KEY, WINDOWS_FILE_VERB_KEY] {
+            assert_eq!(find(&v, key, Some("Icon")), &icon, "{key}");
+        }
         for d in &DOCUMENT_TYPES {
             let p = d.prog_id;
             assert_eq!(find(&v, &format!(".{}", d.extension), None), &s(p));
             assert_eq!(find(&v, &format!(r".{}\OpenWithProgids", d.extension), Some(p)), &RegistryData::Empty);
-            assert_eq!(find(&v, &format!(r"{p}\DefaultIcon"), None), &s(&format!(r#""{exe}",0"#)));
-            assert_eq!(find(&v, &format!(r"{p}\shell\open"), None), &s("Unlock"));
-            assert_eq!(find(&v, &format!(r"{p}\shell\open\command"), None), &command("open"));
-            assert_eq!(find(&v, &format!(r"{p}\shell\{WINDOWS_LOCK_NOW_VERB}\command"), None), &command("lock"));
-            assert_eq!(
-                find(&v, &format!(r"{p}\shell\{WINDOWS_CHANGE_PASSWORD_VERB}\command"), None),
-                &command("change-password")
-            );
-            let restore = format!(r"{p}\shell\{WINDOWS_REMOVE_PROTECTION_VERB}");
-            assert_eq!(find(&v, &restore, None), &s("Remove protection\u{2026}"));
-            assert_eq!(find(&v, &format!(r"{restore}\command"), None), &command("restore"));
-            for verb in ["open", WINDOWS_LOCK_NOW_VERB, WINDOWS_CHANGE_PASSWORD_VERB, WINDOWS_REMOVE_PROTECTION_VERB] {
-                assert_eq!(find(&v, &format!(r"{p}\shell\{verb}"), Some("MultiSelectModel")), &s("Single"));
+            assert_eq!(find(&v, &format!(r"{p}\DefaultIcon"), None), &icon);
+            // Unlock, or else Open, is the double-click action.
+            assert_eq!(find(&v, &format!(r"{p}\shell"), None), &s("open,Lockwell.Open"));
+            for (verb, label, run, applies_to) in [
+                ("open", "Unlock", "open", None),
+                (WINDOWS_OPEN_UNLOCKED_VERB, "Open", "open", Some(WINDOWS_NO_ITEM_QUERY)),
+                (WINDOWS_LOCK_NOW_VERB, "Lock", "lock", Some(WINDOWS_NO_ITEM_QUERY)),
+                (WINDOWS_REMOVE_PROTECTION_VERB, "Remove protection", "restore", None),
+            ] {
+                let key = format!(r"{p}\shell\{verb}");
+                assert_eq!(find(&v, &key, None), &s(label), "{key}");
+                assert_eq!(find(&v, &format!(r"{key}\command"), None), &command(run), "{key}");
+                assert_eq!(find(&v, &key, Some("Icon")), &icon, "{key}");
+                assert_eq!(find(&v, &key, Some("MultiSelectModel")), &s("Single"), "{key}");
+                let condition = v.iter().find(|value| value.key == key && value.name.as_deref() == Some("AppliesTo"));
+                assert_eq!(condition.map(|value| &value.data), applies_to.map(s).as_ref(), "{key}");
             }
+            // Change password is in the app's main window only.
+            assert!(v.iter().all(|value| !value.key.contains(WINDOWS_CHANGE_PASSWORD_VERB)));
         }
-        // Every command runs the desktop app, and nothing lands outside Lockwell's keys.
+        // Every command runs the desktop app, no label has "…", and nothing lands outside
+        // Lockwell's keys.
         let mut seen = std::collections::HashSet::new();
         for value in &v {
             assert!(seen.insert((value.key.to_lowercase(), value.name.clone())), "duplicate {value:?}");
-            if let RegistryData::String(data) = &value.data
-                && data.contains("%1")
-            {
-                assert!(data.starts_with(&format!(r#""{exe}" "#)), "{data}");
+            let owned_tree =
+                windows_owned_trees().iter().any(|t| value.key == *t || value.key.starts_with(&format!("{t}\\")));
+            assert!(owned_tree || value.key.starts_with(".lw"), "{} is outside Lockwell's keys", value.key);
+            if let RegistryData::String(data) = &value.data {
+                assert!(!data.contains('\u{2026}') && !data.contains("..."), "{data}");
+                if data.contains("%1") {
+                    assert!(data.starts_with(&format!(r#""{exe}" "#)), "{data}");
+                }
             }
+        }
+    }
+
+    /// The condition names exactly the unlocked items, as Explorer shows their paths, and
+    /// leaves out a path that can't be in it.
+    #[test]
+    fn the_unlocked_items_condition_names_each_path_as_explorer_shows_it() {
+        assert_eq!(windows_unlocked_query(&[]), WINDOWS_NO_ITEM_QUERY);
+        let items = [
+            PathBuf::from(r"C:\Users\Sam\Tom's (2) & #1.lwfolder"),
+            PathBuf::from(r"\\?\D:\Long\Scan.pdf.lwfile"),
+            PathBuf::from(r"\\?\UNC\nas\share\Team.lwfolder"),
+            PathBuf::from("\\\\nas\\share\\Caf\u{e9}.lwfolder"),
+        ];
+        assert_eq!(
+            windows_unlocked_query(&items),
+            [
+                r#"System.ItemPathDisplay:="C:\Users\Sam\Tom's (2) & #1.lwfolder""#,
+                r#"System.ItemPathDisplay:="D:\Long\Scan.pdf.lwfile""#,
+                r#"System.ItemPathDisplay:="\\nas\share\Team.lwfolder""#,
+                "System.ItemPathDisplay:=\"\\\\nas\\share\\Caf\u{e9}.lwfolder\"",
+            ]
+            .join(" OR ")
+        );
+        for bad in ["relative.lwfolder", "C:\\bad\"quote.lwfolder", "C:\\new\nline.lwfolder", r"\\.\C:\x.lwfolder"] {
+            assert_eq!(windows_unlocked_query(&[PathBuf::from(bad)]), WINDOWS_NO_ITEM_QUERY, "{bad:?}");
         }
     }
 
@@ -1104,7 +1249,7 @@ mod tests {
         for verb in FINDER_VERBS {
             assert!(swift.contains(&format!("return \"{verb}\"")), "{verb}");
         }
-        for title in ["Lock folder", "Lock file", "Unlock", "Lock now", "Change password", "Remove protection"] {
+        for title in [LABEL_LOCK_FOLDER, LABEL_LOCK_FILE, LABEL_UNLOCK, LABEL_LOCK, LABEL_REMOVE_PROTECTION] {
             assert!(swift.contains(&format!("return \"{title}")), "{title}");
         }
         let fragment = macos_info_plist_fragment();
@@ -1125,8 +1270,9 @@ mod tests {
             WINDOWS_FOLDER_VERB_KEY,
             WINDOWS_FILE_VERB_KEY,
             WINDOWS_LOCK_NOW_VERB,
-            WINDOWS_CHANGE_PASSWORD_VERB,
+            WINDOWS_OPEN_UNLOCKED_VERB,
             WINDOWS_REMOVE_PROTECTION_VERB,
+            WINDOWS_APPLIES_TO,
         ] {
             assert!(readme.contains(key), "{key}");
         }

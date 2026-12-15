@@ -47,7 +47,7 @@ class FsNoFollowTest {
 
         FileTime other = FileTime.from(Instant.parse("2011-06-07T08:09:10Z"));
         try {
-            TreeOps.setMtime(link, other, tmp);
+            TreeOps.setTimes(link, new TreeOps.Times(other, other), tmp);
         } catch (WorkerException e) {
             // Refusing is fine too. What matters is that the target is untouched.
         }
@@ -60,8 +60,8 @@ class FsNoFollowTest {
         Path file = Files.writeString(tmp.resolve("f.txt"), "x");
         Path dir = Files.createDirectory(tmp.resolve("d"));
         FileTime t = FileTime.from(Instant.parse("2019-05-06T07:08:09.123Z"));
-        TreeOps.setMtime(file, t, tmp);
-        TreeOps.setMtime(dir, t, tmp);
+        TreeOps.setTimes(file, new TreeOps.Times(t, t), tmp);
+        TreeOps.setTimes(dir, new TreeOps.Times(t, t), tmp);
         assertEquals(t.toMillis(), Files.getLastModifiedTime(file).toMillis());
         assertEquals(t.toMillis(), Files.getLastModifiedTime(dir).toMillis());
     }

@@ -26,10 +26,10 @@ use lockwell_descriptor::Descriptor;
 use lockwell_engine_api::{FILE_CONTENT_DIR, ITEM_METADATA_PATH, METADATA_DIR, TreeEntry, VaultEngine, VaultHandle};
 use lockwell_storage::{
     FileDigest, Inventory, InventoryKind, ScanIssue, fsx,
-    hash::hash_inventory_files,
+    hash::{hash_inventory_files, hash_unused_inventory_files},
     names::nfc,
     remove::{remove_app_owned_tree, remove_file_verified, remove_tree_verified},
-    scan::{ScanReport, diff_inventories, scan_file, scan_tree},
+    scan::{ScanReport, diff_inventories, first_folder_in_use, scan_file, scan_tree},
 };
 use sha2::{Digest, Sha256};
 
@@ -94,6 +94,10 @@ pub enum OriginalDisposition {
     /// Kept at this path. Not full protection.
     Retained {
         path: PathBuf,
+        /// Set when it was to be deleted and wasn't, or only in part, because it changed after
+        /// it was copied or couldn't be read: what was kept and why, for the user. It may be
+        /// the only copy of the newest changes.
+        changed: Option<String>,
     },
 }
 
@@ -229,9 +233,6 @@ fn convert(
         }
     };
     let mut tx = Tx::begin(ctx, record)?;
-    // Set when the cleanup kept the retired original, or part of it, because it changed
-    // after it was copied or couldn't be read.
-    let mut changed_warning = None;
 
     let result = (|| {
         ensure_data_root(&staging.data_root)?;
@@ -257,7 +258,7 @@ fn convert(
         // Kept in the package next to the vault, so it moves with it when it's promoted.
         write_reminder(&staging.staging_dir, reminder.as_deref(), op)?;
 
-        let baseline = snapshot_original(kind, &selection.inventory, progress, cancel)?;
+        let baseline = snapshot_unused_original(kind, &selection.inventory, progress, cancel)?;
         let expected = expected_vault(&baseline, item.as_ref())?;
         let mut engine = ctx.engines.spawn()?;
         let id = engine.initialize(&staging.vault_dir, &request.password)?;
@@ -317,14 +318,17 @@ fn convert(
         tx.phase("retiring")?;
         cancel.check()?;
         report_phase(progress, ProgressPhase::Finalising, selection.inventory.files, selection.inventory.bytes);
-        rename(&paths.source, &paths.retired)?;
+        retire(kind, &paths)?;
         tx.phase("retired")?;
         // After the retire rename, cancellation is a recovery action.
         let commit = CancelToken::new();
         let mut finalising = PhaseProgress(progress, ProgressPhase::Finalising);
         let progress = &mut finalising;
+        // The contents were read again right before the rename. What's under the retired name
+        // now must be that same original, by its sizes, times and file IDs. The cleanup reads
+        // all of it once more before it deletes anything.
         let retired = scan_original_for_compare(ctx, kind, &paths.retired, &commit)?;
-        check_original(&baseline, &retired, false, progress, &commit)?;
+        require_same_original(kind, &current, &retired)?;
         tx.phase("promoting")?;
         rename(&staging.staging_dir, &final_layout.package_dir)?;
         tx.set_marker_dir(Some(&final_layout.coordination_dir));
@@ -349,30 +353,18 @@ fn convert(
             // missing, which cleanup took. The removal checks each entry's size, time and
             // identity again as it deletes it.
             let blocked = |error| cleanup_blocked(ctx, kind, &paths.retired, op, error);
-            let kept = match cleanup::plan(ctx, kind, &paths.retired, &baseline, progress, &commit).map_err(blocked)? {
-                Cleanup::All(retired) => {
-                    tx.phase("cleaning")?;
-                    remove_original(ctx, kind, &paths.retired, &retired, &commit).map_err(blocked)?;
-                    require_absent(&paths.retired)?;
-                    None
-                }
-                Cleanup::Part(part) => {
-                    tx.phase("cleaning")?;
-                    Some(part.remove(ctx, &paths.retired, &commit).map_err(blocked)?)
-                }
-                Cleanup::Nothing(kept) => Some((kept, 0)),
-            };
-            match kept {
+            let plan = cleanup::plan(ctx, kind, &paths.retired, &baseline, progress, &commit).map_err(blocked)?;
+            match clean_up(ctx, kind, &paths.retired, &baseline, plan, &mut tx, progress, &commit).map_err(blocked)? {
                 None => OriginalDisposition::Deleted,
                 Some((kept, removed)) => {
                     // Journaled with `complete`, so recovery from there accepts what's kept.
                     tx.record_mut().original_kept = Some(true);
-                    changed_warning = Some(kept.describe(kind, &paths.retired, removed > 0, false));
-                    OriginalDisposition::Retained { path: paths.retired.clone() }
+                    let changed = kept.describe(kind, &paths.retired, removed > 0, false);
+                    OriginalDisposition::Retained { path: paths.retired.clone(), changed: Some(changed) }
                 }
             }
         } else {
-            OriginalDisposition::Retained { path: paths.retired.clone() }
+            OriginalDisposition::Retained { path: paths.retired.clone(), changed: None }
         };
         require_absent(&paths.source)?;
         tx.phase("complete")?;
@@ -438,8 +430,6 @@ fn convert(
             ),
         ));
     }
-    let mut warnings = lockwell_storage::describe_warnings(&selection.warnings);
-    warnings.extend(changed_warning);
     Ok(ProtectOutcome {
         operation_id: op,
         launcher: paths.launcher,
@@ -449,7 +439,7 @@ fn convert(
         dirs: selection.inventory.dirs,
         bytes: selection.inventory.bytes,
         original,
-        warnings,
+        warnings: lockwell_storage::describe_warnings(&selection.warnings),
     })
 }
 
@@ -553,6 +543,27 @@ pub(crate) fn recover(
     }
     check_directory_chain(&final_layout.coordination_dir)?;
     let marker = coordination::read_txn_marker(&final_layout.coordination_dir)?;
+    if marker.is_none() && record.phase != "complete" {
+        // The journal and the marker always go together from here on, so someone cleared it: the
+        // guided recovery on another computer, which thought this one was gone. The item may have
+        // been used and changed there since, so nothing here may be deleted or verified against it.
+        clear_conversion_claim(&paths.conversion_dir, &record)?;
+        ctx.journal.complete(op)?;
+        let original = if retired_present {
+            format!(
+                ". The original {} is still at {}, unencrypted. Compare it with the protected item before you delete it",
+                noun(paths.kind),
+                paths.retired.display()
+            )
+        } else {
+            String::new()
+        };
+        return Ok(RecoveryOutcome {
+            operation_id: op,
+            state: ItemState::Locked,
+            message: format!("{}{original}", crate::maintenance::CLEARED_ELSEWHERE),
+        });
+    }
     let id = record.engine_vault_id.ok_or_else(|| needs_recovery("journal has no verified vault ID"))?;
     let descriptor = Descriptor::new(paths.kind, package, id);
     let delete = record.delete_original.ok_or_else(|| needs_recovery("journal has no cleanup policy"))?;
@@ -601,19 +612,9 @@ pub(crate) fn recover(
         load_expected(&paths.launcher, &descriptor)?;
         if let Some(plan) = remaining {
             cancel.check()?;
-            let kept = match plan {
-                Cleanup::All(retired) => {
-                    tx.phase("cleaning")?;
-                    remove_original(ctx, paths.kind, &paths.retired, &retired, &CancelToken::new()).map_err(blocked)?;
-                    require_absent(&paths.retired)?;
-                    None
-                }
-                Cleanup::Part(part) => {
-                    tx.phase("cleaning")?;
-                    Some(part.remove(ctx, &paths.retired, &CancelToken::new()).map_err(blocked)?)
-                }
-                Cleanup::Nothing(kept) => Some((kept, 0)),
-            };
+            let commit = CancelToken::new();
+            let kept = clean_up(ctx, paths.kind, &paths.retired, &expected, plan, &mut tx, progress, &commit)
+                .map_err(blocked)?;
             if let Some((kept, removed)) = kept {
                 // Journaled with `complete`, so a recovery that stops after it accepts it.
                 tx.record_mut().original_kept = Some(true);
@@ -640,7 +641,8 @@ pub(crate) fn recover(
             kept_note = Some(if tx.record().original_kept == Some(true) {
                 format!(
                     "Lockwell kept what of the original changed after it copied it, or couldn't be read, at \
-                     {retired}. It isn't encrypted. Check it, then delete it yourself"
+                     {retired}. It isn't encrypted, and it may be the only copy of your newest changes. Compare it \
+                     with the protected item before you delete anything"
                 )
             } else {
                 format!(
@@ -1060,35 +1062,10 @@ pub(crate) fn read_vault(
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> LwResult<Vec<TreeEntry>> {
-    read_vault_with(engine, dir, password, id, true, progress, cancel)
-}
-
-/// [`read_vault`] without the hidden items check: what a listing shows, for a restore that
-/// keeps the package (nothing is deleted, so items that can't be read stay where they are).
-pub(crate) fn list_vault(
-    engine: &mut dyn VaultEngine,
-    dir: &Path,
-    password: &Secret,
-    id: EngineVaultId,
-    progress: &mut dyn ProgressSink,
-    cancel: &CancelToken,
-) -> LwResult<Vec<TreeEntry>> {
-    read_vault_with(engine, dir, password, id, false, progress, cancel)
-}
-
-fn read_vault_with(
-    engine: &mut dyn VaultEngine,
-    dir: &Path,
-    password: &Secret,
-    id: EngineVaultId,
-    whole: bool,
-    progress: &mut dyn ProgressSink,
-    cancel: &CancelToken,
-) -> LwResult<Vec<TreeEntry>> {
     let handle = authenticate(engine, dir, password, id)?;
     let mut entries = Vec::new();
     let mut read = engine.list_tree(&handle, true, &mut |entry| entries.push(entry), progress, cancel).map(drop);
-    if whole && read.is_ok() {
+    if read.is_ok() {
         read = require_no_hidden_items(engine, &handle, cancel);
     }
     let closed = engine.close(handle);
@@ -1265,6 +1242,38 @@ fn snapshot_original(
     }
 }
 
+/// [`snapshot_original`] before anything is copied. A folder is only protected when no program
+/// has a file or a folder in it open (`ITEM_BUSY`, Windows): its rename would fail after the
+/// whole copy.
+fn snapshot_unused_original(
+    kind: ItemKind,
+    inventory: &Inventory,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<Original> {
+    match kind {
+        ItemKind::Directory => {
+            if let Some(rel) = first_folder_in_use(inventory, cancel)? {
+                // File Explorer showing the folder itself isn't in the way, so it isn't named.
+                let (which, such_as) = match rel.as_str() {
+                    "." => ("the folder".to_string(), "a command prompt"),
+                    rel => (format!("the folder '{rel}' in it"), "a File Explorer window or a command prompt"),
+                };
+                return Err(LwError::new(
+                    ErrorCode::ItemBusy,
+                    format!(
+                        "{which} is {}, such as {such_as}. Nothing was copied",
+                        lockwell_core::error::OPEN_IN_A_PROGRAM
+                    ),
+                ));
+            }
+            expected_from_inventory(inventory, &hash_unused_inventory_files(inventory, progress, cancel)?)
+                .map(Original::Tree)
+        }
+        ItemKind::File => snapshot_original(kind, inventory, progress, cancel),
+    }
+}
+
 /// `SOURCE_CHANGED` unless `inventory` still holds exactly the verified original. With
 /// `partial_cleanup`, a folder may have lost entries to an interrupted cleanup (each one left
 /// must still match). A file is either all there or gone.
@@ -1358,6 +1367,93 @@ fn unchanged_original_for_compare(
         Ok(()) => Ok(true),
         Err(error) if is_retryable(&error) => Err(error),
         Err(_) => Ok(false),
+    }
+}
+
+/// How often a cleanup looks at the original again after something in it changed between the
+/// look and the deletion.
+const CLEANUP_LOOKS: usize = 3;
+
+/// Carry out `plan` for the retired original at `retired`, whose verified content is
+/// `expected`. `None` when all of it went, else what was kept and how many files and folders
+/// went. The phase `cleaning` is journaled before anything is deleted.
+///
+/// A whole removal stops before its first deletion when anything was touched since the plan
+/// was made, even when only an indexer changed an attribute. Then the original is read again
+/// and a new plan is made: an unchanged one still goes, and what really changed is kept.
+#[allow(clippy::too_many_arguments)]
+fn clean_up(
+    ctx: &OpContext,
+    kind: ItemKind,
+    retired: &Path,
+    expected: &Original,
+    mut plan: Cleanup,
+    tx: &mut Tx<'_>,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<Option<(cleanup::Kept, u64)>> {
+    let mut looks = 1;
+    loop {
+        let inventory = match plan {
+            Cleanup::Nothing(kept) => return Ok(Some((kept, 0))),
+            Cleanup::Part(part) => {
+                tx.phase("cleaning")?;
+                return part.remove(ctx, retired, cancel).map(Some);
+            }
+            Cleanup::All(inventory) => inventory,
+        };
+        tx.phase("cleaning")?;
+        match remove_original(ctx, kind, retired, &inventory, cancel) {
+            Ok(()) => {
+                require_absent(retired)?;
+                return Ok(None);
+            }
+            // Nothing was deleted: this code is only for a change found before that.
+            Err(error) if error.code == ErrorCode::SourceChanged && looks < CLEANUP_LOOKS => {
+                tracing::info!("a retired original was touched before its cleanup, so it's checked again");
+                looks += 1;
+                plan = cleanup::plan(ctx, kind, retired, expected, progress, cancel)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Rename the original to its retired name. Windows refuses to rename a folder while any
+/// program has a file or a folder in it open, and calls that access denied. The scan already
+/// checked that this account may rename it, so the error says what's really in the way.
+fn retire(kind: ItemKind, paths: &ConversionPaths) -> LwResult<()> {
+    match fsx::rename_no_replace(&paths.source, &paths.retired) {
+        Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => Err(LwError::new(
+            ErrorCode::ItemBusy,
+            format!(
+                "something in the {} is {}, so Windows doesn't let Lockwell move it aside: a file, a File Explorer \
+                 window or a command prompt in it",
+                noun(kind),
+                lockwell_core::error::OPEN_IN_A_PROGRAM
+            ),
+        )),
+        Err(error) => Err(write_error(ErrorCode::WriteOutcomeUnknown, "renaming a conversion directory", &error)),
+        Ok(()) => sync_parent(&paths.retired),
+    }
+}
+
+/// `SOURCE_CHANGED` unless `after`, scanned under the retired name, is what `before` was under
+/// its own name: the same entries with the same sizes, times and file IDs. Reads no content.
+fn require_same_original(kind: ItemKind, before: &Inventory, after: &Inventory) -> LwResult<()> {
+    let same = match (kind, before.entries.as_slice(), after.entries.as_slice()) {
+        (ItemKind::Directory, _, _) => diff_inventories(before, after).is_empty(),
+        // A single file's entry has the file's name, which the rename changed.
+        (ItemKind::File, [a], [b]) => {
+            (a.kind, a.size, a.modified) == (b.kind, b.size, b.modified)
+                && (a.file_id.is_none() || b.file_id.is_none() || a.file_id == b.file_id)
+        }
+        (ItemKind::File, _, _) => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(LwError::new(ErrorCode::SourceChanged, "the original changed while it was being moved aside"))
     }
 }
 
@@ -1502,6 +1598,114 @@ mod tests {
         assert_eq!(protect_folder(&ctx, request, &mut NoProgress, &cancel).unwrap_err().code, ErrorCode::Cancelled);
         assert!(ctx.journal.list().unwrap().is_empty());
         assert_eq!(fs::read(source.join("nested/content.txt")).unwrap(), b"synthetic sample bytes");
+    }
+
+    /// Audit 2026-12-15, finding 6: what was touched between the last look and the deletion is
+    /// looked at again. The same content still goes, and changed content is kept, also when its
+    /// size and time are the old ones.
+    #[test]
+    fn a_cleanup_looks_again_at_what_was_touched_meanwhile() {
+        for rewritten in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (ctx, _, request) = fixture(tmp.path(), Arc::new(MockFactory));
+            let retired = request.source.clone();
+            fs::write(retired.join("same.txt"), b"unchanged").unwrap();
+            let (cancel, kind) = (CancelToken::new(), ItemKind::Directory);
+            let inventory = scan_original_for_compare(&ctx, kind, &retired, &cancel).unwrap();
+            let expected = snapshot_original(kind, &inventory, &mut NoProgress, &cancel).unwrap();
+            let plan = cleanup::plan(&ctx, kind, &retired, &expected, &mut NoProgress, &cancel).unwrap();
+            assert!(matches!(plan, Cleanup::All(_)));
+
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let file = retired.join("nested/content.txt");
+            let time = fs::metadata(&file).unwrap().modified().unwrap();
+            if rewritten {
+                fs::write(&file, b"SYNTHETIC SAMPLE BYTES").unwrap();
+            }
+            // Setting the time back changes the change time either way.
+            fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(time).unwrap();
+
+            let record = JournalRecord::new(OperationId::new_random(), OperationKind::Protect, "published", tmp.path());
+            let mut tx = Tx::begin(&ctx, record.unwrap()).unwrap();
+            let kept = clean_up(&ctx, kind, &retired, &expected, plan, &mut tx, &mut NoProgress, &cancel).unwrap();
+            if rewritten {
+                let (kept, removed) = kept.expect("the rewritten file is kept");
+                assert_eq!(kept.changed, ["nested/content.txt"]);
+                assert!(removed > 0);
+                assert_eq!(fs::read(&file).unwrap(), b"SYNTHETIC SAMPLE BYTES");
+                assert!(!retired.join("same.txt").exists());
+            } else {
+                assert_eq!(kept, None);
+                assert!(!retired.exists());
+            }
+        }
+    }
+
+    /// Windows doesn't rename a folder while a file in it is open. That's found before the
+    /// copy, and the message says what's in the way.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_file_stops_a_protect_before_anything_is_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _, request) = fixture(tmp.path(), Arc::new(MockFactory));
+        let source = request.source.clone();
+        let reading = fs::File::open(source.join("nested/content.txt")).unwrap();
+        let error = protect_folder(&ctx, request, &mut NoProgress, &CancelToken::new()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+        assert!(error.message.contains("content.txt") && error.message.contains("open in another program"), "{error}");
+        assert!(ctx.journal.list().unwrap().is_empty(), "nothing is left to recover");
+        assert_eq!(fs::read(source.join("nested/content.txt")).unwrap(), b"synthetic sample bytes");
+        drop(reading);
+    }
+
+    /// So is a command prompt in the folder, or in one inside it. File Explorer showing the
+    /// folder itself doesn't stop Windows from renaming it, so it doesn't stop a protect.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_folder_stops_a_protect_before_anything_is_copied() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct Shared(lockwell_engine_api::MockController);
+        impl EngineFactory for Shared {
+            fn spawn(&self) -> LwResult<Box<dyn VaultEngine>> {
+                Ok(Box::new(MockEngine::with_controller(self.0.clone())))
+            }
+        }
+
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        // File Explorer shares everything, a command prompt doesn't share deletion.
+        const EXPLORER: u32 = 7;
+        const PROMPT: u32 = 3;
+        for (folder, share, named) in [
+            ("", PROMPT, Some("the folder is")),
+            ("nested", PROMPT, Some("'nested'")),
+            ("nested", EXPLORER, Some("'nested'")),
+            ("", EXPLORER, None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let engine = lockwell_engine_api::MockController::new();
+            let (ctx, _, request) = fixture(tmp.path(), Arc::new(Shared(engine.clone())));
+            let source = request.source.clone();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .custom_flags(BACKUP_SEMANTICS)
+                .open(source.join(folder))
+                .unwrap();
+            let result = protect_folder(&ctx, request, &mut NoProgress, &CancelToken::new());
+            match named {
+                Some(named) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
+                    assert!(error.message.contains(named), "{error}");
+                    assert_eq!(error.user_action(), "Close the programs that use it, then try again.");
+                    assert_eq!(engine.calls("importTree"), 0, "nothing was copied");
+                    assert!(ctx.journal.list().unwrap().is_empty() && source.join("nested/content.txt").exists());
+                }
+                None => assert!(result.is_ok(), "{result:?}"),
+            }
+            drop(held);
+        }
     }
 
     struct WaitAfterPublish(PathBuf);
@@ -1803,6 +2007,7 @@ mod tests {
                     destination_name: Some(destination.into()),
                     delete_package,
                     acknowledged_plaintext: true,
+                    skip_damaged: false,
                 },
                 &mut progress,
                 &cancel,
@@ -1902,6 +2107,7 @@ mod tests {
                     destination_name: destination.map(str::to_string),
                     delete_package,
                     acknowledged_plaintext: true,
+                    skip_damaged: false,
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -1971,6 +2177,7 @@ mod tests {
                     destination_name: Some("Restored folder".into()),
                     delete_package: true,
                     acknowledged_plaintext: true,
+                    skip_damaged: false,
                 },
                 &mut progress,
                 &cancel,

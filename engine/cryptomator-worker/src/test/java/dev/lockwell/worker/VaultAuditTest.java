@@ -1,5 +1,7 @@
 package dev.lockwell.worker;
 
+import org.cryptomator.cryptolib.api.CryptorProvider;
+import org.cryptomator.cryptolib.api.Masterkey;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -7,14 +9,18 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -59,7 +65,7 @@ class VaultAuditTest {
 
     private void open() throws WorkerException {
         VaultOps.Opened opened = vaults.authenticate(vaultDir, PASSWORD.clone());
-        session = new Session("0".repeat(32), opened.fs(), vaultDir, opened.vaultId());
+        session = new Session("0".repeat(32), vaultDir, opened);
     }
 
     private void reopen() throws Exception {
@@ -151,6 +157,141 @@ class VaultAuditTest {
         Files.createDirectories(orphan);
         reopen();
         assertTrue(hidden(audit()) > 0);
+    }
+
+    /** The encrypted file of {@code name} in the vault's root. */
+    private Path stored(String name) throws IOException {
+        Path file = session.fs.getCiphertextPath(session.fs.getPath("/").resolve(name));
+        assertTrue(Files.isRegularFile(file));
+        return file;
+    }
+
+    private static void cutTo(Path file, long size) throws IOException {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            ch.truncate(size);
+        }
+    }
+
+    /**
+     * cryptofs lists a file whose stored size can't exist as an empty one, so a listing alone
+     * never shows that its content is gone.
+     */
+    @Test
+    void aFileCutShortWhereNoneCanEndIsHidden() throws Exception {
+        Path root = session.fs.getPath("/");
+        Files.write(root.resolve("cut.bin"), new byte[100_000]);
+        Files.write(root.resolve("c".repeat(200)), new byte[100_000]);
+        long header = session.sizes.header();
+        long chunk = session.sizes.ciphertextChunk();
+        assertEquals(68, header);
+        assertEquals(32 * 1024 + 28, chunk);
+        for (String name : List.of("cut.bin", "c".repeat(200))) {
+            Path file = stored(name);
+            byte[] whole = Files.readAllBytes(file);
+            for (long size : new long[] {2 * chunk + header + 28, 2 * chunk + header + 1, header + 28, header + 1, header - 1, 1, 0}) {
+                cutTo(file, size);
+                reopen();
+                assertEquals(1, hidden(audit()), size + " bytes of " + name.charAt(0));
+            }
+            Files.write(file, whole);
+            // A cut inside the content is for the hashes to find: this size can exist.
+            cutTo(file, 2 * chunk + header + 29);
+            reopen();
+            assertEquals(0, hidden(audit()));
+        }
+    }
+
+    /** Every size that cryptofs writes passes, an empty file included, whatever way the file got that size. */
+    @Test
+    void everySizeCryptofsWritesIsPossible() throws Exception {
+        Path root = session.fs.getPath("/");
+        int block = session.sizes.cleartextChunk();
+        assertEquals(32 * 1024, block);
+        for (int size : new int[] {0, 1, 2, 27, 28, 29, block - 1, block, block + 1, block + 28, 2 * block - 1, 2 * block, 2 * block + 1, 100_000}) {
+            Path file = root.resolve("written-" + size);
+            Files.write(file, new byte[size]);
+            checkStored(file, size);
+
+            Path truncated = root.resolve("truncated-" + size);
+            Files.write(truncated, new byte[120_000]);
+            try (FileChannel ch = FileChannel.open(truncated, StandardOpenOption.WRITE)) {
+                ch.truncate(size);
+            }
+            checkStored(truncated, size);
+
+            Path grown = root.resolve("grown-" + size);
+            try (FileChannel ch = FileChannel.open(grown, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                ch.write(ByteBuffer.allocate(0));
+                ch.force(true);
+                if (size > 0) {
+                    ch.write(ByteBuffer.allocate(1), size - 1);
+                }
+            }
+            checkStored(grown, size);
+        }
+        Files.createFile(root.resolve("created"));
+        checkStored(root.resolve("created"), 0);
+        try (FileChannel ch = FileChannel.open(root.resolve("written-100000"), StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            assertEquals(0, ch.size());
+        }
+        checkStored(root.resolve("written-100000"), 0);
+        reopen();
+        Map<String, Object> result = audit();
+        assertEquals(0, hidden(result), result.toString());
+    }
+
+    private void checkStored(Path file, long size) throws IOException {
+        assertEquals(size, Files.size(file), file.toString());
+        long stored = Files.size(session.fs.getCiphertextPath(file));
+        assertTrue(session.sizes.possible(stored), file + " is stored as " + stored + " bytes");
+        if (size == 0) {
+            assertEquals(session.sizes.header(), stored, file + " is the header alone");
+        }
+    }
+
+    /** Vaults of older Cryptomator versions use the other cipher combination, with its own sizes. */
+    @Test
+    void theSizesFollowTheCipherCombination() {
+        SecureRandom random = new SecureRandom();
+        try (Masterkey key = Masterkey.generate(random)) {
+            StoredSizes old = StoredSizes.of(CryptorProvider.Scheme.SIV_CTRMAC, key, random);
+            assertEquals(new StoredSizes(88, 32 * 1024, 32 * 1024 + 48), old);
+            assertTrue(old.possible(88));
+            assertFalse(old.possible(88 + 48));
+            assertTrue(old.possible(88 + 49));
+            assertFalse(old.possible(68));
+        }
+    }
+
+    /**
+     * A long audit is never silent: the client takes 5 minutes without a line for storage that
+     * stopped. Every item and folder that either walk looks at counts, also a row of empty folders.
+     */
+    @Test
+    void theAuditReportsProgress() throws Exception {
+        for (int i = 0; i < 20; i++) {
+            Files.createDirectory(session.fs.getPath("/").resolve("empty" + i));
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        AtomicLong clock = new AtomicLong();
+        OpContext ctx = new OpContext(3, new AtomicBoolean(), new Protocol(out),
+                () -> clock.addAndGet(OpContext.PROGRESS_INTERVAL_NANOS));
+        Map<String, Object> result = new VaultAudit(ctx).audit(session);
+        List<Map<String, Object>> events = new ArrayList<>();
+        for (String line : out.toString(StandardCharsets.UTF_8).split("\n")) {
+            events.add(TestJson.object(line));
+        }
+        // 26 items and 23 folders, looked at by both walks.
+        assertEquals(26L, ((Number) result.get("listedItems")).longValue());
+        assertEquals(2 * (26 + 23), events.size());
+        long last = 0;
+        for (Map<String, Object> event : events) {
+            assertEquals("progress", event.get("event"));
+            assertEquals(++last, ((Number) event.get("filesDone")).longValue());
+            assertEquals(0L, event.get("bytesDone"));
+            assertEquals(0L, event.get("filesTotal"));
+            assertEquals(0L, event.get("bytesTotal"));
+        }
     }
 
     @Test

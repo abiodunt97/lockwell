@@ -23,11 +23,11 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use lockwell_controller::LocalBackend;
-use lockwell_controller::catalogue::{Catalogue, IDLE_TIMEOUT_OFF, MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS};
+use lockwell_controller::catalogue::Catalogue;
 use lockwell_controller::client::Client;
 use lockwell_controller::hardening::Hardening;
 use lockwell_controller::protocol::{self as ipc, Event, Reply};
-use lockwell_controller::server::serve;
+use lockwell_controller::server::serve_showing_unlocked;
 use lockwell_controller::transport::{ConnectError, Endpoint, connect};
 use lockwell_core::{CancelToken, ErrorCode, ItemKind, LwError, LwResult, NoProgress, OperationId, SessionId};
 use lockwell_engine_api::{VaultEngine, WorkerConfig, WorkerEngine};
@@ -166,7 +166,13 @@ enum Command {
     Sessions,
     /// Lock every unlocked item, then stop Lockwell's background controller. It keeps running
     /// while an item stays unlocked.
-    Shutdown,
+    Shutdown {
+        /// For setup programs, when nobody reads this command's output: what the locks have to
+        /// say (changes that didn't reach storage, an item without a clean lock) is kept, and
+        /// the Lockwell app shows it the next time it opens.
+        #[arg(long)]
+        unattended: bool,
+    },
     /// Replace the password without re-encrypting file contents. The old password reminder
     /// is removed: give --reminder for the new password.
     ChangePassword {
@@ -202,6 +208,10 @@ enum Command {
         /// Delete the encrypted copy once the restored one is checked.
         #[arg(long, requires = "acknowledge_plaintext")]
         delete_package: bool,
+        /// Leave out files and folders that are damaged inside the encrypted copy, and restore
+        /// everything else. Names what was left out, and keeps the encrypted copy.
+        #[arg(long, conflicts_with = "delete_package")]
+        skip_damaged: bool,
     },
     /// List interrupted operations from the local journal, and journal records that can't be
     /// read.
@@ -235,11 +245,6 @@ enum Command {
         /// copy is verified (off, the default). A kept original isn't protected.
         #[arg(long, value_name = "on|off")]
         keep_original: Option<Switch>,
-        /// Lock an unlocked item after this many seconds without use, from 60 to 86400, or 0
-        /// to turn the automatic lock off. Use counts files on the item's drive being opened
-        /// or closed, and opening the item through Lockwell.
-        #[arg(long, value_name = "SECS", value_parser = parse_idle_timeout)]
-        idle_timeout: Option<u64>,
         /// Lock every unlocked item after the computer sleeps, as soon as it wakes up (on, the
         /// default). Lockwell can't act before the computer sleeps, and it doesn't notice a
         /// screen that's only locked. Logging out and shutting down always lock what can be
@@ -427,7 +432,7 @@ impl Failure {
 
 impl From<LwError> for Failure {
     fn from(error: LwError) -> Self {
-        Self { action: error.code.user_action(), error, kind: FailureKind::Error }
+        Self { action: error.user_action(), error, kind: FailureKind::Error }
     }
 }
 
@@ -559,14 +564,6 @@ fn computer_name() -> Option<String> {
     String::from_utf8(buffer[..end].to_vec()).ok()
 }
 
-/// Warn that the idle item with `launcher` is about to lock: the desktop app beside this
-/// program shows a small dialog with Keep unlocked and Lock now. A running desktop app gets
-/// the request from the new process and shows it itself. Without the desktop app (a CLI-only
-/// setup) nothing is shown, and the item still locks only after the warning time.
-fn show_auto_lock_warning(launcher: &std::path::Path) {
-    start_desktop("auto-lock", launcher);
-}
-
 /// Tell the user what a lock nobody asked for did to the item with `launcher` (lost changes,
 /// or a session that ended without a clean lock): the desktop app beside this program shows
 /// the item's lock notice. Without the desktop app, `lockwell sessions` shows it next time.
@@ -664,22 +661,22 @@ async fn run(command: Command, options: Options, hardening: &Hardening) -> Resul
         lockwell_controller::logging::init(&dirs.log_dir);
         hardening.log();
         let catalogue = Arc::new(Catalogue::open(&dirs.catalogue_path));
-        let backend = LocalBackend::new(ctx, catalogue.clone())
-            .with_auto_lock_notice(Arc::new(show_auto_lock_warning))
-            .with_lock_warning(Arc::new(show_lock_warning));
-        return Ok(serve(&endpoint, Arc::new(backend), catalogue).await?);
+        let backend = LocalBackend::new(ctx, catalogue.clone()).with_lock_warning(Arc::new(show_lock_warning));
+        // The right-click entries offer Unlock on a locked item and Lock on an unlocked one.
+        let menus = lockwell_platform::menus::for_profile(&dirs);
+        return Ok(serve_showing_unlocked(&endpoint, Arc::new(backend), catalogue, menus).await?);
     }
     if matches!(command, Command::Doctor | Command::RecoverPasswordChange { .. }) {
         return run_local(&dirs, command, options);
     }
-    if matches!(command, Command::Shutdown) {
+    if matches!(command, Command::Shutdown { .. }) {
         // Nothing to stop: don't start a controller only to stop it again.
         if let Err(ConnectError::NotListening) = connect(&endpoint).await {
             println!("The Lockwell controller isn't running.");
             return Ok(());
         }
     }
-    let client = if matches!(command, Command::Shutdown) {
+    let client = if matches!(command, Command::Shutdown { .. }) {
         Client::new(endpoint)
     } else {
         // Started again if it exits by itself (after being idle) before the request is sent.
@@ -715,9 +712,8 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             let request = ProtectRequest { kind: ItemKind::File, keep_original, acknowledge_quiescence, reminder };
             protect(client, options, absolute(path)?, request).await?;
         }
-        Command::Settings { keep_original, idle_timeout, lock_after_sleep, sync_folders } => {
+        Command::Settings { keep_original, lock_after_sleep, sync_folders } => {
             let update = ipc::SettingsUpdate {
-                idle_timeout_secs: idle_timeout,
                 lock_on_session_lock: lock_after_sleep.map(Switch::on),
                 keep_original: keep_original.map(Switch::on),
                 sync_folders: sync_folders.map(SyncFolders::policy),
@@ -828,7 +824,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                     }
                 }
                 Ok(_) => return Err(unexpected().into()),
-                // The session ended in the meantime, an idle lock for example.
+                // The session ended in the meantime, a lock after sleep for example.
                 Err(error) if error.code == ErrorCode::InvalidSelection => {
                     let when = if seen { " anymore" } else { "" };
                     return Err(not_unlocked(format!("{name} isn't unlocked on this computer{when}")));
@@ -851,7 +847,15 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             }
             show_lock_notices(client).await?;
         }
-        Command::Shutdown => {
+        Command::Shutdown { unattended: true } => {
+            // The controller locks everything itself and keeps what there is to tell.
+            match call(client, Request::Shutdown {}).await {
+                Ok(Reply::ShuttingDown {}) => println!("{}", shutdown_text(0)),
+                Ok(_) => return Err(unexpected().into()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Command::Shutdown { unattended: false } => {
             // Locked first, so this command can say what the locks lost. The shutdown then has
             // nothing left to lock, unless something was unlocked meanwhile.
             let Reply::LockAll(locked) = call(client, Request::LockAll {}).await? else {
@@ -922,7 +926,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 None => println!("Password reminder removed."),
             }
         }
-        Command::Restore { path, destination_name, delete_package, .. } => {
+        Command::Restore { path, destination_name, delete_package, skip_damaged, .. } => {
             let path = launcher_path(path)?;
             let password = passwords.read("Password: ")?;
             let Reply::ProtectionRemoved(view) = call(
@@ -933,6 +937,7 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                     destination_name,
                     delete_package,
                     acknowledged_plaintext: true,
+                    skip_damaged,
                 }),
             )
             .await?
@@ -940,6 +945,9 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 return Err(unexpected().into());
             };
             println!("Plaintext restored at {}", view.restored.display());
+            if let Some(damaged) = &view.damaged {
+                eprintln!("{}", damaged_text(damaged));
+            }
             if let Some(extra) = &view.extra_files {
                 println!("Extra files from the unlocked folder restored at {}", extra.display());
             }
@@ -1001,7 +1009,10 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
                 return Err(unexpected().into());
             };
             show_claim(&view);
-            if view.claim == (ipc::ObservedClaim::Free {}) && view.damaged_marker.is_none() {
+            if view.claim == (ipc::ObservedClaim::Free {})
+                && view.damaged_marker.is_none()
+                && view.interrupted_operation.is_none()
+            {
                 println!("No claim is held, so there's nothing to clear.");
                 return Ok(());
             }
@@ -1018,7 +1029,12 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             }
             let Reply::ClaimCleared(cleared) = call(
                 client,
-                Request::ClearStaleClaim(ipc::ClearStaleClaimArgs { path, observed: view.claim, confirmed: true }),
+                Request::ClearStaleClaim(ipc::ClearStaleClaimArgs {
+                    path,
+                    observed: view.claim,
+                    confirmed: true,
+                    interrupted_operation: view.interrupted_operation.as_ref().map(|found| found.operation_id),
+                }),
             )
             .await?
             else {
@@ -1027,6 +1043,11 @@ async fn run_client(client: &Client, command: Command, options: Options) -> Resu
             if cleared.cleared && view.damaged_marker.is_some() {
                 println!(
                     "Cleared the damaged operation marker and any claim on {}. It can be opened again.",
+                    cleared.display_name
+                );
+            } else if cleared.cleared && view.interrupted_operation.is_some() {
+                println!(
+                    "Cleared the unfinished operation and any claim on {}. It can be opened again.",
                     cleared.display_name
                 );
             } else if cleared.cleared {
@@ -1129,7 +1150,12 @@ async fn recover_protect_claim(client: &Client, folder: PathBuf, yes: bool) -> R
     }
     let Reply::ConversionClaimCleared(cleared) = call(
         client,
-        Request::ClearConversionClaim(ipc::ClearStaleClaimArgs { path: folder, observed: view.claim, confirmed: true }),
+        Request::ClearConversionClaim(ipc::ClearStaleClaimArgs {
+            path: folder,
+            observed: view.claim,
+            confirmed: true,
+            interrupted_operation: None,
+        }),
     )
     .await?
     else {
@@ -1141,6 +1167,27 @@ async fn recover_protect_claim(client: &Client, folder: PathBuf, yes: bool) -> R
         println!("The protect claim in {} was already gone. Nothing was cleared.", cleared.folder.display());
     }
     Ok(())
+}
+
+/// What a restore left out because it's damaged.
+fn damaged_text(damaged: &ipc::DamagedView) -> String {
+    let mut text = format!(
+        "Warning: {} couldn't be restored, because it's damaged inside the encrypted copy:",
+        if damaged.total == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{} items", damaged.total)
+        }
+    );
+    for name in &damaged.names {
+        text.push_str(&format!("\n  {}", name.as_str()));
+    }
+    let more = damaged.total.saturating_sub(damaged.names.len() as u64);
+    if more > 0 {
+        text.push_str(&format!("\n  and {more} more"));
+    }
+    text.push_str("\nEverything else was restored, and the encrypted copy was kept. Look for these in a backup.");
+    text
 }
 
 fn not_unlocked(message: String) -> Failure {
@@ -1188,7 +1235,12 @@ fn attention_text(session: &ipc::SessionView) -> Option<String> {
 /// Why `lock` has nothing to lock for `item`, with a hint when its claim is still held.
 fn item_not_unlocked(item: &ipc::ItemView) -> String {
     let mut message = format!("{} isn't unlocked on this computer", item.display_name);
-    if item.claim.state != ipc::ClaimState::Free {
+    if item.claim.this_device {
+        message.push_str(
+            ". Lockwell stopped while it was unlocked here, so it still counts as in use. Clear that with lockwell \
+             recover-claim and the item's launcher",
+        );
+    } else if item.claim.state != ipc::ClaimState::Free {
         message.push_str(&format!(
             ". Its claim is still held ({}). Lock it on the device that has it open. If Lockwell stopped while \
              it was unlocked, see lockwell recover-claim",
@@ -1203,6 +1255,27 @@ fn show_claim(view: &ipc::ClaimRecoveryView) {
     println!("{} ({})", view.display_name, view.package_id);
     if let Some(reason) = &view.damaged_marker {
         println!("Operation marker: damaged ({reason}). Clearing the claim clears it too.");
+    }
+    if let Some(operation) = &view.interrupted_operation {
+        println!(
+            "Unfinished operation: {} {} (phase {}). This computer has no record of it: it ran on another computer, \
+             or the item came from a backup.",
+            operation.kind.as_str(),
+            operation.operation_id,
+            operation.phase
+        );
+        println!(
+            "If that computer still works, finish it there with lockwell recover. Clearing it here gives that up."
+        );
+        if operation.kind == lockwell_core::OperationKind::ChangePassword {
+            println!("The item opens with its new password or with the one from before.");
+        }
+        for path in &view.leftovers {
+            println!("Left over: {}", path.display());
+        }
+        if !view.leftovers.is_empty() {
+            println!("Don't delete what's left over before the item opens and shows everything.");
+        }
     }
     if view.claim == (ipc::ObservedClaim::Free {}) {
         return;
@@ -1384,26 +1457,12 @@ fn original_policy_text(keep: bool, kind: ItemKind) -> String {
     }
 }
 
-/// `--idle-timeout`: 0 (off) or 60 to 86400.
-fn parse_idle_timeout(text: &str) -> Result<u64, String> {
-    let secs: u64 = text.parse().map_err(|_| format!("'{text}' isn't a whole number of seconds"))?;
-    if secs == IDLE_TIMEOUT_OFF || (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(&secs) {
-        Ok(secs)
-    } else {
-        Err(format!("use 0 (off) or {MIN_IDLE_TIMEOUT_SECS} to {MAX_IDLE_TIMEOUT_SECS} seconds"))
-    }
-}
-
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
 /// What `settings` prints.
 fn settings_text(view: &ipc::SettingsView) -> String {
-    let idle = match view.idle_timeout_secs {
-        IDLE_TIMEOUT_OFF => "off".to_string(),
-        secs => format!("{secs} seconds"),
-    };
     let sync = match view.sync_folders {
         ipc::SyncFolderPolicy::ReadOnly => "read-only",
         ipc::SyncFolderPolicy::Ask => "ask at each unlock",
@@ -1412,8 +1471,8 @@ fn settings_text(view: &ipc::SettingsView) -> String {
     // An option that can't take effect shows as off.
     let lock_after_sleep = view.lock_on_session_lock && view.session_events_supported;
     let mut text = format!(
-        "Keep the original after locking: {}\nIdle timeout: {idle}\nLock items after the computer sleeps: {}\nItems \
-         in sync folders: {sync}\n",
+        "Keep the original after locking: {}\nLock items after the computer sleeps: {}\nItems in sync folders: \
+         {sync}\n",
         on_off(view.keep_original),
         on_off(lock_after_sleep)
     );
@@ -1477,8 +1536,13 @@ async fn protect(client: &Client, options: Options, source: PathBuf, request: Pr
         return Err(unexpected().into());
     };
     println!("Encrypted package launcher: {}", outcome.launcher.display());
-    if let ipc::OriginalView::Retained { path } = outcome.original {
+    if let ipc::OriginalView::Retained { path, changed } = outcome.original {
         println!("Encrypted copy created. The original still exists at {}", path.display());
+        // It may be the only copy of the newest changes, so this comes instead of the usual text.
+        if let Some(changed) = changed {
+            println!("{changed}");
+            return Ok(());
+        }
         match request.kind {
             ItemKind::Directory => {
                 println!("The folder isn't protected until that copy is deleted. It holds unencrypted files.")
@@ -1563,7 +1627,7 @@ fn register_shell() -> LwResult<()> {
     }
     print_notes(lockwell_platform::xdg::register_for_current_user(&desktop)?);
     println!(
-        "Registered {} for this user. In Nautilus: right-click, Scripts, Lock with Lockwell…. In Dolphin and Nemo: right-click.",
+        "Registered {} for this user. In Nautilus: right-click, Scripts, Lock with Lockwell. In Dolphin and Nemo: right-click.",
         desktop.display()
     );
     Ok(())
@@ -1799,26 +1863,17 @@ mod tests {
             assert!(!text.contains(';') && !text.contains('\u{2014}'), "{text}");
             assert!(!text.contains("does not") && !text.contains("is not"), "{text}");
         }
-        let cli =
-            Cli::try_parse_from(["lockwell", "settings", "--keep-original", "on", "--idle-timeout", "600"]).unwrap();
+        let cli = Cli::try_parse_from(["lockwell", "settings", "--keep-original", "on"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Settings {
-                keep_original: Some(Switch::On),
-                idle_timeout: Some(600),
-                lock_after_sleep: None,
-                sync_folders: None
-            }
+            Command::Settings { keep_original: Some(Switch::On), lock_after_sleep: None, sync_folders: None }
         ));
-        let cli =
-            Cli::try_parse_from(["lockwell", "settings", "--sync-folders", "ask", "--idle-timeout", "0"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Settings { sync_folders: Some(SyncFolders::Ask), idle_timeout: Some(0), .. }
-        ));
+        let cli = Cli::try_parse_from(["lockwell", "settings", "--sync-folders", "ask"]).unwrap();
+        assert!(matches!(cli.command, Command::Settings { sync_folders: Some(SyncFolders::Ask), .. }));
         for bad in [
             &["settings", "--keep-original", "yes"][..],
-            &["settings", "--idle-timeout", "59"],
+            // There's no idle timer to set.
+            &["settings", "--idle-timeout", "600"],
             &["settings", "--sync-folders", "sometimes"],
         ] {
             assert!(Cli::try_parse_from(std::iter::once("lockwell").chain(bad.iter().copied())).is_err(), "{bad:?}");
@@ -1919,8 +1974,6 @@ mod tests {
             notice: None,
             read_only: false,
             unlocked_at_unix: 1,
-            idle_secs: 0,
-            auto_lock_at_unix: None,
             locking: false,
             needs_attention: None,
             needs_attention_message: None,

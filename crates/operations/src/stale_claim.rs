@@ -15,7 +15,15 @@
 //!    and `recover`, whose recovery releases the claim the operation took itself. A marker
 //!    that can't be read at all (damaged on the share, so no device can match it to its
 //!    operation) is the exception: it's reported, and the same confirmed clear removes it
-//!    too, before the claim. Otherwise nothing could ever open the item again.
+//!    too, before the claim. Otherwise nothing could ever open the item again. The other
+//!    exception is a readable marker that this computer's journal knows nothing about: the
+//!    operation ran on another computer, or the item came from a backup made in the middle of
+//!    one. Only that computer can finish it. If it's gone, nothing else could open the item,
+//!    so the marker is reported with what the operation left behind, and the confirmed clear
+//!    removes it too, when the request names that same operation. It changes nothing else:
+//!    leftovers stay, and a package that a remove protection had moved aside for deletion is
+//!    put back at its place. If that computer comes back, its recovery finds the marker gone
+//!    and closes its record without touching anything ([`crate::maintenance::cleared_elsewhere`]).
 //! 3. This controller isn't using the item: no unlocked session, and no unlock or lock
 //!    running (`ITEM_BUSY`). Locking it releases its claim.
 //! 4. No Lockwell drive (Windows) or mount folder (macOS, Linux) is left on this computer
@@ -38,7 +46,9 @@
 //!    clock that was wrong) never hides another that's recent. Any of them being recent stops
 //!    the clear, and so does a heartbeat that can't be read at all (try again). An old or
 //!    missing heartbeat proves nothing either way (the device may be asleep), so it never
-//!    allows a clear by itself: the confirmation still decides.
+//!    allows a clear by itself: the confirmation still decides. With another computer's marker,
+//!    the time the marker was last written counts as well: an operation writes it at every
+//!    phase.
 //!
 //! [`clear_stale_conversion_claim`] does the same for the claim that lets only 1 protect
 //! run at a time in a folder (`.lockwell-data/.conversion/claim`), which a protect that
@@ -51,17 +61,16 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lockwell_coordinator::{self as coordination, ClaimStatus};
+use lockwell_coordinator::{self as coordination, ClaimStatus, TxnMarker};
 use lockwell_core::error::is_network_error;
-use lockwell_core::layout::{RESERVED_DATA_DIR, path_tag};
-use lockwell_core::{ErrorCode, LwError, LwResult, OperationId, OperationKind, PackageId, SessionId};
-use lockwell_descriptor::ResolvedPackage;
+use lockwell_core::layout::{RESERVED_DATA_DIR, STAGING_DIR_PREFIX, path_tag};
+use lockwell_core::{ErrorCode, LwError, LwResult, OperationId, OperationKind, PackageId, PackageLayout, SessionId};
+use lockwell_descriptor::{MAX_ALIAS_SCAN_ENTRIES, ResolvedPackage};
 use lockwell_storage::fsx;
 
 use crate::context::OpContext;
 use crate::journal::JournalRecord;
 use crate::selection::{check_directory_chain, exists};
-use crate::session::resolve_item;
 
 /// A claim heartbeat younger than this, in seconds, stops a clear: the device holding the
 /// claim was running Lockwell with the item unlocked moments ago. Devices write it every 25
@@ -104,6 +113,11 @@ pub struct ClaimReport {
     /// Why the package's operation marker can't be read, when it's damaged. Clearing the
     /// claim clears the damaged marker too.
     pub damaged_marker: Option<String>,
+    /// The marker of an operation that didn't finish and that this computer has no record of.
+    /// Clearing the claim clears it too, when the request names it.
+    pub abandoned: Option<TxnMarker>,
+    /// What that operation left next to the launcher or in the data folder. Never touched.
+    pub leftovers: Vec<PathBuf>,
 }
 
 /// A request to clear the claim of `launcher`.
@@ -114,6 +128,8 @@ pub struct ClearClaimRequest {
     pub observed: ClaimStatus,
     /// The user confirmed that no device has the item open.
     pub confirmed: bool,
+    /// The operation of [`ClaimReport::abandoned`], when the user was shown one.
+    pub abandoned: Option<OperationId>,
 }
 
 /// Result of [`clear_stale_claim`].
@@ -130,9 +146,119 @@ pub struct ClearedClaim {
 /// that can't be done. A free claim is reported, not refused: there's nothing to clear.
 /// Read-only.
 pub fn inspect_stale_claim(ctx: &OpContext, launcher: &Path, local: &LocalUse) -> LwResult<ClaimReport> {
-    let item = resolve_item(launcher)?;
-    let (claim, damaged_marker) = check_unused_here(ctx, &item, local)?;
-    Ok(ClaimReport { damaged_marker, ..report(&item, claim) })
+    let target = resolve_target(launcher)?;
+    let (claim, marker) = check_unused_here(ctx, &target.item, local)?;
+    report(&target, claim, &marker)
+}
+
+/// The item a clear is about.
+struct Target {
+    /// Its package where it is now.
+    item: ResolvedPackage,
+    /// Set when a remove protection had moved the package aside for deletion and nothing of it
+    /// was deleted yet: where it belongs. `item.layout` is then the folder it was moved to.
+    belongs_at: Option<PathBuf>,
+}
+
+/// [`resolve_item`], or the same item with its package where an unfinished remove protection
+/// moved it ([`find_aside`]).
+fn resolve_target(launcher: &Path) -> LwResult<Target> {
+    let classified = lockwell_descriptor::classify(launcher)?;
+    check_directory_chain(&classified.parent)?;
+    match lockwell_descriptor::load(&classified.path) {
+        Ok(item) => Ok(Target { item, belongs_at: None }),
+        Err(error) if error.code == ErrorCode::PayloadMissing => {
+            let (launcher, descriptor) = lockwell_descriptor::read_launcher(&classified.path)?;
+            let layout = PackageLayout::new(&launcher.parent, descriptor.package_id);
+            let Some((aside, _)) = find_aside(&layout, descriptor.package_id)? else {
+                return Err(error);
+            };
+            let belongs_at = Some(layout.package_dir.clone());
+            let item = ResolvedPackage { launcher, descriptor, layout: aside, coordination_present: true };
+            Ok(Target { item, belongs_at })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The package `package_id` where a remove protection moved it before it deleted it
+/// (`.lockwell-data/.deleting-<operation>`), as a layout, with that operation's marker.
+/// `None` unless the marker is still there and names this package. The deletion removes the
+/// marker before anything else, so a package that has it is whole.
+pub(crate) fn find_aside(
+    layout: &PackageLayout,
+    package_id: PackageId,
+) -> LwResult<Option<(PackageLayout, TxnMarker)>> {
+    if exists(&layout.package_dir)? || !exists(&layout.data_root)? {
+        return Ok(None);
+    }
+    check_directory_chain(&layout.data_root)?;
+    for name in names_in(&layout.data_root)? {
+        let Some(operation) = name.strip_prefix(crate::restore::DELETING_PREFIX) else { continue };
+        let package_dir = layout.data_root.join(&name);
+        let coordination_dir = package_dir.join(lockwell_core::layout::COORDINATION_DIR);
+        if check_directory_chain(&coordination_dir).is_err() {
+            continue;
+        }
+        let Ok(Some(marker)) = coordination::read_txn_marker(&coordination_dir) else { continue };
+        if marker.kind == OperationKind::RemoveProtection
+            && marker.package_id == Some(package_id)
+            && marker.operation_id.to_canonical() == operation
+        {
+            let aside = PackageLayout {
+                vault_dir: package_dir.join(lockwell_core::layout::VAULT_DIR),
+                claim_dir: coordination_dir.join(lockwell_core::layout::CLAIM_DIR),
+                txn_marker: coordination_dir.join(lockwell_core::layout::TXN_MARKER_FILE),
+                coordination_dir,
+                package_dir,
+                ..layout.clone()
+            };
+            return Ok(Some((aside, marker)));
+        }
+    }
+    Ok(None)
+}
+
+/// The Unicode names in `dir`, up to [`MAX_ALIAS_SCAN_ENTRIES`].
+fn names_in(dir: &Path) -> LwResult<Vec<String>> {
+    let failed = |e: &std::io::Error| fsx::map_io_error(ErrorCode::PathUnsafe, "listing the item's folder", e);
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| failed(&e))?.take(MAX_ALIAS_SCAN_ENTRIES) {
+        if let Ok(name) = entry.map_err(|e| failed(&e))?.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// What `operation` left in the item's folder or in the data folder, by the operation ID in
+/// the names: the original a protect set aside, the folder a remove protection restored into,
+/// a package being built or deleted.
+fn leftovers(item: &ResolvedPackage, operation: OperationId) -> LwResult<Vec<PathBuf>> {
+    let id = operation.to_canonical();
+    let mut found = Vec::new();
+    for dir in [&item.launcher.parent, &item.layout.data_root] {
+        for name in names_in(dir)? {
+            let ours = name.ends_with(&id)
+                && (lockwell_core::layout::is_reserved_name(&name)
+                    || name.starts_with(STAGING_DIR_PREFIX)
+                    || name.starts_with(crate::restore::DELETING_PREFIX));
+            if ours {
+                found.push(dir.join(name));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The operation marker of an item nothing here is using.
+enum Marker {
+    Absent,
+    /// It can't be read: why.
+    Damaged(String),
+    /// Of an operation this computer has no record of.
+    Abandoned(TxnMarker),
 }
 
 /// Clear a stale claim after the user confirmed that no device has the item open. Runs
@@ -146,13 +272,24 @@ pub fn clear_stale_claim(ctx: &OpContext, request: ClearClaimRequest, local: &Lo
             "clearing a claim needs a confirmation that no device has the item open. Nothing was cleared",
         ));
     }
-    let item = resolve_item(&request.launcher)?;
-    let (current, damaged_marker) = check_unused_here(ctx, &item, local)?;
-    let report = ClaimReport { damaged_marker: damaged_marker.clone(), ..report(&item, request.observed) };
-    if current.is_free() && damaged_marker.is_none() {
+    let target = resolve_target(&request.launcher)?;
+    let item = &target.item;
+    let (current, marker) = check_unused_here(ctx, item, local)?;
+    let report = report(&target, request.observed, &marker)?;
+    if current.is_free() && matches!(marker, Marker::Absent) {
         return Ok(ClearedClaim { report, cleared: false });
     }
-    if let Some(age) = recent_claim(&item, &current)? {
+    if let Marker::Abandoned(found) = &marker
+        && request.abandoned != Some(found.operation_id)
+    {
+        // Not the one the user was shown, or an older client that shows none.
+        return Err(unfinished(&item.launcher.display_name, found, ""));
+    }
+    let mut age = recent_claim(item, &current)?;
+    if age.is_none() && matches!(marker, Marker::Abandoned(_)) {
+        age = coordination::marker_age_on_share(&item.layout.coordination_dir)?.and_then(recent);
+    }
+    if let Some(age) = age {
         return Err(LwError::new(
             ErrorCode::ItemBusy,
             format!(
@@ -163,20 +300,45 @@ pub fn clear_stale_claim(ctx: &OpContext, request: ClearClaimRequest, local: &Lo
             ),
         ));
     }
-    if damaged_marker.is_some() {
+    // A package moved aside for deletion goes back first. If this stops right after, the item
+    // is at its place with its marker, and the same clear can run again.
+    let moved_back;
+    let coordination_dir = match &target.belongs_at {
+        None => &item.layout.coordination_dir,
+        Some(place) => {
+            crate::protect::rename(&item.layout.package_dir, place)?;
+            tracing::warn!(
+                package = %path_tag(place),
+                "a package that an abandoned remove protection had moved aside was put back by guided recovery"
+            );
+            moved_back = place.join(lockwell_core::layout::COORDINATION_DIR);
+            &moved_back
+        }
+    };
+    if let Marker::Abandoned(found) = &marker {
+        coordination::clear_txn_marker(coordination_dir, found.operation_id)?;
+        tracing::warn!(
+            package = %path_tag(&item.layout.package_dir),
+            operation = %found.operation_id,
+            kind = found.kind.as_str(),
+            phase = %found.phase,
+            "the marker of an operation this computer doesn't know was cleared by guided recovery after the user confirmed that no device uses the item"
+        );
+    }
+    if matches!(marker, Marker::Damaged(_)) {
         // Refuses with ITEM_BUSY, changing nothing, if the marker became readable meanwhile.
-        coordination::clear_unreadable_txn_marker(&item.layout.coordination_dir)?;
+        coordination::clear_unreadable_txn_marker(coordination_dir)?;
         tracing::warn!(
             package = %path_tag(&item.layout.package_dir),
             "a damaged operation marker was cleared by guided recovery after the user confirmed that no device uses the item"
         );
-        if current.is_free() {
-            return Ok(ClearedClaim { report, cleared: true });
-        }
+    }
+    if current.is_free() {
+        return Ok(ClearedClaim { report, cleared: true });
     }
     // Refuses with ITEM_BUSY, and changes nothing, unless the claim is still exactly the
     // one the user was shown.
-    coordination::clear_stale(&item.layout.coordination_dir, &report.claim)?;
+    coordination::clear_stale(coordination_dir, &report.claim)?;
     let (purpose, created_at_unix) = match &report.claim {
         ClaimStatus::Held(info) => (info.purpose.as_str(), info.created_at_unix),
         _ => ("unknown", 0),
@@ -190,15 +352,59 @@ pub fn clear_stale_claim(ctx: &OpContext, request: ClearClaimRequest, local: &Lo
     Ok(ClearedClaim { report, cleared: true })
 }
 
-fn report(item: &ResolvedPackage, claim: ClaimStatus) -> ClaimReport {
-    ClaimReport {
+fn report(target: &Target, claim: ClaimStatus, marker: &Marker) -> LwResult<ClaimReport> {
+    let item = &target.item;
+    let (damaged_marker, abandoned) = match marker {
+        Marker::Absent => (None, None),
+        Marker::Damaged(why) => (Some(why.clone()), None),
+        Marker::Abandoned(marker) => (None, Some(marker.clone())),
+    };
+    let mut left = match &abandoned {
+        Some(marker) => leftovers(item, marker.operation_id)?,
+        None => Vec::new(),
+    };
+    // The package itself isn't left over: clearing puts it back.
+    if target.belongs_at.is_some() {
+        left.retain(|path| *path != item.layout.package_dir);
+    }
+    Ok(ClaimReport {
         launcher: item.launcher.path.clone(),
         display_name: item.launcher.display_name.clone(),
         package_id: item.descriptor.package_id,
         last_seen_unix: heartbeat_of(item, &claim),
-        damaged_marker: None,
+        damaged_marker,
+        abandoned,
+        leftovers: left,
         claim,
-    }
+    })
+}
+
+/// The refusal for an operation on the item `name` that didn't finish and that has to be
+/// recovered first.
+fn unfinished(name: &str, marker: &TxnMarker, where_: &str) -> LwError {
+    LwError::new(
+        ErrorCode::RecoveryRequired,
+        format!(
+            "{} operation {} on {name} didn't finish{where_} (phase {}). Recover that operation first (lockwell \
+             pending, then lockwell recover). Its recovery releases the claim it took. Nothing was cleared",
+            marker.kind.as_str(),
+            marker.operation_id,
+            marker.phase
+        ),
+    )
+}
+
+/// True when this computer's journal has a record of `operation` or of any operation on
+/// `package_id`. A record that can't be read counts when a newer Lockwell wrote it, because
+/// that version can finish it. A damaged one doesn't: no version can.
+pub(crate) fn known_here(ctx: &OpContext, operation: OperationId, package_id: PackageId) -> LwResult<bool> {
+    let name = format!("{}.json", operation.to_canonical());
+    Ok(ctx.journal.list()?.iter().any(|entry| match entry {
+        Ok(record) => record.operation_id == operation || record.package_id == Some(package_id),
+        Err((path, error)) => {
+            error.code == ErrorCode::UnsupportedFormat && path.file_name().is_some_and(|file| file == name.as_str())
+        }
+    }))
 }
 
 /// The heartbeat time of `claim`, when the heartbeat on the share belongs to it.
@@ -262,42 +468,25 @@ fn age_by_local_clock(unix: u64) -> Option<i64> {
 
 /// Checks 2 to 4 of the module docs. Returns the claim as it is now, and why the operation
 /// marker can't be read when it's damaged.
-fn check_unused_here(
-    ctx: &OpContext,
-    item: &ResolvedPackage,
-    local: &LocalUse,
-) -> LwResult<(ClaimStatus, Option<String>)> {
+fn check_unused_here(ctx: &OpContext, item: &ResolvedPackage, local: &LocalUse) -> LwResult<(ClaimStatus, Marker)> {
     let name = &item.launcher.display_name;
     let package_id = item.descriptor.package_id;
     let coordination_dir = &item.layout.coordination_dir;
-    let unfinished = |kind: &str, operation: String, phase: &str, where_: &str| {
-        LwError::new(
-            ErrorCode::RecoveryRequired,
-            format!(
-                "{kind} operation {operation} on {name} didn't finish{where_} (phase {phase}). Recover that operation \
-                 first (lockwell pending, then lockwell recover). Its recovery releases the claim it took. \
-                 Nothing was cleared"
-            ),
-        )
-    };
-    let damaged_marker = match coordination::read_txn_marker(coordination_dir) {
-        Ok(Some(marker)) => {
-            return Err(unfinished(marker.kind.as_str(), marker.operation_id.to_string(), &marker.phase, ""));
+    let marker = match coordination::read_txn_marker(coordination_dir) {
+        Ok(Some(marker)) if known_here(ctx, marker.operation_id, package_id)? => {
+            return Err(unfinished(name, &marker, " on this computer"));
         }
-        Ok(None) => None,
+        Ok(Some(marker)) => Marker::Abandoned(marker),
+        Ok(None) => Marker::Absent,
         // Malformed, empty or too large: no device can match it to its operation.
-        Err(error) if error.code == ErrorCode::RecoveryRequired => Some(error.message),
+        Err(error) if error.code == ErrorCode::RecoveryRequired => Marker::Damaged(error.message),
         Err(error) => return Err(error),
     };
     // A journal file that can't be read can't be matched to a package. `pending` lists it.
     for record in ctx.journal.list()?.into_iter().flatten() {
         if record.package_id == Some(package_id) {
-            return Err(unfinished(
-                record.kind.as_str(),
-                record.operation_id.to_string(),
-                &record.phase,
-                " on this computer",
-            ));
+            let marker = TxnMarker::new(record.operation_id, record.kind, &record.phase, record.package_id)?;
+            return Err(unfinished(name, &marker, " on this computer"));
         }
     }
     let claim = coordination::inspect(coordination_dir)?;
@@ -320,7 +509,7 @@ fn check_unused_here(
         return Err(LwError::new(ErrorCode::ItemBusy, format!("{what}. Nothing was cleared")));
     }
     if claim.is_free() {
-        return Ok((claim, damaged_marker));
+        return Ok((claim, marker));
     }
     if !local.unexplained_mounts.is_empty() {
         let drives: Vec<String> = local.unexplained_mounts.iter().map(|path| path.display().to_string()).collect();
@@ -334,7 +523,7 @@ fn check_unused_here(
             ),
         ));
     }
-    Ok((claim, damaged_marker))
+    Ok((claim, marker))
 }
 
 /// The claim on a folder that lets only 1 protect run in it at a time
@@ -775,7 +964,12 @@ mod tests {
         }
 
         fn request(&self, observed: &ClaimStatus) -> ClearClaimRequest {
-            ClearClaimRequest { launcher: self.launcher.clone(), observed: observed.clone(), confirmed: true }
+            ClearClaimRequest {
+                launcher: self.launcher.clone(),
+                observed: observed.clone(),
+                confirmed: true,
+                abandoned: None,
+            }
         }
 
         fn clear(&self, observed: &ClaimStatus, local: &LocalUse) -> LwResult<ClearedClaim> {
@@ -1043,21 +1237,174 @@ mod tests {
         assert!(f.claim().is_free());
     }
 
+    /// The same item on another computer, or on this one after its journal was lost.
+    fn other_computer(f: &Fixture) -> OpContext {
+        let root = f.launcher.parent().unwrap().parent().unwrap();
+        OpContext {
+            engines: Arc::new(SharedMock(f.engine.clone())),
+            journal: Journal::open(&root.join("app2").join("journal")).unwrap(),
+            platform: Arc::new(FakePlatform::new(&root.join("app2").join("mounts"))),
+            faults: Arc::new(NoFaults),
+            scan_policy: Default::default(),
+            device_label: None,
+        }
+    }
+
+    fn new_password() -> Secret {
+        Secret::from_string("another synthetic password".into())
+    }
+
+    /// Stop a password change at `point`, as a power cut would.
+    fn cut_off_password_change(f: &mut Fixture, point: &str) {
+        let faults = Arc::new(crate::context::ScriptedFaults::new());
+        faults.inject(point, crate::context::Fault::Crash);
+        f.ctx.faults = faults.clone();
+        let request = crate::rewrap::ChangePasswordRequest {
+            launcher: f.launcher.clone(),
+            old: password(),
+            new: new_password(),
+            confirmation: new_password(),
+            reminder: None,
+        };
+        crate::rewrap::change_password(&f.ctx, request, &mut NoProgress, &CancelToken::new()).unwrap_err();
+        assert!(faults.fired(), "{point}");
+        f.ctx.faults = Arc::new(NoFaults);
+    }
+
+    fn opens_with(ctx: &OpContext, launcher: &Path, password: Secret) -> LwResult<()> {
+        let request = UnlockRequest {
+            launcher: launcher.to_path_buf(),
+            password,
+            mode: AccessMode::ReadWrite,
+            open_file_manager: false,
+        };
+        assert!(matches!(lock(ctx, unlock(ctx, request)?), LockResult::Locked { .. }));
+        Ok(())
+    }
+
+    /// Audit 2026-12-15, finding 3: an operation whose computer is gone used to block the item
+    /// for good. The confirmed clear now removes its marker, and changes nothing else.
     #[test]
-    fn a_pending_operation_marker_is_refused() {
+    fn an_operation_no_journal_knows_can_be_cleared_with_the_claim() {
+        for point in ["changePassword:after-claimed", "changePassword:after-staged", "changePassword:after-committed"] {
+            let mut f = fixture();
+            cut_off_password_change(&mut f, point);
+            // This computer has the record: it has to finish it.
+            let error = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RecoveryRequired, "{point}: {error}");
+            assert!(!crate::session::inspect_item(&f.ctx, &f.launcher).unwrap().pending_elsewhere, "{point}");
+
+            let other = other_computer(&f);
+            assert!(crate::session::inspect_item(&other, &f.launcher).unwrap().pending_elsewhere, "{point}");
+            let report = inspect_stale_claim(&other, &f.launcher, &nothing_local()).unwrap();
+            let found = report.abandoned.clone().unwrap_or_else(|| panic!("{point}: the marker is reported"));
+            assert_eq!(found.kind, OperationKind::ChangePassword, "{point}");
+            let request = |observed: &ClaimStatus, abandoned| ClearClaimRequest { abandoned, ..f.request(observed) };
+            // Not without naming it, and not while it may still be running.
+            let error = clear_stale_claim(&other, request(&report.claim, None), &nothing_local()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RecoveryRequired, "{point}: {error}");
+            let aged = f.age_claim();
+            let error =
+                clear_stale_claim(&other, request(&aged, Some(found.operation_id)), &nothing_local()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ItemBusy, "{point}: the marker was just written: {error}");
+            // The desktop app reads the seconds from these words, to count down to the next try.
+            let words = error.message.split_once("written ").and_then(|(_, rest)| rest.split_once(" seconds ago"));
+            assert!(words.is_some_and(|(age, _)| age.parse::<u64>().is_ok()), "{error}");
+            written_an_hour_ago_for_tests(&f.layout.txn_marker);
+            assert!(coordination::read_txn_marker(&f.layout.coordination_dir).unwrap().is_some(), "{point}");
+
+            let cleared =
+                clear_stale_claim(&other, request(&aged, Some(found.operation_id)), &nothing_local()).unwrap();
+            assert!(cleared.cleared, "{point}");
+            let (works, refused) = if point.ends_with("committed") {
+                (new_password(), password())
+            } else {
+                (password(), new_password())
+            };
+            opens_with(&other, &f.launcher, works).unwrap_or_else(|e| panic!("{point}: {e}"));
+            assert!(opens_with(&other, &f.launcher, refused).is_err(), "{point}");
+
+            // The first computer comes back: its record closes, and the item is left alone.
+            let pending = crate::list_pending(&f.ctx).unwrap().operations;
+            assert_eq!(pending.len(), 1, "{point}");
+            let outcome = crate::recover(
+                &f.ctx,
+                pending[0].operation_id,
+                Some(&password()),
+                crate::RecoveryDecision::Automatic,
+                &mut NoProgress,
+                &CancelToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("{point}: {e}"));
+            assert!(outcome.message.contains("cleared on another computer"), "{point}: {}", outcome.message);
+            assert!(f.ctx.journal.list().unwrap().is_empty(), "{point}");
+        }
+    }
+
+    /// A remove protection had moved the package aside for deletion when its computer was lost.
+    /// Nothing of it was deleted yet, so the clear puts it back.
+    #[test]
+    fn a_package_moved_aside_by_a_lost_computer_comes_back() {
+        let mut f = fixture();
+        let faults = Arc::new(crate::context::ScriptedFaults::new());
+        faults.inject("removeProtection:after-deleting", crate::context::Fault::Crash);
+        f.ctx.faults = faults.clone();
+        let request = crate::restore::RemoveProtectionRequest {
+            launcher: f.launcher.clone(),
+            password: password(),
+            destination_name: None,
+            delete_package: true,
+            acknowledged_plaintext: true,
+            skip_damaged: false,
+        };
+        crate::restore::remove_protection(&f.ctx, request, &mut NoProgress, &CancelToken::new()).unwrap_err();
+        assert!(faults.fired() && !f.layout.package_dir.exists());
+
+        let other = other_computer(&f);
+        let error = crate::session::inspect_item(&other, &f.launcher).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+        assert!(error.message.contains("recover-claim"), "{error}");
+        let report = inspect_stale_claim(&other, &f.launcher, &nothing_local()).unwrap();
+        let operation = report.abandoned.as_ref().unwrap().operation_id;
+        let aside = f.layout.data_root.join(format!(".deleting-{operation}"));
+        let coordination_dir = aside.join(lockwell_core::layout::COORDINATION_DIR);
+        age_claim_for_tests(&coordination_dir);
+        written_an_hour_ago_for_tests(&coordination_dir.join(lockwell_core::layout::TXN_MARKER_FILE));
+        let observed = coordination::inspect(&coordination_dir).unwrap();
+        let request = ClearClaimRequest { abandoned: Some(operation), ..f.request(&observed) };
+        assert!(clear_stale_claim(&other, request, &nothing_local()).unwrap().cleared);
+        assert!(!aside.exists() && f.claim().is_free());
+        opens_with(&other, &f.launcher, password()).unwrap();
+        // What was restored before is still there.
+        assert!(f.launcher.with_extension("").join("a.txt").exists());
+    }
+
+    /// Only for the words the user reads: this computer's own claim, left by a crash.
+    #[test]
+    fn a_claim_of_this_computer_is_recognised_by_its_label() {
+        let mut f = fixture();
+        f.ctx.device_label = Some("Laptop".into());
+        drop(f.unlock());
+        assert!(crate::session::inspect_item(&f.ctx, &f.launcher).unwrap().claim_is_ours);
+        f.ctx.device_label = Some("Desktop".into());
+        assert!(!crate::session::inspect_item(&f.ctx, &f.launcher).unwrap().claim_is_ours);
+        f.ctx.device_label = None;
+        assert!(!crate::session::inspect_item(&f.ctx, &f.launcher).unwrap().claim_is_ours);
+    }
+
+    /// The original a protect had set aside is named, so nobody deletes it too early.
+    #[test]
+    fn what_a_lost_protect_left_is_named() {
         let f = fixture();
-        let stale = f.stale_session_claim();
         let operation = OperationId::new_random();
-        let marker = TxnMarker::new(operation, OperationKind::ChangePassword, "staged", Some(f.package_id)).unwrap();
+        let marker = TxnMarker::new(operation, OperationKind::Protect, "published", Some(f.package_id)).unwrap();
         coordination::write_txn_marker(&f.layout.coordination_dir, &marker).unwrap();
-        let error = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
-        assert!(error.message.contains("pending") && error.message.contains("recover"), "{error}");
-        assert!(error.message.contains(&operation.to_string()), "{error}");
-        let error = f.clear(&stale, &nothing_local()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
-        assert_eq!(f.claim(), stale, "the claim stays for the operation's own recovery");
-        assert!(coordination::read_txn_marker(&f.layout.coordination_dir).unwrap().is_some());
+        let left = f.layout.parent.join(lockwell_core::layout::retired_name("Stale data", operation));
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(f.layout.parent.join("Stale data.lockwell-retired-of another one")).unwrap();
+        let report = inspect_stale_claim(&f.ctx, &f.launcher, &nothing_local()).unwrap();
+        assert_eq!(report.leftovers, [left]);
+        assert_eq!(report.abandoned.unwrap().operation_id, operation);
     }
 
     #[test]

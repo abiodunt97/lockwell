@@ -181,6 +181,25 @@ class WorkerLoopTest {
         assertEquals("progress", events.get(1).get("event"));
     }
 
+    /** The client's stall timer counts every line as a sign of life, so a line that says nothing new isn't written. */
+    @Test
+    void progressThatSaysNothingNewIsntWritten() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        AtomicLong now = new AtomicLong(0);
+        OpContext ctx = new OpContext(9, new AtomicBoolean(), new Protocol(out), now::get);
+        ctx.progress(0, 0);
+        for (int i = 0; i < 5; i++) {
+            now.addAndGet(TimeUnit.MINUTES.toNanos(1));
+            ctx.progress(0, 0);
+        }
+        assertEquals(1, lines(out).size());
+        ctx.progress(0, 1);
+        now.addAndGet(TimeUnit.MINUTES.toNanos(1));
+        ctx.progress(0, 1);
+        ctx.progress(1, 1);
+        assertEquals(3, lines(out).size(), "either count is a change");
+    }
+
     @Test
     void cancelFlagStopsAtTheNextSafePoint() {
         AtomicBoolean flag = new AtomicBoolean();

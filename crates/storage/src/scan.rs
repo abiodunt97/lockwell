@@ -113,27 +113,88 @@ impl Inventory {
 /// is on a network share, where Lockwell can't see links made on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanIssue {
-    ReadOnly { rel: String },
-    Symlink { rel: String },
-    ReparsePoint { rel: String },
-    CloudPlaceholder { rel: String },
-    SpecialFile { rel: String },
-    HardLink { rel: String, links: u64 },
-    AlternateDataStream { rel: String, stream: String },
-    ExtendedAttribute { rel: String, name: String },
-    NonUtf8Name { rel_lossy: String },
-    NonPortableName { rel: String, reason: String },
-    CaseOrNormalizationCollision { first: String, second: String },
-    ReservedName { rel: String },
-    TooDeep { rel: String },
-    TooManyEntries { limit: u64 },
-    Unreadable { rel: String, reason: String },
-    PermissionDenied { rel: String },
-    ChangedDuringScan { rel: String },
-    MountPoint { rel: String },
-    CantDelete { rel: String, why: DeleteBlocker },
-    MountUnknown { rel: String },
-    SameItem { first: String, second: String },
+    ReadOnly {
+        rel: String,
+    },
+    /// Windows: a file or folder with the hidden or system attribute. The vault doesn't keep
+    /// either, so it's only ever a warning.
+    HiddenOrSystem {
+        rel: String,
+    },
+    /// Windows: permissions set on a file or folder itself, or on the selected folder (`.`).
+    /// The vault keeps none. Inherited ones aren't reported: a restored item inherits them
+    /// again from the folder it's in. Only ever a warning.
+    OwnPermissions {
+        rel: String,
+    },
+    Symlink {
+        rel: String,
+    },
+    ReparsePoint {
+        rel: String,
+    },
+    CloudPlaceholder {
+        rel: String,
+    },
+    SpecialFile {
+        rel: String,
+    },
+    HardLink {
+        rel: String,
+        links: u64,
+    },
+    AlternateDataStream {
+        rel: String,
+        stream: String,
+    },
+    ExtendedAttribute {
+        rel: String,
+        name: String,
+    },
+    NonUtf8Name {
+        rel_lossy: String,
+    },
+    NonPortableName {
+        rel: String,
+        reason: String,
+    },
+    CaseOrNormalizationCollision {
+        first: String,
+        second: String,
+    },
+    ReservedName {
+        rel: String,
+    },
+    TooDeep {
+        rel: String,
+    },
+    TooManyEntries {
+        limit: u64,
+    },
+    Unreadable {
+        rel: String,
+        reason: String,
+    },
+    PermissionDenied {
+        rel: String,
+    },
+    ChangedDuringScan {
+        rel: String,
+    },
+    MountPoint {
+        rel: String,
+    },
+    CantDelete {
+        rel: String,
+        why: DeleteBlocker,
+    },
+    MountUnknown {
+        rel: String,
+    },
+    SameItem {
+        first: String,
+        second: String,
+    },
     NetworkShare,
 }
 
@@ -281,6 +342,15 @@ impl fmt::Display for ScanIssue {
             ScanIssue::ReadOnly { rel } => write!(
                 f,
                 "'{rel}' is read-only, but the protected copy doesn't keep that, so it comes back writable after restore"
+            ),
+            ScanIssue::HiddenOrSystem { rel } => write!(
+                f,
+                "'{rel}' is a hidden or system item, but the protected copy doesn't keep that, so it's visible after restore"
+            ),
+            ScanIssue::OwnPermissions { rel } => write!(
+                f,
+                "'{rel}' has permissions of its own, but the protected copy doesn't keep them, so after restore it \
+                 has those of the folder it's in"
             ),
             ScanIssue::Symlink { rel } => write!(f, "'{rel}' is a symbolic link"),
             ScanIssue::ReparsePoint { rel } => write!(f, "'{rel}' is a junction or other reparse point"),
@@ -481,6 +551,8 @@ enum DroppedMetadata {
     DesktopComments,
     DesktopDetails,
     AccessLists,
+    HiddenOrSystem,
+    OwnPermissions,
 }
 
 impl DroppedMetadata {
@@ -508,6 +580,8 @@ impl DroppedMetadata {
                 };
                 (rel, kind)
             }
+            ScanIssue::HiddenOrSystem { rel } => (rel, Self::HiddenOrSystem),
+            ScanIssue::OwnPermissions { rel } => (rel, Self::OwnPermissions),
             _ => return None,
         };
         Some((kind, rel.as_str()))
@@ -526,6 +600,8 @@ impl DroppedMetadata {
             Self::DesktopComments => "Comments set in the file manager",
             Self::DesktopDetails => "Other details the desktop noted (such as the language)",
             Self::AccessLists => "Access control lists (ACLs) that give other accounts access",
+            Self::HiddenOrSystem => "The hidden or system attribute",
+            Self::OwnPermissions => "Permissions set specially, not taken from the folder above,",
         }
     }
 }
@@ -551,7 +627,11 @@ pub fn describe_warnings(warnings: &[ScanIssue]) -> Vec<String> {
     }
     for (kind, items) in groups {
         let count = items.len();
-        let quoted: Vec<String> = items.iter().take(NAMED).map(|rel| format!("'{rel}'")).collect();
+        let name = |rel: &&str| match *rel {
+            "." => "the folder itself".to_string(),
+            rel => format!("'{rel}'"),
+        };
+        let quoted: Vec<String> = items.iter().take(NAMED).map(name).collect();
         let named = match (quoted.len(), count - quoted.len()) {
             (1, 0) => quoted[0].clone(),
             (n, 0) => format!("{} and {}", quoted[..n - 1].join(", "), quoted[n - 1]),
@@ -887,6 +967,16 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// What Windows keeps beside an entry and the vault doesn't.
+    fn warn_of_lost_attributes(&mut self, rel: &str, facts: &ScanFacts) {
+        if facts.hidden_or_system {
+            self.warnings.push(ScanIssue::HiddenOrSystem { rel: rel.to_string() });
+        }
+        if facts.own_permissions {
+            self.warnings.push(ScanIssue::OwnPermissions { rel: rel.to_string() });
+        }
+    }
+
     /// Check streams or extended attributes of one entry (or the root, `rel` ".").
     fn check_extra_metadata(&mut self, path: &Path, rel: &str, facts: &ScanFacts) -> LwResult<()> {
         let items = match sys::extra_metadata(path, facts.has_eas) {
@@ -1079,6 +1169,7 @@ impl<'a> Scanner<'a> {
                 },
             };
 
+            self.warn_of_lost_attributes(&rel_s, &facts);
             match kind {
                 InventoryKind::File => {
                     self.files += 1;
@@ -1161,6 +1252,7 @@ pub fn scan_tree(root: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
     let mut scanner = Scanner::new(policy, cancel);
     let mut pending: Vec<Pending> = Vec::new();
     if let Some(root_dir) = scanner.root(&io_root)? {
+        scanner.warn_of_lost_attributes(".", &root_dir.facts);
         scanner.check_extra_metadata(&io_root, ".", &root_dir.facts)?;
         pending.push(root_dir);
     }
@@ -1183,6 +1275,27 @@ pub fn scan_tree(root: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
         },
         blocking: scanner.blocking,
     })
+}
+
+/// The first folder of `inventory` that a program has open so that Windows wouldn't rename the
+/// scanned folder, as its relative path (`.` for the folder itself). Always `None` on macOS and
+/// Linux, which rename it anyway. Open files are found by
+/// [`crate::hash::hash_unused_inventory_files`].
+pub fn first_folder_in_use(inventory: &Inventory, cancel: &CancelToken) -> LwResult<Option<String>> {
+    let in_use = |path: &Path, root: bool| {
+        sys::folder_in_use(path, root)
+            .map_err(|e| fsx::map_io_error(ErrorCode::NetworkUnavailable, "checking whether a folder is open", &e))
+    };
+    if in_use(&inventory.root, true)? {
+        return Ok(Some(".".to_string()));
+    }
+    for entry in inventory.entries.iter().filter(|entry| entry.kind == InventoryKind::Dir) {
+        cancel.check()?;
+        if in_use(&entry.rel.to_native(&inventory.root), false)? {
+            return Ok(Some(entry.rel.to_slash_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Scan the one regular file at `path` with the same rules [`scan_tree`] applies to every
@@ -1323,6 +1436,7 @@ pub fn scan_file(path: &Path, policy: &ScanPolicy, cancel: &CancelToken) -> LwRe
     // committed needs the same permission as deleting it.
     scanner.check_deletable(&name, &facts, None);
     scanner.check_extra_metadata(&io_path, &name, &facts)?;
+    scanner.warn_of_lost_attributes(&name, &facts);
     if info.readonly {
         scanner.warnings.push(ScanIssue::ReadOnly { rel: name.clone() });
     }
@@ -1477,6 +1591,9 @@ mod tests {
         let attr = |rel: &str, name: &str| ScanIssue::ExtendedAttribute { rel: rel.into(), name: name.into() };
         let warnings = vec![
             ScanIssue::ReadOnly { rel: "notes.txt".into() },
+            ScanIssue::HiddenOrSystem { rel: "desktop.ini".into() },
+            ScanIssue::OwnPermissions { rel: ".".into() },
+            ScanIssue::OwnPermissions { rel: "shared".into() },
             attr("a.pdf", FINDER_TAGS_XATTR),
             attr("a.pdf", DOWNLOAD_SOURCE_XATTR),
             attr("a.pdf", "com.apple.quarantine"),
@@ -1497,6 +1614,10 @@ mod tests {
                 "The address a file was downloaded from on 1 item won't be kept: 'a.pdf'".to_string(),
                 "Finder tags on 5 items won't be kept: 'a.pdf', 'b.pdf', 'c.pdf' and 2 more".to_string(),
                 "Other Spotlight details (such as screenshot details) on 1 item won't be kept: 'shot.png'".to_string(),
+                "The hidden or system attribute on 1 item won't be kept: 'desktop.ini'".to_string(),
+                "Permissions set specially, not taken from the folder above, on 2 items won't be kept: the folder \
+                 itself and 'shared'"
+                    .to_string(),
             ]
         );
         assert!(describe_warnings(&[]).is_empty());

@@ -59,7 +59,7 @@ class FileOpsTest {
         Path vault = tmp.resolve("vault");
         vaults.initialize(vault, PASSWORD.clone());
         opened = vaults.authenticate(vault, PASSWORD.clone());
-        session = new Session("0123456789abcdef0123456789abcdef", opened.fs(), vault, opened.vaultId());
+        session = new Session("0123456789abcdef0123456789abcdef", vault, opened);
     }
 
     @AfterEach

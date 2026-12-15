@@ -276,7 +276,7 @@ class MountIT {
                 // An editor saves: a lock file next to the document, a temporary file, then a
                 // rename over the original. ATOMIC_MOVE calls MoveFileEx directly, as editors do.
                 // Without it Java's Windows move compares file indexes first, and fuse-nio-adapter
-                // 7.0.1 reports none, so every file on the mount looks like the same file and the
+                // 7.1.0 reports none, so every file on the mount looks like the same file and the
                 // move silently does nothing (docs/engine-worker-protocol.md section 4.11).
                 Files.write(mountPoint.resolve("~$Passport.pdf"), new byte[]{1, 2, 3});
                 Files.write(mountPoint.resolve("Passport.pdf.tmp"), saved);
@@ -604,6 +604,86 @@ class MountIT {
         WorkerProcess.Response listed = w.call("listTree", f("handle", handle));
         assertTrue(listed.ok(), () -> listed.code() + " " + listed.message());
         return listed.events("entry").stream().map(e -> (String) e.get("path")).sorted().toList();
+    }
+
+    /**
+     * The steps that made a long-named file unreadable for good with cryptofs 2.8.0
+     * (docs/audit-2026-12-15.md, finding 1), on a real drive: another program still reads the old
+     * file while an editor swaps in the new one and then saves again in place.
+     */
+    @Test
+    void aFileSavedWhileTheOldOneIsStillOpenStaysReadable() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.writeString(source.resolve("seed.txt"), "synthetic");
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        Map<String, String> expected = new TreeMap<>();
+        expected.put("seed.txt", sha256("synthetic".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            try {
+                for (String name : List.of("short.txt", "L".repeat(146) + ".txt", "\u6587".repeat(60) + ".txt")) {
+                    Path target = m.mountPoint().resolve(name);
+                    Path backup = m.mountPoint().resolve("backup.txt");
+                    Path temp = m.mountPoint().resolve("temp.txt");
+                    byte[] saved = bytes(new Random(name.length()), 3000);
+                    Files.write(target, bytes(new Random(1), 5000));
+                    Files.write(temp, bytes(new Random(2), 5000));
+                    try (FileChannel reader = FileChannel.open(target, StandardOpenOption.READ)) {
+                        // ATOMIC_MOVE as editors rename: see aSubfolderRootShowsOnlyThatFolder.
+                        Files.move(target, backup, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                        Files.move(temp, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                        try (FileChannel writer = FileChannel.open(target, StandardOpenOption.WRITE)) {
+                            writer.write(ByteBuffer.wrap(saved), 0);
+                            writer.truncate(saved.length);
+                        }
+                        assertTrue(reader.isOpen());
+                    }
+                    Files.delete(backup);
+                    assertArrayEquals(saved, Files.readAllBytes(target), name.length() + " characters");
+                    expected.put(name, sha256(saved));
+                }
+            } finally {
+                unmountForCleanup(w, m.handle());
+                assertGone(m.mountPoint());
+            }
+            WorkerProcess.Response listed = w.call("listTree", f("handle", m.handle(), "hashes", true));
+            assertTrue(listed.ok(), () -> listed.code() + " " + listed.message());
+            Map<String, String> files = new TreeMap<>();
+            listed.events("entry").forEach(e -> files.put((String) e.get("path"), (String) e.get("sha256")));
+            assertEquals(expected, files, "the saved versions are in the vault");
+            assertTrue(w.call("shutdown").ok());
+        }
+    }
+
+    /** Protocol section 4.11: a read-write mount writes a missing spare key file, a read-only one doesn't. */
+    @Test
+    void aReadWriteMountWritesAMissingSpareKeyFile() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source);
+        Files.createDirectories(tmp.resolve("jvm-errors"));
+        try (WorkerProcess w = new WorkerProcess(tmp.resolve("jvm-errors"))) {
+            Mounted m = mountImported(w, source);
+            unmountForCleanup(w, m.handle());
+            assertGone(m.mountPoint());
+            Path spare = m.vault().resolve("masterkey.cryptomator.lockwell-spare");
+            byte[] live = Files.readAllBytes(m.vault().resolve("masterkey.cryptomator"));
+            assertArrayEquals(live, Files.readAllBytes(spare));
+            Files.delete(spare);
+            for (boolean readOnly : new boolean[] {true, false}) {
+                WorkerProcess.Response mount = w.call("mount",
+                        f("handle", m.handle(), "mountPoint", m.mountPoint().toString(), "readOnly", readOnly));
+                assertTrue(mount.ok(), () -> "mount failed: " + mount.code() + " " + mount.message() + "\n" + w.stderr());
+                try {
+                    assertEquals(!readOnly, Files.exists(spare));
+                } finally {
+                    unmountForCleanup(w, m.handle());
+                    assertGone(m.mountPoint());
+                }
+            }
+            assertArrayEquals(live, Files.readAllBytes(spare));
+            assertTrue(w.call("shutdown").ok());
+        }
     }
 
     /**

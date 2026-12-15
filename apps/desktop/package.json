@@ -1,6 +1,6 @@
 {
   "name": "lockwell-desktop",
-  "version": "0.1.0",
+  "version": "1.4.0",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -15,6 +15,7 @@
   },
   "devDependencies": {
     "@playwright/test": "1.60.0",
+    "@tauri-apps/cli": "2.12.6",
     "typescript": "5.9.3",
     "vite": "6.4.3",
     "vitest": "3.2.6"

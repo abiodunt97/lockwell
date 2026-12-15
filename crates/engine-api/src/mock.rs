@@ -130,6 +130,39 @@ fn hidden_registry() -> &'static Mutex<HashMap<EngineVaultId, u64>> {
     HIDDEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Paths of items a test damaged ([`MockEngine::damage_item`]), by vault ID.
+fn damaged_registry() -> &'static Mutex<HashMap<EngineVaultId, std::collections::BTreeSet<String>>> {
+    static DAMAGED: OnceLock<Mutex<HashMap<EngineVaultId, std::collections::BTreeSet<String>>>> = OnceLock::new();
+    DAMAGED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What reading `path` does in a vault with the damaged items `damaged`: `Ok(false)` reads it,
+/// `Ok(true)` leaves it out (reported to `on_damaged` unless it's inside a damaged folder), and
+/// without `on_damaged` the first damaged item fails as with the worker, naming it.
+fn skip_damaged(
+    damaged: &std::collections::BTreeSet<String>,
+    path: &str,
+    on_damaged: &mut Option<&mut dyn FnMut(String)>,
+) -> LwResult<bool> {
+    if damaged.iter().any(|folder| path.strip_prefix(folder.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
+        return Ok(true);
+    }
+    if !damaged.contains(path) {
+        return Ok(false);
+    }
+    match on_damaged {
+        Some(report) => {
+            report(path.to_string());
+            Ok(true)
+        }
+        None => Err(LwError::new(
+            ErrorCode::VerificationFailed,
+            "engine: reading a file: encrypted data failed its integrity check",
+        )
+        .with_entry(lockwell_core::InnerPath::new(path))),
+    }
+}
+
 fn snapshot(id: EngineVaultId) -> LwResult<Contents> {
     with_contents(id, |c| c.clone())
 }
@@ -628,6 +661,14 @@ impl MockEngine {
         lock(hidden_registry()).insert(id, count);
     }
 
+    /// Damage the file or folder at `path` in the mock vault at `vault_dir`, as a broken disk or
+    /// a bad sync does: its content doesn't decrypt any more. Panics if `vault_dir` isn't a
+    /// mock vault.
+    pub fn damage_item(vault_dir: &Path, path: &str) {
+        let id = read_vault_id(vault_dir).expect("a mock vault");
+        lock(damaged_registry()).entry(id).or_default().insert(path.to_string());
+    }
+
     /// Put a symbolic link entry into an open vault, as a vault made by another client
     /// could contain. `list_tree` reports it, `export_tree` stops on it with `PATH_UNSAFE`.
     pub fn add_vault_symlink(&self, vault: &VaultHandle, path: &str) -> LwResult<()> {
@@ -851,10 +892,12 @@ impl MockEngine {
         vault: &VaultHandle,
         hashes: bool,
         on_entry: &mut dyn FnMut(TreeEntry),
+        mut on_damaged: Option<&mut dyn FnMut(String)>,
         progress: &mut dyn ProgressSink,
         cancel: &CancelToken,
     ) -> LwResult<TreeSummary> {
         let id = self.vault_id(vault)?;
+        let damaged = lock(damaged_registry()).get(&id).cloned().unwrap_or_default();
         let phase = if hashes {
             ProgressPhase::Verifying
         } else {
@@ -863,6 +906,10 @@ impl MockEngine {
         let mut summary = TreeSummary::default();
         for (path, node) in snapshot(id)? {
             cancel.check()?;
+            // Only reading a file's content finds damage in it.
+            if hashes && skip_damaged(&damaged, &path, &mut on_damaged)? {
+                continue;
+            }
             let entry = match node {
                 Node::Dir { mtime_ms } => {
                     summary.dirs += 1;
@@ -892,10 +939,12 @@ impl MockEngine {
         vault: &VaultHandle,
         dest_root: &Path,
         on_entry: &mut dyn FnMut(TreeEntry),
+        mut on_damaged: Option<&mut dyn FnMut(String)>,
         progress: &mut dyn ProgressSink,
         cancel: &CancelToken,
     ) -> LwResult<TreeSummary> {
         let id = self.vault_id(vault)?;
+        let damaged = lock(damaged_registry()).get(&id).cloned().unwrap_or_default();
         absolute_utf8(dest_root, "destination folder")?;
         let contents = snapshot(id)?;
         fs::create_dir(dest_root).map_err(|e| match e.kind() {
@@ -911,6 +960,9 @@ impl MockEngine {
         let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
         for (rel, node) in contents {
             cancel.check()?;
+            if skip_damaged(&damaged, &rel, &mut on_damaged)? {
+                continue;
+            }
             let target = native_under(dest_root, &rel)?;
             match node {
                 Node::Dir { mtime_ms } => {
@@ -1433,6 +1485,7 @@ impl MockEngine {
                 failed_writes: true,
                 mount_activity: true,
                 read_only_switch: true,
+                skip_damaged: true,
                 mount: fake_mount,
                 mount_providers: if fake_mount {
                     vec![MOCK_MOUNT_PROVIDER.into()]
@@ -1489,7 +1542,7 @@ impl VaultEngine for MockEngine {
         cancel: &CancelToken,
     ) -> LwResult<TreeSummary> {
         self.ctl.enter("listTree")?;
-        let r = self.do_list(vault, hashes, on_entry, progress, cancel);
+        let r = self.do_list(vault, hashes, on_entry, None, progress, cancel);
         self.ctl.leave("listTree", r)
     }
 
@@ -1502,7 +1555,34 @@ impl VaultEngine for MockEngine {
         cancel: &CancelToken,
     ) -> LwResult<TreeSummary> {
         self.ctl.enter("exportTree")?;
-        let r = self.do_export(vault, dest_root, on_entry, progress, cancel);
+        let r = self.do_export(vault, dest_root, on_entry, None, progress, cancel);
+        self.ctl.leave("exportTree", r)
+    }
+
+    fn list_readable(
+        &mut self,
+        vault: &VaultHandle,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        self.ctl.enter("listTree")?;
+        let r = self.do_list(vault, true, on_entry, Some(on_damaged), progress, cancel);
+        self.ctl.leave("listTree", r)
+    }
+
+    fn export_readable(
+        &mut self,
+        vault: &VaultHandle,
+        dest_root: &Path,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        self.ctl.enter("exportTree")?;
+        let r = self.do_export(vault, dest_root, on_entry, Some(on_damaged), progress, cancel);
         self.ctl.leave("exportTree", r)
     }
 

@@ -16,8 +16,14 @@ Lockwell.app/Contents/
     Resources/
         runtime/                a Java runtime made with jlink from JDK 25
         engine/lockwell-worker.jar
+        engine/lockwell-worker.aot  the worker's startup cache (scripts/worker_aot.py)
         Lockwell.icns, ProtectedFolder.icns, ProtectedFile.icns
 ```
+
+`bundle-macos.sh` makes the startup cache from the bundled runtime and jar before it signs the
+app, when `python3` is on PATH. It's a Java ahead-of-time cache that starts the worker about
+half a second sooner. Java uses it only with the exact runtime and jar it was made from, and
+starts without it otherwise.
 
 The runtime and the worker are in `Resources`, not next to the programs: code signing
 reserves `Contents/MacOS` for signed code. A release build finds them there
@@ -29,6 +35,113 @@ URL scheme (`CFBundleURLTypes`) from [`Info.plist.fragment.xml`](Info.plist.frag
 which `crates/platform-api/src/assoc.rs` generates (a test checks that they match). Both
 types are regular files that conform to `public.data`, not packages. The document icons
 reuse the app icon for now.
+
+## The installer
+
+`scripts/build-installer.sh` on a Mac runs `bundle-macos.sh`, then `pkgbuild` creates the app
+component. `productbuild` combines it with [Distribution.xml](Distribution.xml), the light and
+dark chrome backgrounds and the welcome and conclusion pages in [resources](resources/).
+When a signing identity is available, `productbuild` signs the complete installer.
+
+The result is `target/installer/Lockwell-<version>-macos-<arch>.pkg`, where `<arch>` is
+`arm64` on Apple silicon and `x86_64` on Intel. It installs `Lockwell.app` in `/Applications`
+(not relocatable, so a copy the user moved isn't updated in place) and has 2 scripts, which
+run as root and run Lockwell as the user at the screen (`launchctl asuser`, then `sudo -u`):
+
+- `preinstall`: when the controller or the worker runs from `/Applications/Lockwell.app`,
+  asks that user in a dialog, ends the app, runs `lockwell shutdown --unattended` and waits
+  up to 30 seconds. The option keeps lost-change warnings as notices for the app. A Lockwell
+  from before it answers with exit code 2 and gets `lockwell shutdown`. It's asked again
+  every 10 seconds, because it refuses while an operation is still being undone. If the user
+  says no, or Lockwell still runs, the install fails and nothing changes.
+- `postinstall`: `lockwell register-shell`.
+
+The app offers macFUSE itself the first time an item is unlocked, so the package doesn't
+carry it. The app carries `LICENSE.txt` and `NOTICE.md` in `Contents/Resources`. Without a
+Developer ID (next section), Gatekeeper blocks the package until the user allows it in
+System Settings (ADR-008). The package hasn't been built on a Mac yet.
+
+## Signing and notarisation
+
+With a Developer ID, the package opens without a warning. It takes 2 certificates from the
+Apple Developer Program, both for your team:
+
+- **Developer ID Application** signs the programs in the app: the Java runtime's programs
+  and libraries, `lockwell`, `lockwell-touchid`, the Finder extension and the app itself.
+  Each gets the hardened runtime and a secure timestamp. Java's programs also get
+  `packaging/macos/java.entitlements`: the JVM compiles code as it runs, and the worker
+  loads macFUSE's `libfuse`, signed by another team.
+- **Developer ID Installer** signs the package.
+
+Then Apple's notary service checks the package, and the build staples its answer (the
+ticket) to it, so it opens even without a network.
+
+### On your Mac
+
+Make both certificates in Xcode (Settings > Accounts > Manage Certificates > +), or at
+<https://developer.apple.com/account/resources/certificates>. Make an app-specific
+password at <https://account.apple.com> (Sign-In and Security > App-Specific Passwords),
+and store it for notarytool once:
+
+```bash
+xcrun notarytool store-credentials lockwell-notary --apple-id you@example.com --team-id TEAMID
+```
+
+Then build with the variables set. `security find-identity -v` lists the exact names.
+
+```bash
+export LOCKWELL_MACOS_APP_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+export LOCKWELL_MACOS_INSTALLER_IDENTITY="Developer ID Installer: Your Name (TEAMID)"
+export LOCKWELL_NOTARY_PROFILE=lockwell-notary
+bash scripts/build-installer.sh
+```
+
+Without `LOCKWELL_MACOS_APP_IDENTITY` the app gets an ad-hoc signature, which only runs on
+the Mac that built it. Without
+`LOCKWELL_MACOS_INSTALLER_IDENTITY` the package isn't signed. Notarising needs both. The
+variables are listed at the top of `scripts/build-installer.sh`. To check a result:
+
+```bash
+pkgutil --check-signature target/installer/Lockwell-*.pkg
+spctl --assess --type install -vv target/installer/Lockwell-*.pkg
+```
+
+### In the release workflow
+
+`.github/workflows/release.yml` signs and notarises when these repository secrets are set
+(Settings > Secrets and variables > Actions > New repository secret). Without them it
+builds packages that aren't signed with a Developer ID.
+
+| Secret | What it holds |
+| --- | --- |
+| `MACOS_CERTIFICATES_P12` | Both certificates with their private keys, as 1 `.p12` file, in base64 |
+| `MACOS_CERTIFICATES_PASSWORD` | The password you gave the `.p12` file |
+| `APPLE_NOTARY_APPLE_ID` | The Apple ID of a member of your developer team |
+| `APPLE_NOTARY_TEAM_ID` | Your 10-character team ID (Membership details at developer.apple.com) |
+| `APPLE_NOTARY_PASSWORD` | An app-specific password for that Apple ID |
+
+To make the `.p12` file: open Keychain Access, choose My Certificates, select both
+"Developer ID Application" and "Developer ID Installer" certificates (each with its key
+under it), then File > Export Items, as a `.p12` with a strong password. Then:
+
+```bash
+base64 -i Certificates.p12 | pbcopy
+```
+
+and paste it as `MACOS_CERTIFICATES_P12`. Delete the `.p12` file afterwards.
+
+Building and signing are 2 jobs, on 2 computers, because npm, Cargo and Maven run
+third-party code:
+
+1. The `build` job has no secrets. `build-installer.sh --app-only` makes `Lockwell.app` with
+   an ad-hoc signature.
+2. The `package-macos` job downloads that app. Only this job gets the secrets. It puts the
+   certificates in a keychain of its own and finds both identities in it. Then
+   `build-installer.sh --package-only` signs the app again, packages it and notarises it. It
+   builds nothing and starts nothing from the app. The keychain is deleted at the end.
+
+`--skip-build` isn't enough for the second job: it still starts the worker once, to make its
+startup cache.
 
 ## Registration and the Finder right-click entries
 
@@ -45,12 +158,25 @@ Finder then shows, for 1 selected item:
 
 | Selection | Entries |
 | --- | --- |
-| A `.lwfolder` or `.lwfile` item | Unlock, Lock now, Change password…, Remove protection… |
-| Any other folder | Lock folder… |
-| Any other file | Lock file… |
+| A locked `.lwfolder` or `.lwfile` item | Unlock, Remove protection |
+| An unlocked `.lwfolder` or `.lwfile` item | Lock, Remove protection |
+| Any other folder | Lock folder |
+| Any other file | Lock file |
 | An app, a bundle or a document package (`.app`, `.rtfd`, `.pages`) | Nothing |
 
-Nothing is shown for more than 1 item. Finder shows a package as 1 file, so "Lock folder…"
+Each entry has the app's icon beside it (`MenuIcon.png` in the extension's Resources, made by
+the bundle script). Change password is in the app's main window, not in the menu.
+
+The extension tells a locked item from an unlocked one by the list of unlocked items the
+controller keeps in `~/Library/Application Support/Lockwell/unlocked-items.json`, a JSON
+array of their paths, which it rewrites as items lock and unlock and empties as it stops
+(`lockwell_platform::menus`). A temporary sandbox exception lets the extension read that 1
+file and nothing else. Without the list, or when it can't be read, a protected item gets
+Unlock, Lock and Remove protection: Unlock on an unlocked item shows its unlocked view. Not
+yet tried on a Mac: the menu checks run in CI, but whether Finder reads the list through the
+sandbox exception and shows the icons is still to be checked.
+
+Nothing is shown for more than 1 item. Finder shows a package as 1 file, so "Lock folder"
 would be wrong there. The extension tells packages by their extension through the system's
 type list (`com.apple.package`), without reading the disk. A folder that's a package only
 through its bundle bit still gets the entry, and the app's own checks then decide. The labels
@@ -58,7 +184,7 @@ and verbs are the Windows Explorer ones.
 The extension ([`native/macos-finder`](../../native/macos-finder)) monitors every local
 folder (`/`), so the entries appear everywhere, other volumes included (see its README for
 why not a narrower set, and what that costs). It runs sandboxed,
-reads no files and never sees a password: a choice opens
+reads only the list of unlocked items and never sees a password: a choice opens
 `lockwell://<verb>?path=<percent-encoded path>`, which the app turns into the same dialog as
 `lockwell-desktop <verb> <path>` and checks the same way (threat model T23).
 
@@ -94,8 +220,8 @@ threat model T24.
 
 ## 1 app at a time
 
-A second start of `lockwell-desktop` (the controller starts one for the warning before an
-automatic lock, for example) hands its arguments to the running app and quits. Linux uses
+A second start of `lockwell-desktop` (the controller starts one for the notice of a lock
+nobody asked for, for example) hands its arguments to the running app and quits. Linux uses
 Tauri's single-instance plugin. On macOS that plugin uses a socket with a fixed name in the
 shared `/tmp`, which another account could create first and so receive every item path, and on
 Windows it sends them to the first window with its class name, whoever owns it. So on macOS
@@ -198,8 +324,9 @@ with exactly the expected files. The worker's real-mount tests (`MountIT`) pass 
 
 ## Not done yet
 
-- Developer ID signing with the hardened runtime, and notarisation ([ADR-008](../../docs/adr/ADR-008-distribution-signing-and-updates.md)).
-  The script signs ad hoc, which only runs on the Mac that built it.
-- A disk image or installer.
+- A signed and notarised build hasn't been made yet: the Developer ID steps above haven't
+  run on a Mac or in the release workflow ([ADR-008](../../docs/adr/ADR-008-distribution-signing-and-updates.md)).
+- A disk image.
 - Badges on protected items, and a Quick Action for Macs where the Finder extension is off.
-- Universal (Apple Silicon and Intel) builds. The script builds for the Mac it runs on.
+- Universal (Apple Silicon and Intel) builds. The script builds for the Mac it runs on, and
+  the release workflow builds 1 package for each.

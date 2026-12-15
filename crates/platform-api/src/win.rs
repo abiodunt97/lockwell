@@ -184,6 +184,44 @@ pub(crate) fn file_id(path: &Path) -> Option<(u64, u128)> {
     Some((u64::from(by_handle.dwVolumeSerialNumber), index))
 }
 
+/// Volume serial number and file index of the folder `path` leads to, links followed, always
+/// the 32-bit and 64-bit numbers of `GetFileInformationByHandle`. Unlike [`file_id`]'s, they're
+/// the same for a folder opened on its own disk and through a share of this computer. `None`
+/// when it can't be opened or read, or the file system has no index for it.
+pub(crate) fn folder_index(path: &Path) -> Option<(u32, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+
+    let wide = to_wide(path.as_os_str()).ok()?;
+    // SAFETY: `wide` is NUL-terminated. No security attributes or template. Backup
+    // semantics let a folder be opened. The handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a C struct for which all-zero bytes are valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    // SAFETY: `handle` came from CreateFileW and is closed exactly once.
+    unsafe { CloseHandle(handle) };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (ok != 0 && index != 0).then_some((info.dwVolumeSerialNumber, index))
+}
+
 /// Give the directory at `path` a protected DACL that allows only the current user and
 /// SYSTEM, inherited by everything created inside it. The Windows counterpart of mode
 /// `0700`: the parent's ACL no longer applies, whatever it grants.

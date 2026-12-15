@@ -299,14 +299,14 @@ fn allocate_platform(dirs: &AppDirs, session_id: SessionId) -> LwResult<MountTar
 }
 
 /// `MOUNT_FAILED` when a sync service copies `root` or a folder above it to other devices
-/// ([`crate::sync::sync_service`]). It would upload the decrypted files of every unlocked
+/// ([`crate::sync::sync_service_now`]). It would upload the decrypted files of every unlocked
 /// item, and its copies would outlive the lock. On Linux this can only happen with the state
 /// folder fallback in the home folder, or with `LOCKWELL_HOME`. On macOS the root is in
 /// `~/Library/Application Support`, which only a service that syncs the whole home folder
 /// copies.
 #[cfg(unix)]
 fn refuse_synced_mount_root(root: &Path) -> LwResult<()> {
-    match crate::sync::sync_service(root) {
+    match crate::sync::sync_service_now(root) {
         None => Ok(()),
         Some(service) => Err(LwError::new(
             ErrorCode::MountFailed,

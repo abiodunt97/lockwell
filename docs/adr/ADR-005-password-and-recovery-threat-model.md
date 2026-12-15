@@ -29,9 +29,11 @@ a password locks out the old one.
 
 Implemented in `crates/core/src/secret.rs`:
 
-- New passwords: confirmation required, at least 12 characters (`NEW_PASSWORD_MIN_CHARS`),
-  at most 1024 UTF-8 bytes (`PASSWORD_MAX_BYTES`), no NUL, no trimming or truncation,
-  spaces and Unicode allowed, no forced character categories.
+- New passwords: confirmation required, not empty, at most 1024 UTF-8 bytes
+  (`PASSWORD_MAX_BYTES`), no NUL, no trimming or truncation, spaces and Unicode allowed,
+  no forced character categories. No minimum length: a password's strength is the user's
+  choice (decided 2026-12-12, replacing the earlier minimum of 12 characters). The
+  dialogs suggest a few unrelated words.
 - Existing or imported passwords: structural checks only (not empty, not too long, no
   NUL). The engine decides.
 - The engine worker normalises passwords to Unicode NFC, like the upstream Cryptomator

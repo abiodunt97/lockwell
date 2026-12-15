@@ -839,6 +839,16 @@ pub fn claim_ages_on_share(coordination_dir: &Path) -> LwResult<Vec<i64>> {
     Ok(times.into_iter().map(|time| seconds_since(probe, time)).collect())
 }
 
+/// How long ago, in seconds by the share's own clock, the operation marker in
+/// `coordination_dir` was last written, measured as in [`claim_ages_on_share`]. An operation
+/// writes it at every phase. `None` when there's no marker or the storage reports no times.
+pub fn marker_age_on_share(coordination_dir: &Path) -> LwResult<Option<i64>> {
+    let Some(time) = modified(&coordination_dir.join(lockwell_core::layout::TXN_MARKER_FILE))? else {
+        return Ok(None);
+    };
+    Ok(probe_time(coordination_dir)?.map(|probe| seconds_since(probe, time)))
+}
+
 /// The modification time of `path`, read without following a link. `None` when nothing is
 /// there or the storage reports no time.
 fn modified(path: &Path) -> LwResult<Option<std::time::SystemTime>> {

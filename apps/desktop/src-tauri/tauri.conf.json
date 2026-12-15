@@ -1,6 +1,6 @@
 {
   "productName": "Lockwell",
-  "version": "0.1.0",
+  "version": "1.4.0",
   "identifier": "app.lockwell.desktop",
   "build": {"frontendDist": "../dist"},
   "app": {

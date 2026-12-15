@@ -1,138 +1,543 @@
+/* Lockwell's windows are polished chrome, made from the user's padlock (lockwellimg2.png):
+   every surface is a chrome plate whose tones were sampled off the padlock, the shackle for
+   the pillar, the body's face for the ground and the bars, its bottom bevel for their lips.
+   Broad reflections on the face tighten along curved edges and bevels. Keys and slots
+   have the padlock's chamfered corners with a hairline outline and a lit inner edge, words
+   are stamped into the metal, and lamps sit in a ring like the keyhole's. The 1 action a
+   window is for is black chrome. Always bright, whatever the system's light or dark mode.
+   Text pairs meet WCAG AA. The plates are in assets/chrome. */
+
+/* Chakra Petch, under the SIL Open Font License (public/licenses/ChakraPetch-OFL.txt):
+   squared and chamfered like the padlock. Only the page titles (h1) use it, and the
+   wordmark was cut from it (assets/chrome/wordmark.png). */
+@font-face { font-family: "Chakra Petch"; font-weight: 600; font-display: swap; src: url("./assets/fonts/ChakraPetch-SemiBold.ttf") format("truetype"); }
+@font-face { font-family: "Chakra Petch"; font-weight: 700; font-display: swap; src: url("./assets/fonts/ChakraPetch-Bold.ttf") format("truetype"); }
+
 :root {
-  color-scheme: light dark;
-  font: 15px/1.48 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --page: #f8faf7;
-  --ink: #172b25;
-  --muted: #486259;
-  --line: #ccd9d1;
-  /* Text boxes and selects: at least 3:1 against the page and the paper (WCAG 1.4.11). */
-  --field-line: #768f82;
-  --paper: #fff;
-  --green: #176044;
-  --green-strong: #104d37;
-  --on-green: #fff;
-  --focus: #267857;
-  --wash: #eaf3ed;
-  --nav: #e8f1e8;
-  --nav-current: #d4e6d9;
-  --nav-current-ink: #0c422d;
-  --alert: #fff4ed;
-  --alert-line: #e1beb0;
-  --alert-ink: #692d1d;
-  --alert-muted: #763928;
+  color-scheme: only light;
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Chakra Petch", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+
+  --ink: #0b1621;
+  --ink-soft: #1c2a37;
+  --muted: #25303b;
+  /* Words stamped into chrome: a soft lit lip under dark letters. */
+  --stamp: 0 1px 0 rgb(255 255 255 / 60%);
+  --cut: 0 1px 0 rgb(255 255 255 / 70%);
+  /* The padlock's outline, drawn as a hairline. */
+  --outline: rgb(38 46 54 / 50%);
+  /* Soft studio shadows: a close contact shadow and a wider ambient one. */
+  --lift: drop-shadow(0 1px 1px rgb(16 24 32 / 24%)) drop-shadow(0 3px 3px rgb(16 24 32 / 12%));
+
+  /* Plates. The 9-slice ones (keys and slots) are drawn at 2x with 14px or 12px corners. */
+  --key: url("./assets/chrome/key-silver.png");
+  --key-hover: url("./assets/chrome/key-silver-hover.png");
+  --key-pressed: url("./assets/chrome/key-silver-pressed.png");
+  --key-black: url("./assets/chrome/key-black.png");
+  --key-black-hover: url("./assets/chrome/key-black-hover.png");
+  --key-black-pressed: url("./assets/chrome/key-black-pressed.png");
+  --key-focus: url("./assets/chrome/key-silver-focus.png");
+  --key-black-focus: url("./assets/chrome/key-black-focus.png");
+  --key-cut: url("./assets/chrome/key-cut.png");
+  --key-cut-focus: url("./assets/chrome/key-cut-focus.png");
+  --slot-field: url("./assets/chrome/slot-field.png");
+  --slot-field-focus: url("./assets/chrome/slot-field-focus.png");
+  --slot-plate: url("./assets/chrome/slot-plate.png");
+  --bar: url("./assets/chrome/chrome-bar.webp");
+  --lip-bottom: url("./assets/chrome/chrome-lip-bottom.png");
+  --lip-top: url("./assets/chrome/chrome-lip-top.png");
+  --lamp-bezel: url("./assets/chrome/lamp-bezel.svg");
+
+  /* Engraved grooves: a fine dark cut with a lit lower lip. */
+  --groove: rgb(30 40 52 / 30%);
+  --groove-lip: rgb(255 255 255 / 90%);
+
+  /* Blue only shows where the keyboard is, and in ticks and progress. */
+  --accent: #0a5fb8;
+  --focus: #0a5fb8;
+  --focus-glow: rgb(10 95 184 / 28%);
+
+  /* Lamps. Each state's words are always shown beside its lamp. Unlit glass is dark. */
+  --led-locked: #0aa2e6;
+  --led-unlocked: #f29b00;
+  --led-attention: #e2342b;
+  --led-elsewhere: #8aa0b5;
+  --led-off: #29323a;
+
+  --alert-ink: #7a1d14;
+
+  font: 15px/1.48 var(--font);
   color: var(--ink);
-  background: var(--page);
+  caret-color: var(--accent);
 }
-/* The same greens on a dark page, for a system in dark mode. Every text pair stays at 7:1 or
-   more, and white on the primary button at 5:1. */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --page: #121a17;
-    --ink: #e2ece6;
-    --muted: #a2b6ac;
-    --line: #2e3d36;
-    --field-line: #6b8378;
-    --paper: #18221e;
-    --green: #2f7d5b;
-    --green-strong: #276a4d;
-    --focus: #62c294;
-    --wash: #1c2a24;
-    --nav: #0f1714;
-    --nav-current: #22352d;
-    --nav-current-ink: #d3eadf;
-    --alert: #2b1a14;
-    --alert-line: #5c3427;
-    --alert-ink: #f4c9b8;
-    --alert-muted: #e6b29e;
-  }
-}
+
 * { box-sizing: border-box; }
-body { margin: 0; }
-::selection { background: var(--green); color: var(--on-green); }
+/* The ground: the padlock's face, bright at the top left and shaded softly toward the
+   bottom right, with feathered studio reflections. Fixed, so it stays put under scrolling. */
+html {
+  min-height: 100%;
+  background: url("./assets/chrome/chrome-ground.webp") center / cover no-repeat fixed, #d6dce2;
+}
+body { margin: 0; min-height: 100vh; }
+/* The window's own frame: a hairline outline with a lit edge inside it. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px var(--outline), inset 0 0 0 2px rgb(255 255 255 / 55%);
+}
+::selection { background: var(--accent); color: #fff; text-shadow: none; }
 [hidden] { display: none !important; }
 h1, h2, p { margin: 0; }
-h1 { font-size: 1.75rem; line-height: 1.16; letter-spacing: -.028em; font-weight: 650; overflow-wrap: anywhere; }
-h2 { font-size: 1.04rem; line-height: 1.35; font-weight: 650; }
+h1 {
+  font: 600 1.8rem/1.12 var(--font-display);
+  letter-spacing: -.005em;
+  color: #18212a;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  text-shadow: var(--cut);
+}
+h2 { font-size: 1.04rem; line-height: 1.35; font-weight: 650; text-shadow: var(--stamp); }
 /* Headings get focus only so keyboard users keep their place after a view changes. */
 [tabindex="-1"]:focus { outline: none; }
 small, .muted, .path, .item-state { color: var(--muted); }
 .path { overflow-wrap: anywhere; margin-top: .28rem; }
+strong { font-weight: 650; }
+label, legend, .muted, .path, .empty, dt, dd, .status { text-shadow: var(--stamp); }
+
+/* Scrollbars: a chrome bar in a groove. */
+::-webkit-scrollbar { width: 13px; height: 13px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 3px; background: linear-gradient(90deg, #b3bbc3, #f7f8f9 40%, #e2e6ea 70%, #b9c1c8) padding-box; box-shadow: inset 0 0 0 1px var(--outline); }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* Keys. Every button is a chamfered chrome key that shades softly to its bottom bevel:
+   silver by default, black chrome for the 1 action a window is for. In an item's row the
+   other actions are keys cut into a shared rail. Keyboard focus lights the key's own
+   chamfered edge blue. */
 button, input, select { font: inherit; }
-button { min-height: 38px; padding: .48rem .9rem; border-radius: 6px; border: 1px solid var(--line); cursor: pointer; font-weight: 600; color: var(--ink); background: var(--paper); }
-button:hover { background: var(--wash); }
-button:disabled { opacity: .55; cursor: default; }
-.primary { color: var(--on-green); border-color: var(--green); background: var(--green); }
-.primary:hover { background: var(--green-strong); }
-.quiet { border-color: transparent; background: transparent; }
-button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
-input:not([type="checkbox"]):not([type="radio"]), select { width: 100%; min-height: 40px; border: 1px solid var(--field-line); border-radius: 6px; padding: .46rem .65rem; background: var(--paper); color: var(--ink); caret-color: var(--green); }
-input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; margin: .18rem 0 0; accent-color: var(--green); flex: 0 0 auto; }
-#app:not(:has(.shell)) { padding: 1.75rem clamp(1rem, 6vw, 2.15rem) 1.35rem; }
-/* A dialog taller than its window keeps its buttons in view. */
-#app:not(:has(.shell)) .actions { position: sticky; bottom: 0; z-index: 1; background: var(--page); padding-bottom: .9rem; }
-#app > p + p { margin-top: .75rem; }
-#app > .actions { margin-top: 1rem; }
-.dialog-heading { padding-bottom: 1.25rem; border-bottom: 1px solid var(--line); margin-bottom: 1.05rem; }
+button, select { line-height: 1.25; }
+button {
+  position: relative;
+  overflow: hidden;
+  min-height: 40px;
+  padding: .12rem .55rem .32rem;
+  border: 7px solid transparent;
+  border-image: var(--key) 14 fill / 7px stretch;
+  background: none;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+  text-shadow: var(--stamp);
+  filter: var(--lift);
+  transition: transform .08s ease-out;
+}
+button:hover:where(:enabled) { border-image-source: var(--key-hover); }
+button:focus-visible { outline: none; border-image-source: var(--key-focus); }
+button:active:not(:disabled) { border-image-source: var(--key-pressed); filter: none; transform: translateY(1px); }
+button:disabled { opacity: .5; cursor: default; }
+.primary { border-image-source: var(--key-black); color: #fff; text-shadow: 0 -1px 0 rgb(0 0 0 / 45%); }
+.primary:hover:where(:enabled) { border-image-source: var(--key-black-hover); }
+.primary:focus-visible { border-image-source: var(--key-black-focus); }
+.primary:active:not(:disabled) { border-image-source: var(--key-black-pressed); }
+/* The 1 authored motion: light runs across a key's face when it's pointed at or focused. */
+button:not(.nav-item):not(.item-actions > .quiet)::after {
+  content: "";
+  position: absolute;
+  /* Keep the moving reflection behind the lettering. */
+  z-index: -1;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 30%, rgb(255 255 255 / 55%) 50%, transparent 70%);
+  transform: translateX(-110%);
+  pointer-events: none;
+}
+.primary::after { opacity: .4; }
+button:not(.nav-item):not(.item-actions > .quiet):is(:hover, :focus-visible):not(:disabled)::after { transform: translateX(110%); transition: transform .75s cubic-bezier(.16, 1, .3, 1); }
+summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* Slots: fields cut into the metal, with a soft shade under the top edge. */
+input:not([type="checkbox"]):not([type="radio"]) {
+  min-width: 0;
+  width: 100%;
+  min-height: 40px;
+  font-weight: 400;
+  padding: .22rem .45rem;
+  border: 6px solid transparent;
+  border-image: var(--slot-field) 12 fill / 6px stretch;
+  background: none;
+  color: var(--ink);
+}
+input:not([type="checkbox"]):not([type="radio"]):focus-visible { outline: none; border-image-source: var(--slot-field-focus); }
+/* A drop-down is a key with an arrow cut into it. */
+select {
+  appearance: none;
+  width: 100%;
+  min-height: 40px;
+  padding: .12rem 2.1rem .32rem .55rem;
+  border: 7px solid transparent;
+  border-image: var(--key) 14 fill / 7px stretch;
+  background: none;
+  color: var(--ink);
+  font-weight: 600;
+  text-shadow: var(--stamp);
+  filter: var(--lift);
+  cursor: pointer;
+}
+select:hover { border-image-source: var(--key-hover); }
+select:focus-visible { outline: none; border-image-source: var(--key-focus); }
+.field:has(> select) { position: relative; }
+.field:has(> select)::after {
+  content: "";
+  position: absolute;
+  right: 17px;
+  bottom: 16px;
+  width: 12px;
+  height: 9px;
+  background: url("./assets/chrome/select-arrow.svg") center / 12px 9px no-repeat;
+  pointer-events: none;
+}
+input::placeholder { color: #45525f; opacity: 1; }
+/* Ticks and choices are slots too, lit blue when on. */
+input[type="checkbox"], input[type="radio"] {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-content: center;
+  width: 20px;
+  height: 20px;
+  margin: .08rem 0 0;
+  cursor: pointer;
+}
+input[type="checkbox"] { border: 4px solid transparent; border-image: var(--slot-field) 12 fill / 4px stretch; }
+input[type="checkbox"]:focus-visible { outline: none; border-image-source: var(--slot-field-focus); }
+/* A choice is a round slot with a raised silver pip when it's chosen: never blue glass, so
+   it can't be mistaken for a lamp. */
+input[type="radio"] { border-radius: 50%; background: url("./assets/chrome/radio.png") center / 20px 20px no-repeat; }
+input[type="radio"]:checked { background-image: url("./assets/chrome/radio-on.png"); }
+input[type="radio"]:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus), 0 0 6px 2px var(--focus-glow); }
+input[type="checkbox"]::before {
+  content: "";
+  width: 5px;
+  height: 10px;
+  margin-top: -3px;
+  border: solid var(--accent);
+  border-width: 0 2.5px 2.5px 0;
+  transform: rotate(45deg) scale(0);
+}
+input[type="checkbox"]:checked::before { transform: rotate(45deg) scale(1); }
+input[type="checkbox"]:disabled, input[type="radio"]:disabled { opacity: .5; cursor: default; }
+
+/* Dialogs: a chrome title bar with the padlock's fine bevel, the item on the polished ground, and
+   the buttons on a chrome base bar along the bottom edge. The bar stays in view when the
+   dialog is taller than its window. */
+html:has(.dialog-heading) { scroll-padding-bottom: 5rem; }
+#app:not(:has(.shell)) {
+  --pad-x: clamp(1rem, 6vw, 2.15rem);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: .9rem;
+  padding: 0 var(--pad-x);
+}
+#app:not(:has(.shell)) > form { flex: 1 0 auto; display: flex; flex-direction: column; gap: .85rem; }
+#app:not(:has(.shell)) > button { align-self: flex-end; margin-bottom: 1rem; }
+.dialog-heading, .workspace-header {
+  background: var(--lip-bottom) bottom / 100% 6px no-repeat, var(--bar) 0 0 / 100% 100% no-repeat;
+  box-shadow: 0 1px 2px rgb(16 24 32 / 22%), 0 5px 12px -4px rgb(16 24 32 / 20%);
+}
+.dialog-heading { margin: 0 calc(-1 * var(--pad-x, 0px)); padding: 1rem var(--pad-x, 0) calc(6px + .9rem); }
+.dialog-heading .path { color: var(--ink-soft); }
+#app:not(:has(.shell)) .actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin: auto calc(-1 * var(--pad-x)) 0;
+  padding: calc(6px + .75rem) var(--pad-x) .85rem;
+  border-top: 0;
+  background: var(--lip-top) top / 100% 6px no-repeat, var(--bar) 0 0 / 100% 100% no-repeat;
+  box-shadow: 0 -1px 2px rgb(16 24 32 / 18%), 0 -5px 12px -4px rgb(16 24 32 / 18%);
+}
+.actions { display: flex; justify-content: flex-end; align-items: center; gap: .55rem; flex-wrap: wrap; padding-top: .8rem; border-top: 1px solid var(--groove); box-shadow: inset 0 1px 0 var(--groove-lip); }
 form { display: grid; gap: .85rem; }
-.field { display: grid; gap: .3rem; font-weight: 600; min-width: 0; }
+.field { display: grid; gap: .32rem; font-weight: 600; min-width: 0; }
 .field-group { display: grid; gap: .3rem; }
-.secret-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem; align-items: end; }
-.secret-control button { width: 4.1rem; height: 40px; }
+.secret-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .55rem; align-items: end; }
+.secret-control button { width: 4.3rem; height: 40px; }
 .check { display: flex; gap: .6rem; align-items: flex-start; }
-fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0; padding: .55rem .9rem .75rem; display: grid; gap: .35rem; min-width: 0; }
-legend { font-weight: 650; padding: 0 .3rem; }
-.actions { display: flex; justify-content: flex-end; align-items: center; gap: .55rem; flex-wrap: wrap; padding-top: .75rem; margin-top: .2rem; border-top: 1px solid var(--line); }
+fieldset {
+  margin: 0;
+  padding: .55rem .9rem .8rem;
+  display: grid;
+  gap: .45rem;
+  min-width: 0;
+  border: 5px solid transparent;
+  border-image: url("./assets/chrome/groove.png") 10 / 5px stretch;
+}
+legend { font-weight: 650; padding: 0 .35rem; }
 .feedback:empty { display: none; }
 .feedback { display: grid; gap: .5rem; }
-.alert, .outcome { background: var(--wash); border: 1px solid var(--line); border-radius: 7px; padding: .85rem; overflow-wrap: anywhere; }
-.alert { background: var(--alert); border-color: var(--alert-line); color: var(--alert-ink); }
-.alert p { margin-top: .35rem; }
-.alert small { color: var(--alert-muted); display: block; margin-top: .4rem; }
-.attention { font-weight: 650; margin-bottom: .65rem; }
-.facts { background: var(--wash); border-radius: 6px; padding: .6rem .8rem; }
+.feedback > button { justify-self: start; }
+.waiting { display: grid; gap: .2rem; font-variant-numeric: tabular-nums; }
+.reminder > button { justify-self: start; }
+.reminder { display: grid; gap: .5rem; }
+
+/* Leave room for the original-file choices above the fixed action bar in a lock dialog. */
+@media (max-height: 780px) {
+  #app:has(> form > .facts) { gap: .65rem; }
+  #app:has(> form > .facts) .dialog-heading { padding-block: .65rem calc(6px + .6rem); }
+  #app > form:has(> .facts) { gap: .52rem; }
+  #app > form:has(> .facts) .actions { padding-block: calc(6px + .5rem) .55rem; }
+  form:has(> .facts) fieldset { padding-block: .25rem .5rem; gap: .35rem; }
+  form:has(> .facts) :is(.field, .field-group) { gap: .2rem; }
+  form:has(> .facts) .muted { line-height: 1.38; }
+}
+
+/* Plates set into the metal: what happened, the facts about an item, errors and states. */
+.outcome, .facts, .alert, dl {
+  border: 6px solid transparent;
+  border-image: var(--slot-plate) 12 fill / 6px stretch;
+  overflow-wrap: anywhere;
+  text-shadow: var(--stamp);
+}
+.outcome { padding: .55rem .7rem; }
+.facts { padding: .35rem .55rem; font-variant-numeric: tabular-nums; }
 .facts p, .facts details { margin-top: .18rem; color: var(--muted); }
 .facts ul { max-height: 9rem; overflow: auto; padding-left: 1.3rem; }
 .warnings { margin-top: .45rem; color: var(--ink); }
 .warnings ul { margin: .25rem 0; }
+.leftovers ul { margin: .3rem 0 0; color: var(--muted); }
+.leftovers li + li { margin-top: .18rem; }
+/* Errors: a red lamp. Still unlocked shows amber, and so does what needs care after a step
+   that worked. */
+.alert { --led: var(--led-attention); --glow: var(--led-attention); position: relative; padding: .55rem .7rem .55rem 2.25rem; color: var(--ink); }
+.alert:is(.still-unlocked, .caution) { --led: var(--led-unlocked); --glow: var(--led-unlocked); }
+.alert::before { position: absolute; left: .55rem; top: .8rem; }
+.alert strong { color: var(--alert-ink); }
+.alert:is(.still-unlocked, .caution) strong { color: var(--ink); }
+.alert > * + * { margin-top: .35rem; }
+.alert ul { margin-bottom: 0; padding-left: 1.3rem; max-height: 9rem; overflow: auto; }
+.alert small { color: var(--muted); display: block; letter-spacing: .04em; }
 summary { cursor: pointer; }
+
+/* Lamps: lit glass in a chrome ring like the padlock's keyhole, beside the words. */
+.status::before, .item-state[data-state]::before, .alert::before, .nav-item::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background:
+    var(--lamp-bezel) center / 16px 16px no-repeat,
+    radial-gradient(circle 2.2px at 6.4px 6px, rgb(255 255 255 / 92%), transparent),
+    radial-gradient(circle closest-side, transparent 28%, rgb(0 0 0 / 30%) 54%, transparent 56%),
+    radial-gradient(circle closest-side, var(--led, var(--led-off)) 0 55%, transparent 57%);
+  box-shadow: 0 0 7px 0 var(--glow, transparent);
+}
+.status { position: relative; padding-left: 1.55rem; }
+.status::before { position: absolute; left: 0; top: .16em; --led: var(--led-locked); --glow: var(--led-locked); }
+.status.attention::before { --led: var(--led-unlocked); --glow: var(--led-unlocked); }
+.attention { font-weight: 650; }
+/* The amber lamp carries the tone: the words stay in ink, readable at any length. */
+.status.attention { font-weight: 600; }
+
 .progress-panel { display: grid; gap: .75rem; }
 .progress-panel button { justify-self: start; }
-progress { width: 100%; height: .72rem; accent-color: var(--green); }
+.progress-panel .muted { font-variant-numeric: tabular-nums; }
+progress { width: 100%; height: 18px; appearance: none; border: 5px solid transparent; border-image: var(--slot-plate) 12 fill / 5px stretch; background: none; }
+progress::-webkit-progress-bar { background: transparent; }
+/* Blue anodised metal, with a lit top edge. */
+progress::-webkit-progress-value { background: linear-gradient(180deg, #6fb3f5, #2a82d8 55%, #0a5fb8); box-shadow: inset 0 1px 0 rgb(255 255 255 / 45%); }
+progress::-moz-progress-bar { background: var(--accent); }
+
+/* The main window: a chrome pillar, the padlock's shackle drawn out, beside the workspace. */
 .shell { min-height: 100vh; display: grid; grid-template-columns: 12.5rem minmax(0, 1fr); }
-.nav { background: var(--nav); border-right: 1px solid var(--line); padding: 1.3rem .9rem; display: flex; flex-direction: column; gap: .35rem; }
-.brand { display: flex; align-items: center; gap: .65rem; font-weight: 700; padding: 0 .4rem 1.25rem; }
-.brand img { width: 32px; height: 32px; }
-.nav-item { text-align: left; border-color: transparent; background: transparent; }
-.nav-item:hover, .nav-item[aria-current] { background: var(--nav-current); }
-.nav-item[aria-current] { color: var(--nav-current-ink); }
-.workspace { padding: clamp(1rem, 3.2vw, 2.4rem); max-width: 77rem; }
-.workspace-header, .toolbar { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
-.workspace-header { margin-bottom: 1.25rem; }
-.header-actions { display: flex; flex-wrap: wrap; gap: .55rem; }
-.toolbar { justify-content: flex-start; align-items: end; margin-bottom: .85rem; }
-.toolbar .field { width: min(100%, 20rem); }
-.item-list { border-top: 1px solid var(--line); }
-/* Name, place and state first, then the actions on their own line, the same for every row
-   whatever the name's length. */
-.item { display: grid; gap: .45rem; padding: .9rem 0; border-bottom: 1px solid var(--line); }
-.item > div { min-width: 0; }
-.item-state { margin-top: .28rem; font-size: .86rem; }
-.item-state.attention { color: var(--alert-ink); font-weight: 650; margin-bottom: 0; }
-.item-actions { display: flex; flex-wrap: wrap; gap: .2rem; margin-left: -.5rem; }
-.item-actions button { font-size: .88rem; padding-inline: .5rem; }
-.recovery-entry { display: flex; justify-content: space-between; align-items: center; gap: .8rem 1.3rem; flex-wrap: wrap; padding: .9rem 0; border-bottom: 1px solid var(--line); }
-.empty { color: var(--muted); padding: 1.2rem 0; }
-.workspace-content > .alert { margin: .65rem 0; }
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  padding: 1rem .8rem;
+  background: url("./assets/chrome/chrome-pillar.webp") 0 0 / 100% 100% no-repeat;
+  border-right: 1px solid var(--outline);
+  box-shadow: 6px 0 14px -9px rgb(16 24 32 / 50%);
+}
+.brand { display: flex; align-items: center; gap: .4rem; padding: 0 0 .95rem; margin-bottom: .45rem; border-bottom: 1px solid var(--groove); box-shadow: 0 1px 0 var(--groove-lip); }
+.brand .logo { width: auto; height: 64px; flex: 0 0 auto; filter: drop-shadow(0 2px 2px rgb(16 24 32 / 22%)) drop-shadow(0 6px 10px rgb(16 24 32 / 14%)); }
+/* The wordmark is cut into the pillar (assets/chrome/wordmark.png). The word stays as text
+   for screen readers and for high contrast. */
+.brand span { width: 96px; height: 21px; flex: 0 0 auto; overflow: hidden; white-space: nowrap; background: url("./assets/chrome/wordmark.png") left center / contain no-repeat; color: transparent; text-shadow: none; }
+.nav-item { display: flex; align-items: center; gap: .55rem; text-align: left; border-image: none; border-color: transparent; background: transparent; filter: none; padding-inline: .2rem; }
+.nav-item:hover { border-image: var(--key-hover) 14 fill / 7px stretch; }
+/* The current page is a key held down, with its lamp lit. */
+.nav-item[aria-current] { border-image: var(--key-pressed) 14 fill / 7px stretch; }
+.nav-item:focus-visible { border-image: var(--key-focus) 14 fill / 7px stretch; }
+.nav-item[aria-current]::before { --led: var(--led-locked); --glow: var(--led-locked); }
+.workspace { --pad-x: clamp(1rem, 3.2vw, 2.4rem); padding: 0 var(--pad-x) clamp(1rem, 3.2vw, 2.4rem); min-width: 0; }
+/* The workspace's title bar: a chrome bar across the top, with the padlock's fine bevel. */
+.workspace-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 5rem;
+  gap: .8rem;
+  flex-wrap: wrap;
+  margin: 0 calc(-1 * var(--pad-x)) 1.3rem;
+  padding: 1.05rem var(--pad-x) calc(6px + .9rem);
+}
+.workspace-header h1 { font-size: 1.95rem; }
+.toolbar { display: flex; align-items: end; gap: .55rem; flex-wrap: wrap; margin-bottom: 1.1rem; }
+.header-actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-right: max(0px, 100% - 74rem); }
+.toolbar .field { flex: 1 1 13rem; }
+.toolbar button, .header-actions button { min-width: 6rem; }
+.toolbar button:last-child, .header-actions button:last-child { min-width: 7.1rem; }
+.workspace .actions { margin-top: .2rem; }
+.workspace-content { max-width: 74rem; }
+
+/* Items, each between engraved grooves on the polished ground. */
+.item-list { container-type: inline-size; border-top: 1px solid var(--groove); box-shadow: inset 0 1px 0 var(--groove-lip); }
+.item { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; padding: 1.15rem 0; border-bottom: 1px solid var(--groove); box-shadow: 0 1px 0 var(--groove-lip); }
+.item-info {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) fit-content(44%);
+  column-gap: .8rem;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.item-info::before {
+  content: "";
+  grid-area: 1 / 1 / 3 / 2;
+  width: 40px;
+  height: 40px;
+  background: url("./assets/chrome/file.svg") center / contain no-repeat;
+  filter: drop-shadow(0 2px 1px rgb(16 24 32 / 18%));
+}
+.item-info[data-kind="directory"]::before { background-image: url("./assets/chrome/folder.svg"); }
+.item h2 { grid-column: 2; font-size: 1.15rem; }
+.item .path { grid-column: 2; font-size: .9rem; margin-top: .14rem; }
+.item-info .item-state:not([data-state]) { grid-column: 2 / -1; }
+.item-state { margin-top: .3rem; font-size: .86rem; }
+/* The signature: each item's state as a lamp in a slot cut into the metal. Blue when it's
+   locked, amber while it's unlocked here, red when it needs attention, steel when it's in
+   use on another device or by another task, unlit while it's being checked. */
+.item-state[data-state] {
+  grid-area: 1 / 3 / 3 / 4;
+  min-width: 10.5rem;
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  margin-top: 0;
+  padding: .1rem .55rem .1rem .4rem;
+  border: 6px solid transparent;
+  border-image: var(--slot-plate) 12 fill / 6px stretch;
+  color: var(--ink-soft);
+  font-weight: 600;
+  text-shadow: var(--stamp);
+}
+.item-state[data-state="locked"] { --led: var(--led-locked); --glow: var(--led-locked); }
+.item-state[data-state="unlocked"] { --led: var(--led-unlocked); --glow: var(--led-unlocked); }
+.item-state[data-state="attention"] { --led: var(--led-attention); --glow: var(--led-attention); color: var(--alert-ink); }
+.item-state[data-state="elsewhere"] { --led: var(--led-elsewhere); --glow: var(--led-elsewhere); }
+.item-state[data-state="checking"] { --led: var(--led-off); }
+.item-state.attention:not([data-state]) { color: var(--alert-ink); font-weight: 650; }
+/* An item's actions: its main key, then the rest as keys cut into a shared rail. */
+.item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .3rem;
+  padding: .05rem;
+  border: 6px solid transparent;
+  border-image: var(--slot-plate) 12 fill / 6px stretch;
+}
+.item-actions button { flex: 1 0 auto; font-size: .88rem; min-height: 35px; padding: .05rem .45rem .18rem; }
+.item-actions > .secondary { flex-basis: 5.25rem; }
+/* Wrap as 3 + 2 so Remove protection never becomes the only full-width action. */
+@container (max-width: 44rem) {
+  .item-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: stretch; }
+  .item-actions button { padding-inline: .1rem; }
+  .item-actions button:nth-child(n + 3) { grid-column: span 2; }
+}
+/* Keep the whole status readable when the workspace narrows or text is enlarged. */
+@container (max-width: 34rem) {
+  .item-info { grid-template-columns: auto minmax(0, 1fr); }
+  .item-state[data-state] { grid-area: auto / 2; min-width: 0; justify-self: start; margin-top: .45rem; }
+}
+/* The rest of an item's actions: keys cut into the rail, lit when pointed at. */
+.item-actions > .quiet { border-image: var(--key-cut) 12 fill / 6px stretch; filter: none; }
+.item-actions > .quiet:hover:not(:disabled) { border-image: var(--key-hover) 14 fill / 7px stretch; }
+.item-actions > .quiet:focus-visible { border-image: var(--key-cut-focus) 12 fill / 6px stretch; }
+.item-actions > .quiet:active:not(:disabled) { border-image: var(--key-pressed) 14 fill / 7px stretch; }
+.recovery-entry { display: flex; justify-content: space-between; align-items: center; gap: .8rem 1.3rem; flex-wrap: wrap; padding: 1rem .35rem; border-bottom: 1px solid var(--groove); box-shadow: 0 1px 0 var(--groove-lip); }
+.empty { color: var(--muted); padding: 1.3rem .35rem; }
+.workspace-content > .alert, .workspace-content > .status { margin: .65rem 0; }
 .settings-form { max-width: 36rem; justify-items: start; }
 .settings-form .field { width: 100%; }
-.dependencies { padding-top: 1.05rem; margin-top: 1.25rem; border-top: 1px solid var(--line); display: grid; gap: .65rem; }
-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .45rem 1rem; margin: 0; }
-dt { font-weight: 600; }
+.settings-form > .muted, .dependencies > .status, .dependencies > p, .about > p { max-width: 70ch; }
+/* What Lockwell uses and the About section, each as a spec plate set into the metal. */
+.dependencies, .about { padding-top: 1.1rem; margin-top: 1.4rem; border-top: 1px solid var(--groove); box-shadow: inset 0 1px 0 var(--groove-lip); display: grid; gap: .7rem; }
+.about-links { display: flex; flex-wrap: wrap; gap: .55rem; }
+dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: .5rem 1.2rem;
+  margin: 0;
+  padding: .45rem .65rem;
+  max-width: 44rem;
+  font-variant-numeric: tabular-nums;
+}
+dt { font-weight: 600; color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
+
 @media (max-width: 660px) {
-  .shell { grid-template-columns: 1fr; }
-  .nav { flex-direction: row; align-items: center; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); padding: .55rem; }
-  .brand { padding: 0 .45rem; }
-  .nav-item { padding-inline: .55rem; }
-  .workspace-header { margin-bottom: .85rem; }
+  .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .nav {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: .45rem .6rem calc(6px + .45rem);
+    border-right: 0;
+    background: var(--lip-bottom) bottom / 100% 6px no-repeat, var(--bar) 0 0 / 100% 100% no-repeat;
+    box-shadow: 0 4px 10px -6px rgb(16 24 32 / 35%);
+  }
+  .brand { padding: 0 .4rem 0 0; margin: 0 .2rem 0 0; border-bottom: 0; box-shadow: none; }
+  .brand .logo { width: auto; height: 40px; }
+  .nav-item { flex: 1 0 auto; justify-content: center; font-size: .92rem; }
+  .workspace-header { margin-bottom: .9rem; }
+}
+
+@media (max-width: 560px) {
+  .brand { flex-basis: 100%; justify-content: center; }
+  .nav-item { font-size: .86rem; gap: .3rem; padding-inline: 0; }
+}
+
+@media (max-width: 500px) {
+  .workspace-header { gap: .6rem; }
+  .header-actions { flex: 1 0 100%; }
+  .header-actions button, .toolbar button { flex: 1; }
+  .toolbar .field { flex-basis: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none; }
+  button::after { display: none; }
+}
+
+/* Windows high contrast: the system colours take over. Keys and slots get system borders,
+   lamps keep a visible shape, and the wordmark shows as text. */
+@media (forced-colors: active) {
+  html, .nav, .workspace-header, .dialog-heading, #app:not(:has(.shell)) .actions { background: Canvas; }
+  button, input, select { border-image: none !important; filter: none; }
+  button, select, input:not([type="checkbox"]):not([type="radio"]), .outcome, .facts, .alert, dl, .item-state[data-state], .item-actions, progress { border: 2px solid CanvasText; }
+  :is(button, input, select):focus-visible { outline: 2px solid Highlight !important; outline-offset: 1px; }
+  .nav-item[aria-current] { text-decoration: underline; }
+  .item-info::before { display: none; }
+  .item-info { column-gap: 0; }
+  .status::before, .item-state[data-state]::before, .alert::before, .nav-item::before { background: CanvasText; box-shadow: none; forced-color-adjust: none; }
+  .item-state[data-state="checking"]::before { background: Canvas; box-shadow: inset 0 0 0 1.5px CanvasText; }
+  input[type="checkbox"], input[type="radio"], input[type="radio"]:checked { appearance: auto; border: 0; background: none; }
+  fieldset { border-image: none; border: 1px solid CanvasText; }
+  input[type="checkbox"]::before, input[type="radio"]::before { display: none; }
+  .brand span { width: auto; height: auto; background: none; color: CanvasText; font-size: .9rem; }
+  .field:has(> select)::after, button::after, body::after { display: none; }
 }

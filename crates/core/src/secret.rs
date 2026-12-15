@@ -15,8 +15,6 @@ use std::fmt;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Proposed minimum length for new passwords, in Unicode scalar values.
-pub const NEW_PASSWORD_MIN_CHARS: usize = 12;
 /// Documented upper input bound, in UTF-8 bytes.
 pub const PASSWORD_MAX_BYTES: usize = 1024;
 
@@ -59,14 +57,6 @@ impl Secret {
         self.expose_str().chars().count()
     }
 
-    /// Characters after Unicode NFC normalisation, as the worker counts the password it
-    /// derives the key from: "e" typed with a combining accent is 1 character, as "é" is.
-    /// Counted 1 character at a time, never collected into a buffer.
-    pub fn nfc_char_count(&self) -> usize {
-        use unicode_normalization::UnicodeNormalization;
-        self.expose_str().nfc().count()
-    }
-
     /// Constant time equality, used for the new password confirmation check.
     pub fn ct_eq(&self, other: &Secret) -> bool {
         let a = self.expose_bytes();
@@ -107,8 +97,6 @@ impl fmt::Debug for Secret {
 pub enum PasswordProblem {
     #[error("the password is empty")]
     Empty,
-    #[error("the password must have at least {min} characters")]
-    TooShort { min: usize },
     #[error("the password is longer than {max_bytes} bytes")]
     TooLong { max_bytes: usize },
     #[error("the password contains a NUL character")]
@@ -120,15 +108,11 @@ pub enum PasswordProblem {
 }
 
 /// Policy for a new password chosen by the user: confirmation must match, not empty, at
-/// least [`NEW_PASSWORD_MIN_CHARS`] characters after Unicode NFC normalisation (what the
-/// worker derives the key from, so an accent typed as a separate combining mark doesn't
-/// count twice), at most [`PASSWORD_MAX_BYTES`] bytes, no NUL. Spaces and Unicode are
-/// allowed. Nothing is trimmed or truncated. No forced character categories.
+/// most [`PASSWORD_MAX_BYTES`] bytes, no NUL. Its strength is the user's choice: there's no
+/// minimum length and no forced character categories. Spaces and Unicode are allowed.
+/// Nothing is trimmed or truncated.
 pub fn validate_new_password(password: &Secret, confirmation: &Secret) -> Result<(), PasswordProblem> {
     validate_common(password)?;
-    if password.nfc_char_count() < NEW_PASSWORD_MIN_CHARS {
-        return Err(PasswordProblem::TooShort { min: NEW_PASSWORD_MIN_CHARS });
-    }
     if !password.ct_eq(confirmation) {
         return Err(PasswordProblem::Mismatch);
     }
@@ -173,10 +157,10 @@ mod tests {
     #[test]
     fn new_password_policy() {
         assert_eq!(validate_new_password(&s(""), &s("")), Err(PasswordProblem::Empty));
-        assert_eq!(
-            validate_new_password(&s("short"), &s("short")),
-            Err(PasswordProblem::TooShort { min: NEW_PASSWORD_MIN_CHARS })
-        );
+        // No minimum length: the user decides how strong a password is.
+        assert!(validate_new_password(&s("a"), &s("a")).is_ok());
+        assert!(validate_new_password(&s("short"), &s("short")).is_ok());
+        assert_eq!(validate_new_password(&s("short"), &s("shorT")), Err(PasswordProblem::Mismatch));
         assert_eq!(
             validate_new_password(&s("long enough pass"), &s("long enough pasz")),
             Err(PasswordProblem::Mismatch)
@@ -194,23 +178,6 @@ mod tests {
             validate_new_password(&s("abcdefghijk\0l"), &s("abcdefghijk\0l")),
             Err(PasswordProblem::ContainsNul)
         );
-    }
-
-    /// 6 accented letters typed as a base letter plus a combining accent are 12 code points
-    /// but 6 characters after NFC, which is what the worker derives the key from.
-    #[test]
-    fn the_minimum_is_counted_after_nfc() {
-        let decomposed = "e\u{301}".repeat(6);
-        assert_eq!(decomposed.chars().count(), NEW_PASSWORD_MIN_CHARS);
-        assert_eq!(
-            validate_new_password(&s(&decomposed), &s(&decomposed)),
-            Err(PasswordProblem::TooShort { min: NEW_PASSWORD_MIN_CHARS })
-        );
-        let twelve = "e\u{301}".repeat(12);
-        assert!(validate_new_password(&s(&twelve), &s(&twelve)).is_ok());
-        // A combining mark with no composed form still counts as its own character.
-        let marks = "q\u{301}".repeat(6);
-        assert!(validate_new_password(&s(&marks), &s(&marks)).is_ok());
     }
 
     #[test]

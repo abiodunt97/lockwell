@@ -96,6 +96,51 @@ fn clean_tree_inventory() {
     assert_eq!((docs.kind, docs.size), (InventoryKind::Dir, 0));
 }
 
+/// Permissions somebody set are lost, so the user is told before locking. Inherited ones come
+/// back by themselves and aren't mentioned.
+#[cfg(windows)]
+#[test]
+fn permissions_set_on_an_item_are_warnings() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("r");
+    write(&root.join("ordinary.txt"), b"x");
+    write(&root.join("shared").join("inherits.txt"), b"x");
+    write(&root.join("cut off.txt"), b"x");
+    let scan = || scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+    assert_eq!(scan().warnings, [], "a new folder only inherits");
+    let icacls = |path: &std::path::Path, args: &[&str]| {
+        let done = std::process::Command::new("icacls.exe").arg(path).args(args).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    // Everyone may read this folder. What's in it inherits that, so only the folder is named.
+    icacls(&root.join("shared"), &["/grant", "*S-1-1-0:(OI)(CI)R"]);
+    // The same entries as before, but no longer taken from the folder above.
+    icacls(&root.join("cut off.txt"), &["/inheritance:d"]);
+    let mut warnings = scan().warnings;
+    warnings.sort_by_key(ToString::to_string);
+    assert_eq!(warnings, ["cut off.txt", "shared"].map(|rel| ScanIssue::OwnPermissions { rel: rel.into() }));
+    icacls(&root, &["/grant", "*S-1-1-0:R"]);
+    assert!(scan().warnings.contains(&ScanIssue::OwnPermissions { rel: ".".into() }), "the folder itself");
+}
+
+/// Audit 2026-12-15: these attributes don't survive, so the user is told before locking.
+#[cfg(windows)]
+#[test]
+fn hidden_and_system_items_are_warnings() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("desktop.ini"), b"x");
+    write(&t.path().join("private").join("a.txt"), b"x");
+    for (name, attribute) in [("desktop.ini", "+s"), ("private", "+h")] {
+        let done = std::process::Command::new("attrib.exe").arg(attribute).arg(t.path().join(name)).status().unwrap();
+        assert!(done.success());
+    }
+    let inv = scan_tree(t.path(), &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+    let mut warnings = inv.warnings;
+    warnings.sort_by_key(ToString::to_string);
+    let expected = ["desktop.ini", "private"].map(|rel| ScanIssue::HiddenOrSystem { rel: rel.into() });
+    assert_eq!(warnings, expected);
+}
+
 /// The vault doesn't keep the read-only attribute (Windows) or a missing write permission
 /// (macOS, Linux), so restore brings such a file back writable. That's an accepted loss,
 /// shown as a warning, never a blocking issue.

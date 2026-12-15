@@ -52,8 +52,6 @@ pub const EXTRA_FILES_SUFFIX: &str = ".lockwell-extra-files";
 /// unit limit of NTFS, APFS, ext4 and SMB, with room for the server's own conventions.
 pub const MAX_GENERATED_NAME_BYTES: usize = 240;
 
-/// Default inactivity timeout before an automatic lock attempt.
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Maximum size of one controller IPC frame.
 pub const IPC_MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum size of one engine worker protocol line.

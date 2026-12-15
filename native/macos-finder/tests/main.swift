@@ -20,8 +20,23 @@ let fileLauncher = URL(fileURLWithPath: "/Users/sam/Scan.pdf.lwfile", isDirector
 
 check(LockwellMenu.verbs(for: [folder]) == [.protectFolder], "a folder gets Lock folder")
 check(LockwellMenu.verbs(for: [file]) == [.protectFile], "a file gets Lock file")
-check(LockwellMenu.verbs(for: [launcher]) == [.open, .lock, .changePassword, .restore], "a .lwfolder in any case")
-check(LockwellMenu.verbs(for: [fileLauncher]) == [.open, .lock, .changePassword, .restore], "a .lwfile")
+// Without the list of unlocked items, a protected item gets both Unlock and Lock.
+check(LockwellMenu.verbs(for: [launcher]) == [.open, .lock, .restore], "a .lwfolder in any case")
+check(LockwellMenu.verbs(for: [fileLauncher]) == [.open, .lock, .restore], "a .lwfile")
+// With it, a locked item gets Unlock and an unlocked one Lock.
+let list = Data(#"["/Users/sam/Tax.LWFOLDER", "/Users/sam/Café.lwfile"]"#.utf8)
+let unlocked = LockwellMenu.unlockedItems(from: list)
+check(unlocked?.count == 2, "the list is read")
+check(LockwellMenu.verbs(for: [launcher], unlocked: unlocked) == [.lock, .restore], "an unlocked item gets Lock")
+check(LockwellMenu.verbs(for: [fileLauncher], unlocked: unlocked) == [.open, .restore], "a locked item gets Unlock")
+check(LockwellMenu.verbs(for: [fileLauncher], unlocked: []) == [.open, .restore], "nothing unlocked")
+// Finder gives a name's accents in decomposed form: e and U+0301.
+let decomposed = URL(fileURLWithPath: "/Users/sam/Cafe\u{301}.lwfile", isDirectory: false)
+check(LockwellMenu.verbs(for: [decomposed], unlocked: unlocked) == [.lock, .restore], "accents in either form")
+check(LockwellMenu.verbs(for: [folder], unlocked: unlocked) == [.protectFolder], "a folder still gets Lock folder")
+check(LockwellMenu.unlockedItems(from: nil) == nil, "no list")
+check(LockwellMenu.unlockedItems(from: Data("not json".utf8)) == nil, "a damaged list")
+check(LockwellMenu.unlockedItems(from: Data("[]".utf8)) == [], "an empty list")
 check(LockwellMenu.verbs(for: []).isEmpty, "nothing selected")
 check(LockwellMenu.verbs(for: [folder, file]).isEmpty, "2 items selected")
 check(LockwellMenu.verbs(for: [URL(string: "https://example.com/a.lwfolder")!]).isEmpty, "not a local file")
@@ -43,7 +58,8 @@ for name in ["Finance", "Photos 2024", "v1.2", "Odd.lwfolder", "Kit.framework"] 
 check(LockwellMenu.verbs(for: [URL(fileURLWithPath: "/Users/sam/Old.app", isDirectory: false)]) == [.protectFile], "a file named .app")
 check(LockwellMenu.verbs(for: [folder], isPackage: { _ in true }).isEmpty, "the package check decides for folders")
 
-check(Set(LockwellVerb.allCases.map(\.name)).count == 6, "6 distinct verbs")
+check(Set(LockwellVerb.allCases.map(\.name)).count == 5, "5 distinct verbs")
+check(LockwellVerb.allCases.allSatisfy { !$0.title.contains("\u{2026}") && !$0.title.contains("now") }, "simple labels")
 check(LockwellVerb.allCases.allSatisfy { LockwellVerb(rawValue: $0.rawValue) == $0 }, "tags round-trip")
 
 // The same URLs as the desktop app's test `finder_requests_become_the_same_routes_as_arguments`.

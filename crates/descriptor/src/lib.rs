@@ -28,5 +28,5 @@ pub mod schema;
 pub use aliases::{AliasScan, MAX_ALIAS_SCAN_ENTRIES, find_aliases, scan_aliases};
 pub use launcher::{LauncherPath, classify};
 pub use publish::publish;
-pub use resolve::{MASTERKEY_FILE, ResolvedPackage, VAULT_CONFIG_FILE, load, read_launcher};
+pub use resolve::{MASTERKEY_FILE, MASTERKEY_SPARE_FILE, ResolvedPackage, VAULT_CONFIG_FILE, load, read_launcher};
 pub use schema::{Descriptor, FIELDS, parse, to_bytes};

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Lockwell</title>
+  <background file="chrome.png" mime-type="image/png" alignment="center" scaling="tofit"/>
+  <background-darkAqua file="chrome-dark.png" mime-type="image/png" alignment="center" scaling="tofit"/>
+  <welcome file="welcome.rtf" mime-type="text/rtf"/>
+  <conclusion file="conclusion.rtf" mime-type="text/rtf"/>
+  <options customize="never" require-scripts="false" hostArchitectures="@ARCH@"/>
+  <choices-outline>
+    <line choice="lockwell"/>
+  </choices-outline>
+  <choice id="lockwell" title="Lockwell" visible="false">
+    <pkg-ref id="app.lockwell.desktop.pkg"/>
+  </choice>
+  <pkg-ref id="app.lockwell.desktop.pkg" version="@VERSION@" onConclusion="none">Lockwell-component.pkg</pkg-ref>
+</installer-gui-script>

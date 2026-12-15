@@ -19,9 +19,16 @@ section says which plan section it comes from.
   clean system yet.
 - Lockwell is AGPL-3.0-or-later ([ADR-002](adr/ADR-002-engine-and-licence.md)). No release
   has been published yet. Each release needs the checklist in
-  [licensing-gate.md](licensing-gate.md) done first.
-- The performance numbers in plan section 14.3 are targets, not measurements. No
-  installer size, memory use or speed figure has been measured.
+  [licensing-gate.md](licensing-gate.md) done first, and [releasing.md](releasing.md) has
+  the steps.
+- The performance numbers in plan section 14.3 are targets. The only measurements so far
+  are from 1 Windows 11 laptop (Intel Core i7-12700H, NVMe SSD, Microsoft Defender on), with
+  the setup program's build, on 2026-12-13. Locking a 1 GB folder of 40 files takes about
+  13 s, a folder of 2,000 small files (16 MB) about 27 s, an unlock about 2 s and locking
+  again about 0.2 s. A simple copy of the same 1 GB folder takes about 1.5 s: a lock reads
+  the original and the encrypted copy several times to check them before it deletes
+  anything. Up to 4 files are copied and checked at once. The Windows setup program is
+  about 40 MB. Memory use, macOS and Linux haven't been measured.
 - Protecting single files (`.lwfile`) works on a local disk on all 3 OSes (section 15). No
   real editor has been tested with it yet (AC-22), and neither has the file manager side:
   the context menu and the default app opening.
@@ -96,10 +103,10 @@ unlocked client. See [threat-model.md](threat-model.md), section 7.
   again when the last Lockwell window closes, and the command-line tool doesn't use it.
 - A wrong password and a damaged key file can look the same. The error says
   "The password is wrong or the item's key file is damaged".
-- New passwords need at least 12 characters, counted after Unicode NFC normalisation as
-  the engine counts them: an accent typed as a separate combining mark doesn't count as a
-  character of its own. All passwords are limited to 1024 UTF-8 bytes and can't contain a
-  NUL character. Nothing is trimmed or truncated.
+- Lockwell sets no minimum length for a new password: its strength is the user's choice.
+  A short password is easy to guess offline from a copied key file. A new password can't
+  be empty, and its confirmation must match. All passwords are limited to 1024 UTF-8 bytes
+  and can't contain a NUL character. Nothing is trimmed or truncated.
 - Passwords are normalised to Unicode NFC by the engine. Tools that don't normalise may
   reject a password with accented or other composed characters.
 - Changing a password doesn't re-encrypt files. Old backups, snapshots and exports of the
@@ -154,7 +161,13 @@ unlocked client. See [threat-model.md](threat-model.md), section 7.
   protect finishes, and when the original is to be deleted, it deletes only what still matches
   the encrypted copy. It keeps what changed or is new, and anything it couldn't read,
   unencrypted, under `<name>.lockwell-retired-<operationId>`, and names it. A protected file
-  that changed is kept whole. In both cases, check it and delete what you don't need yourself.
+  that changed is kept whole. In both cases what's kept may be the only copy of the newest
+  changes: compare it with the protected item before you delete anything. A file another program
+  still has open for writing, or mapped into its memory, isn't touched at all: on Windows the
+  protect stops before it copies anything and says which file it is. It does the same for a
+  folder that a command prompt or a File Explorer window has open, because Windows wouldn't let
+  Lockwell move the original aside. File Explorer showing the selected folder itself is fine. macOS and Linux don't tell
+  Lockwell about such programs, so close them first.
 - The keep-original setting is stored in the local catalogue. If the catalogue is damaged
   and Lockwell recreates it, or can't open it (it was made by a newer Lockwell, or it can't be
   read), the saved settings are gone. Keep the original is then on until you save it again, and
@@ -189,7 +202,7 @@ kept. Arbitrary OS metadata isn't.
 | --- | --- |
 | Symbolic links, junctions, other reparse points | Refused before anything changes. Exception: a link made on a file server that follows its links (Samba's default) looks like an ordinary file or folder to every client, so Lockwell can't refuse it (section 11) |
 | 2 paths to the same file or folder (the same file ID), or a folder that leads back to the selected folder or a folder above it | Refused before anything changes. That's how a link made on a file server looks where the client shows the server's file IDs (section 11). On a network share 2 items inside the folder count as 1 only when their kind, size and times match too (a Mac makes up file IDs where the server sends none). Linux FAT, exFAT and CIFS mounted with `noserverino` keep no file IDs, so nothing is compared there |
-| Cloud placeholders (OneDrive and similar) | Refused |
+| Cloud placeholders (OneDrive and similar): files that are online-only | Refused. Files and folders that are downloaded are ordinary ones. Checked on Windows 11 with real placeholders. A locked item in such a folder opens also when the service made its encrypted files online-only: they're downloaded as they're read |
 | Special files (FIFOs, sockets, devices) | Refused |
 | Hard links | Refused, never silently flattened |
 | A separate drive, disk image or share mounted inside the folder (SMB, sshfs, rclone, a disk image, a Linux bind mount), or a folder that is itself the root of one | Refused before anything changes. When Linux reports mount IDs, a btrfs subvolume that shares its parent's mount is treated as a directory. On Windows a folder on another volume (another volume serial number, as with a Windows 11 bind link) counts as one. The encrypted copy keeps ordinary files and directories |
@@ -197,15 +210,19 @@ kept. Arbitrary OS metadata isn't.
 | Alternate data streams | Refused, except `Zone.Identifier` (the "downloaded from the internet" mark), which is dropped with a warning |
 | Extended attributes, including macOS resource forks | Refused, except metadata that describes a file without being its content. These are dropped with a warning, grouped into 1 line per kind: the "downloaded from the internet" mark (`com.apple.quarantine`), Spotlight metadata (`com.apple.metadata:*`, which holds Finder tags, the address a file was downloaded from, Finder comments and screenshot details), Finder's flags (`com.apple.FinderInfo`: the colour label of older macOS, the hidden extension) and the text encoding an app noted (`com.apple.TextEncoding`). A vault has no place for extended attributes, so these are gone from the unlocked view and after remove protection: Finder tags have to be added again. `com.apple.provenance`, `com.apple.lastuseddate#PS`, `com.apple.macl` and `security.selinux` are dropped without a warning: the OS puts them on almost every file and they hold no user data. `Zone.Identifier` (how macOS shows that stream for a file on an SMB share) and `user.Zone.Identifier` (how Linux tools such as ntfs-3g show it) are the same warning as the Windows stream. On Linux the freedesktop.org descriptive attributes (`user.xdg.*`: the address Chrome downloaded a file from, KDE's tags and comments, the language) are the same kind of warning, and so are POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`), which only give other accounts access. Resource forks (`com.apple.ResourceFork`) and every other attribute are refused. Names match exactly, apart from the `com.apple.metadata:` and `user.xdg.` prefixes. NTFS extended attributes (EAs) on Windows are refused too, except the ones Windows keeps for itself (`$KERNEL.*`, `$CI.*`) and the Linux owner and mode WSL stores (`$LXUID`, `$LXGID`, `$LXMOD`, `$LXDEV`), which are dropped without a warning |
 | Read-only files (the Windows attribute, or no write permission on macOS and Linux) | Accepted with a warning for each file. The file comes back writable after restore and shows as writable in the unlocked view |
-| ACLs, owners, Unix permission bits, hidden and other attributes, sparse file layout | Not preserved. Linux POSIX ACLs give a warning (see extended attributes). Windows and macOS ACLs are dropped without one |
+| The hidden and system attributes on Windows | Not preserved, with a warning that names the items |
+| Creation dates | Kept where the disk supports it. They aren't checked like the contents are |
+| Windows permissions set on a file or folder itself | Not preserved, with a warning that names the items. Inherited permissions aren't mentioned: a restored item takes them from the folder it's in, as before |
+| Owners, macOS ACLs, Unix permission bits, other attributes, encryption by Windows (EFS), sparse file layout | Not preserved. Linux POSIX ACLs give a warning (see extended attributes). The others are dropped without one |
 | Names invalid on any of Windows, macOS or Linux (`< > : " \| ? *`, control characters, trailing dot or space, `CON`, `NUL`, `COM1` and the other device names, longer than 255 UTF-16 units or 255 UTF-8 bytes) | Refused |
 | 2 names in 1 folder that differ only in case or Unicode normalisation | Refused |
 | Names that aren't valid UTF-8 | Refused |
 | A Lockwell reserved name (`.lockwell-data`, names with `.lockwell-retired-`, `.lockwell-restoring-` or `.lockwell-tmp-`) | Refused |
 | More than 128 folder levels or 5,000,000 entries | Refused (default scan limits) |
 
-- The vault keeps each file's bytes and last-modified time, nothing else. The read-only
-  state in particular can't travel with an item. cryptofs 2.8.0, the vault library, has no
+- The vault keeps each file's bytes, its last-modified time and, where the disk supports it, its
+  creation date, nothing else. The read-only
+  state in particular can't travel with an item. cryptofs 2.12.1, the vault library, has no
   place for it inside the encrypted data. Its DOS attribute view only sets or reads the
   read-only flag of the ciphertext file in the vault folder, as unencrypted storage metadata:
   - anyone who can see the share would see which encrypted files are read-only,
@@ -228,6 +245,10 @@ kept. Arbitrary OS metadata isn't.
   Downloads and the other folders macOS keeps in the home folder: macOS gives each an
   access control list entry that stops it from being deleted, so it can't be renamed aside
   or removed. Protect a folder inside it instead.
+- A folder that contains one of your account's own folders can't be selected either, wherever
+  that folder was moved to: with Documents at `D:\Sam\Documents`, `D:\Sam` is refused. The
+  check compares the folders themselves, so a `subst` drive or a `\\localhost` path doesn't
+  get around it.
 - Nested protection (a protected item inside another) isn't supported in v1.
 - Symbolic links inside a vault made by another tool are treated as unsupported.
 
@@ -335,6 +356,15 @@ kept. Arbitrary OS metadata isn't.
   other device's.
 - A worker that stops while an item is unlocked ends the item's session at the next check:
   its heartbeat stops and its claim stays for the guided recovery, and the user is told.
+- In a folder that a sync service uploads, the heartbeat is written about every 2 minutes
+  instead of every 30 seconds, because each one is an upload. The claim is still checked every
+  30 seconds.
+- A computer that crashed or lost power with an item unlocked finds its own claim when it
+  starts again. The desktop app says that the item was left unlocked on this computer and
+  clears the claim after a confirmation, about 3 minutes after Lockwell stopped. A notice says
+  so at the next start.
+- An operation whose computer is gone can be cleared from another computer, after a confirmation
+  ([recovery-runbook.md](recovery-runbook.md), section 8). That gives up finishing it.
 - A copied package is a separate item with the same IDs. Import rules for duplicates are
   planned.
 
@@ -342,17 +372,10 @@ kept. Arbitrary OS metadata isn't.
 
 - Locking fails while files are open. Lockwell shows **Close files to lock** and keeps
   the item unlocked. There's no force unmount in v1.
-- The inactivity timer (default 5 minutes, 0 turns it off) counts use of the item: a file
-  or folder on its drive opened or closed, or the item opened through Lockwell. A file that
-  stays open counts as in use, and an item with open files never locks. A program that
-  keeps unsaved changes in memory without touching the drive (Notepad while you type, for
-  example) isn't seen. So before an automatic lock, Lockwell shows a warning with **Keep
-  unlocked** and **Lock now**, and locks about a minute later unless the item is used or
-  kept unlocked. If nobody is at the computer, the item locks, and the program then can't
-  save to it until the item is unlocked again (unlock it and save again: the drive usually
-  gets the same letter). Turn the timer off, or make it longer, if that doesn't suit you.
-- The inactivity timer counts the time the computer slept. After a long sleep an idle item
-  shows its warning when the computer wakes and locks about a minute later.
+- There's no lock for inactivity. An unlocked item stays unlocked until the user locks it,
+  however long nobody uses it. Lockwell locks an item without being asked only after the
+  computer sleeps (below, a setting), at logout and shutdown (below), and when another
+  device takes the item over (section 12).
 - Sleep, screen lock, user switching and logout:
   - Lockwell can't act before the computer sleeps. It notices a wake within about 5 seconds
     by comparing a clock that stops while the computer sleeps with one that doesn't (Linux
@@ -363,24 +386,28 @@ kept. Arbitrary OS metadata isn't.
     setting **Lock items after my computer sleeps** (`--lock-after-sleep` in the CLI, on by
     default) locks every item. One with open files stays unlocked, and the user is told.
   - A locked screen or a switch to another user without sleep isn't noticed. The items stay
-    unlocked until the inactivity lock.
+    unlocked.
   - Logout and shutdown: on macOS and Linux the controller locks every item it can when it
     gets SIGTERM (or SIGHUP or SIGINT), then exits. It waits for an unlock that's still
     running, and tries again while programs close their files, 1 round of locks at a time,
     for about 9 seconds. It stops within about 15 seconds in all. Its workers ignore these
-    signals, so they're still there to unmount. On Windows it does the same when its hidden
-    window gets the logoff or shutdown message, or on Ctrl-C. An item that's still unlocked
-    when time is up stays mounted until its files close, without a clean lock. The user gets
-    a notice for it that names `lockwell recover-claim "<launcher>"`, which works once its
-    files are closed and about 3 minutes after Lockwell stopped. On Windows a worker may be
-    ended by the logoff before the controller is done.
+    signals, so they're still there to unmount. An item that's still unlocked when time is up
+    stays mounted until its files close, without a clean lock. The user gets a notice for it that
+    says how to clear its claim, which works once its files are closed and about 3 minutes after
+    Lockwell stopped.
+  - Windows gives a program without a window about 5 seconds at a logoff or a shutdown, then ends
+    it. Lockwell asks Windows to end the apps first, then itself, then its workers, and locks
+    what it can in about 3.5 seconds. An item that isn't locked in time keeps its claim, changes
+    still being written may be lost, and the next start of Lockwell says so. Lock your items
+    before you shut down. Not tested with a real shutdown yet. Ctrl-C in a foreground controller
+    gets the longer time above.
   - Windows: closing the console window of a controller started in the foreground
     (`lockwell controller`) leaves it about 5 seconds before Windows ends it. Lockwell locks
     what it can in that time and leaves a notice for each item still unlocked. Stop it with
     Ctrl-C or `lockwell shutdown` instead.
   - On Linux, logind keeps a user's processes running after logout unless it's set to end
-    them (`KillUserProcesses`). Then nothing locks at logout, and the items lock by
-    inactivity.
+    them (`KillUserProcesses`). Then nothing locks at logout, and the items stay unlocked
+    until the user locks them.
 - If the NAS or Tailscale drops during a session, Lockwell never reports writes as
   saved without confirmation. The item may need recovery.
 - A save can fail after the program closed the file, for example on a full disk or a share
@@ -391,7 +418,7 @@ kept. Arbitrary OS metadata isn't.
   which macOS and Windows may already have reported to the program as saved. Locking
   then still works, because the vault is consistent, but it warns that the last changes to
   some files didn't reach storage (the CLI exits with 4). It says how many files, never which:
-  check the files you changed last. After a lock nobody asked for (inactivity, a lost claim, a
+  check the files you changed last. After a lock nobody asked for (after sleep, a lost claim, a
   shutdown), the desktop app shows that warning, or without it `lockwell sessions` shows it
   the next time it runs.
 - If an unlocked item's drive goes away without Lockwell (ejected, or its file system stopped
@@ -415,10 +442,12 @@ kept. Arbitrary OS metadata isn't.
   CPU types, and Linux distributions are supported only after they're tested.
 - Linux: the first target is GNOME and Nautilus on 1 Ubuntu LTS release. `lockwell
   register-shell` gives Nautilus 3 scripts (right-click, **Scripts**: **Lock with
-  Lockwell…**, **Unlock with Lockwell** and **Lock now with Lockwell**), not entries in the
-  main menu. Dolphin and Nemo get right-click entries: **Lock folder…** and **Lock file…**,
-  and **Unlock**, **Lock now**, **Change password…** and **Remove protection…** on a
-  protected item. Thunar and Caja get none. Several selected items, or a remote (GVfs)
+  Lockwell**, **Unlock with Lockwell** and **Remove protection with Lockwell**), not entries
+  in the main menu. Dolphin and Nemo get right-click entries: **Lock folder** and **Lock
+  file**, and **Unlock**, **Lock** and **Remove protection** on a protected item, with the
+  app's icon. None of them can show an entry on 1 file and not on another, so a protected
+  item gets both Unlock and Lock whether it's locked or not, unlike on Windows and macOS.
+  Thunar and Caja get none. Several selected items, or a remote (GVfs)
   folder the file manager opened itself, show a message instead, and so does an entry that
   doesn't fit the item (a Lock entry on a protected item names the right one). None of these
   have been tried in a real desktop session. `lockwell unregister-shell` removes them, and takes
@@ -432,7 +461,12 @@ kept. Arbitrary OS metadata isn't.
   Sync extensions claim 1 folder, Finder picks 1 of them, so in the folders of sync apps that
   still use Finder Sync (Nextcloud's classic mode, Synology Drive, MEGA) either their entries
   or Lockwell's may not show.
-- Windows: protected items don't show **Lock file…**. Windows 11 shows Lockwell's entries
+- Windows: protected items don't show **Lock file**. A locked item shows **Unlock** and an
+  unlocked one **Open** and **Lock**, because the controller rewrites the entries' conditions
+  as items lock and unlock. A change made while the controller can't write to the registry
+  shows from its next try, 5 seconds later at most. An item unlocked through another path to
+  the same file, a mapped drive and its share name for example, shows **Unlock**, which then
+  shows its unlocked view. Windows 11 shows Lockwell's entries
   only under **Show more options**: the compact menu needs a signed sparse package
   ([packaging/windows/README.md](../packaging/windows/README.md)). Protected files and
   protected folders still share 1 icon.
@@ -440,12 +474,11 @@ kept. Arbitrary OS metadata isn't.
   browser asks. They can only open Lockwell's dialogs, or lock an item now (threat model T23).
   An unlock dialog such a URL opened doesn't ask for Touch ID until the user clicks
   **Unlock with Touch ID**. For an item that's unlocked already, it only says so: the item is
-  shown again, and its idle time starts again, only after a click on **Show folder** or
-  **Open file**.
+  shown again only after a click on **Show folder** or **Open file**.
 - A request for a dialog that's already open (the same action on the same item) brings it
   forward. It runs it again, so it shows what's true now, only when its page can go out of
-  date (the item is already locked or unlocked, a lock notice, the warning before an automatic
-  lock, an error) and nobody may be typing in it or waiting for an operation or a message box.
+  date (the item is already locked or unlocked, a lock notice, an error) and nobody may be
+  typing in it or waiting for an operation or a message box.
   A page that says what an action did (a warning that changes weren't saved, where the files
   went, where the original was kept) never runs again: it stays until you close it.
 - The app's **Protected items** list forgets an item only while you open the list, and only
@@ -581,8 +614,9 @@ kept. Arbitrary OS metadata isn't.
   anything. A Java program that saves that way keeps the old content without an error.
   Native renames, which most Windows programs use, work (`MoveFileEx`, Python's
   `os.replace`, tested end to end). The layer below (jfuse 0.8.1) can't report a file
-  number, so Lockwell can't fix this itself. It tells you once, on the first unlock on a
-  computer. In JetBrains IDEs, turn off "safe write" in the system settings.
+  number, so Lockwell can't fix this itself. The README tells users what to do
+  ([Good to know before you start](../README.md#good-to-know-before-you-start)): in
+  JetBrains IDEs, turn off "safe write" in the system settings.
 
 - Items in a folder that a sync service copies to other devices (OneDrive, Dropbox,
   Google Drive, iCloud Drive, Syncthing, Nextcloud and others) unlock read-only by default.
@@ -627,16 +661,18 @@ kept. Arbitrary OS metadata isn't.
 
   One it doesn't know is treated like any other folder. A read-only unlock doesn't
   change the content of the item's files, but it changes 2 things. Each encrypted file a
-  program reads gets a new access time when the file closes (cryptofs 2.8.0 sets it, read-only
+  program reads gets a new access time when the file closes (cryptofs 2.12.1 sets it, read-only
   or not), which changes the file's change time too: on a share that's a small write, and a
   sync service that watches those times may upload the file again. And when it lists a
   folder that holds a conflict copy
   a sync service made of an encrypted file (`<name> (1).c9r`, for example), the encryption
-  library (cryptofs 2.8.0) tidies it up on the share. It renames the copy so it shows as a
+  library (cryptofs 2.12.1) tidies it up on the share. It renames the copy so it shows as a
   file of its own, moves it to the original's name when the original is missing, or deletes
   it when it duplicates a folder or link record. The sync service then copies that change to
   the other devices. cryptofs has no switch for this: its read-only mode doesn't
   cover it, and it could only be chosen before the password is checked anyway.
+- Lockwell remembers for 2 minutes whether a folder is synced, so a sync service that was just
+  set up is noticed a little later.
 - A password reminder isn't encrypted: anyone who can see the item's folder can read it.
   Lockwell refuses a reminder that holds the password, and during a password change one
   that holds the current password, which still opens older backups. It can't tell whether

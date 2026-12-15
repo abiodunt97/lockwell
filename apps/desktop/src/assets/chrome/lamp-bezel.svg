@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- A chrome bezel for an indicator lamp, after the ring around the padlock's keyhole:
+       lit at the top left, shaded at the bottom right, outlined dark, open in the middle
+       so the lamp shows through. Authored for Lockwell, 2026-12-12. -->
+  <defs>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".42" stop-color="#dfe3e7"/>
+      <stop offset=".5" stop-color="#8f979f"/>
+      <stop offset=".62" stop-color="#b3bac1"/>
+      <stop offset="1" stop-color="#e6e9ec"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ring)" fill-rule="evenodd" d="M8 .75a7.25 7.25 0 1 1 0 14.5A7.25 7.25 0 0 1 8 .75Zm0 3.2a4.05 4.05 0 1 0 0 8.1 4.05 4.05 0 0 0 0-8.1Z"/>
+  <circle cx="8" cy="8" r="7.25" fill="none" stroke="#3e454c" stroke-width="1"/>
+  <circle cx="8" cy="8" r="4.05" fill="none" stroke="#1d2329" stroke-width=".9"/>
+  <path d="M4.55 6.6a3.7 3.7 0 0 1 2.05-2.6" fill="none" stroke="#000" stroke-opacity=".35" stroke-width="1.1" stroke-linecap="round"/>
+</svg>

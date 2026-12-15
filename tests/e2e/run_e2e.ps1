@@ -89,6 +89,7 @@ $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() 
 $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $MakeFixtures = Join-Path $Repo 'scripts\make_fixtures.py'
 $Tools = Join-Path $PSScriptRoot 'e2e_tools.py'
+$SpareKeyFile = 'masterkey.cryptomator.lockwell-spare'
 $RecoveryCodes = @('RECOVERY_REQUIRED', 'PLAINTEXT_CLEANUP_INCOMPLETE', 'WRITE_OUTCOME_UNKNOWN')
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
@@ -294,8 +295,8 @@ function Assert-Success($Run) {
     if ($Run.Code -ne 0) { throw "expected success: $(Format-Run $Run)" }
 }
 
-function Assert-LwError($Run, [string]$Code) {
-    $exit = if ($RecoveryCodes -contains $Code) { 3 } else { 1 }
+function Assert-LwError($Run, [string]$Code, [switch]$Usage) {
+    $exit = if ($Usage) { 2 } elseif ($RecoveryCodes -contains $Code) { 3 } else { 1 }
     if ($Run.ErrorCode -ne $Code -or $Run.Code -ne $exit) {
         throw "expected $Code with exit $exit, got $($Run.ErrorCode): $(Format-Run $Run)"
     }
@@ -404,6 +405,25 @@ function New-Fixture($Ctx, [int]$Seed = 1) {
 
 function Get-ManifestTotals([string]$Manifest) {
     return (Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json).totals
+}
+
+# A size as the CLI prints it (size_text in apps/launcher/src/main.rs): "1 byte" or
+# "N bytes" under 1 KiB, else 1 decimal in the largest unit the size reaches, with ".0"
+# dropped. Rust rounds an exact tie to even (1.25 KiB is "1.2 KiB"), so this does too.
+function Format-Size([long]$Bytes) {
+    if ($Bytes -eq 1) { return '1 byte' }
+    if ($Bytes -lt 1024) { return "$Bytes bytes" }
+    $units = @('KiB', 'MiB', 'GiB', 'TiB', 'PiB')
+    $size = [decimal]$Bytes / 1024
+    $unit = 0
+    while ($size -ge 1024 -and $unit -lt $units.Count - 1) {
+        $size /= 1024
+        $unit++
+    }
+    $rounded = [Math]::Round($size, 1, [MidpointRounding]::ToEven)
+    $text = $rounded.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+    if ($text.EndsWith('.0')) { $text = $text.Substring(0, $text.Length - 2) }
+    return "$text $($units[$unit])"
 }
 
 function Protect-Item($Ctx, [string]$Password, [switch]$Keep) {
@@ -550,6 +570,15 @@ function Assert-WrongPassword($Ctx, [string]$Password) {
 function Get-KeyFiles($Ctx) {
     $vault = Join-Path $Ctx.DataRoot "$((Get-Descriptor $Ctx).packageId)\vault"
     return @(Get-ChildItem -LiteralPath $vault -Force -File | Where-Object Name -like 'masterkey.cryptomator*' | ForEach-Object Name)
+}
+
+# The live key file and its spare copy, byte for byte the same, and nothing a password change left.
+function Assert-KeyFilesClean($Ctx) {
+    $keys = @(Get-KeyFiles $Ctx | Sort-Object)
+    Assert-That (($keys -join '|') -eq "masterkey.cryptomator|$SpareKeyFile") "no staged or old key file is left: $($keys -join ', ')"
+    $vault = Join-Path $Ctx.DataRoot "$((Get-Descriptor $Ctx).packageId)\vault"
+    $hashes = @($keys | ForEach-Object { (Get-FileHash -LiteralPath (Join-Path $vault $_) -Algorithm SHA256).Hash } | Select-Object -Unique)
+    Assert-That ($hashes.Count -eq 1) 'the spare key file is a copy of the live one'
 }
 
 # ---------------------------------------------------------------------------------------
@@ -1158,7 +1187,8 @@ function Invoke-AllScenarios {
         Assert-That ($control.Code -eq 1) 'the leak check finds names and content in the plaintext fixture'
         $preflight = Invoke-Fl $ctx @('preflight', $ctx.Source)
         Assert-Success $preflight
-        Assert-That ($preflight.Out -match "contains $($totals.files) files and $($totals.bytes) bytes") 'preflight counts every file and byte'
+        $counted = "contains $($totals.files) files ($(Format-Size $totals.bytes))"
+        Assert-That ($preflight.Out -match ('(?m)^' + [regex]::Escape($ctx.Source) + ' ' + [regex]::Escape($counted) + '\r?$')) "preflight counts every file and byte, expected '$counted': $(Format-Run $preflight)"
         # A mismatched confirmation changes nothing (AC-01).
         $mismatch = Invoke-Fl $ctx @('protect', $ctx.Source, '--delete-original', '--yes', '--password-stdin') @($PwOne, $PwTwo)
         Assert-LwError $mismatch 'INVALID_SELECTION'
@@ -1352,12 +1382,11 @@ function Invoke-AllScenarios {
         $changed = @($before.Keys | Where-Object { $after.ContainsKey($_) -and $after[$_] -ne $before[$_] })
         $removed = @($before.Keys | Where-Object { -not $after.ContainsKey($_) })
         $added = @($after.Keys | Where-Object { -not $before.ContainsKey($_) })
-        Assert-That (($changed -join '|') -eq 'masterkey.cryptomator') "only the key file changed, changed: $($changed -join ', ')"
+        Assert-That ((($changed | Sort-Object) -join '|') -eq "masterkey.cryptomator|$SpareKeyFile") "only the key file and its spare changed, changed: $($changed -join ', ')"
         Assert-That ($removed.Count -eq 0) "no file was removed: $($removed -join ', ')"
         $badAdded = @($added | Where-Object { $_ -notmatch '^[^/]+\.bkup$' })
         Assert-That ($badAdded.Count -eq 0) "only engine backup files were added: $($added -join ', ')"
-        $keys = @(Get-KeyFiles $ctx)
-        Assert-That (($keys -join '|') -eq 'masterkey.cryptomator') "no staged or old key file is left: $($keys -join ', ')"
+        Assert-KeyFilesClean $ctx
         Assert-WrongPassword $ctx $PwOne
         $ctx.Password = $PwTwo
         $dFiles = @($before.Keys | Where-Object { $_ -like 'd/*' }).Count
@@ -1492,8 +1521,7 @@ function Invoke-AllScenarios {
             Invoke-RunbookRecovery $ctx $pending $PwOne $PwTwo | Out-Null
             Assert-NoPending $ctx
             Assert-Protected $ctx
-            $keys = @(Get-KeyFiles $ctx)
-            Assert-That (($keys -join '|') -eq 'masterkey.cryptomator') "no staged or old key file is left: $($keys -join ', ')"
+            Assert-KeyFilesClean $ctx
             $good = if ($case.Active -eq 'new') { $PwTwo } else { $PwOne }
             $bad = if ($case.Active -eq 'new') { $PwOne } else { $PwTwo }
             Assert-WrongPassword $ctx $bad
@@ -1597,7 +1625,7 @@ function Invoke-AllScenarios {
         $pending = Get-SinglePending $ctx 'cleaning'
         # A changed original is never deleted, and it doesn't keep the protect from finishing.
         $run = Invoke-RunbookRecovery $ctx $pending $PwOne
-        Assert-That ($run.Out -match "didn't delete it") "recovery says the changed copy was kept: $(Format-Run $run)"
+        Assert-That ($run.Out -match 'kept what changed or is new' -and $run.Out -match 'only copy of your newest changes') "recovery says the changed copy was kept: $(Format-Run $run)"
         Assert-That ([System.IO.File]::ReadAllText($file).EndsWith("synthetic change after the crash`n")) 'the changed retired copy is kept'
         Assert-That (Test-Path -LiteralPath $ctx.Launcher) 'the launcher stays'
         Assert-NoPending $ctx
@@ -1848,9 +1876,9 @@ function Invoke-AllScenarios {
                 Assert-LwError $still 'ITEM_BUSY'
                 # Without --yes and without a terminal: the claim is shown, then refused.
                 $ask = Invoke-Fl $ctx @('recover-claim', $ctx.Launcher)
-                Assert-LwError $ask 'INVALID_SELECTION'
+                Assert-LwError $ask 'INVALID_SELECTION' -Usage
                 Assert-That ($ask.Err -match 'no other device has the item open' -and $ask.Err -match '--yes') "recover-claim asks for --yes: $(Format-Run $ask)"
-                foreach ($shown in '(?m)^Purpose: session\r?$', '(?m)^Created: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC \(Unix time \d+\)\r?$', '(?m)^Device label: none\r?$', '(?m)^Session: [0-9a-f-]{36}\r?$') {
+                foreach ($shown in '(?m)^Purpose: session\r?$', '(?m)^Created: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC \(Unix time \d+\)\r?$', "(?m)^Device label: $([regex]::Escape($env:COMPUTERNAME))\r?`$", '(?m)^Session: [0-9a-f-]{36}\r?$') {
                     Assert-That ($ask.Out -match $shown) "recover-claim shows $shown`: $($ask.Out.Trim())"
                 }
                 Assert-ClaimHeld $ctx
@@ -1925,7 +1953,7 @@ function Invoke-AllScenarios {
         Move-Item -LiteralPath (Join-Path $gen 'tree') -Destination $b.Source
         Move-Item -LiteralPath (Join-Path $gen 'manifest.json') -Destination $b.Manifest
         $keptLine = "The original will be kept next to the launcher. The folder isn't protected until you delete it."
-        $deletedLine = 'The original will be deleted after verification. Backups and snapshots may still contain plaintext.'
+        $deletedLine = 'The original will be deleted after verification. Backups and snapshots may still hold unencrypted copies.'
         # The warning settings prints while keep-original is on, the same as in the desktop app.
         $keepWarning = "Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can read your files until you delete it yourself."
         # Off until the user turns it on.
@@ -1979,7 +2007,7 @@ function Invoke-AllScenarios {
         }
         $preflight = Invoke-Fl $pdf @('preflight', $pdf.Source)
         Assert-Success $preflight
-        Assert-That ($preflight.Out -match ('(?m)^' + [regex]::Escape($pdf.Source) + " is a file of $($pdf.Bytes.Length) bytes")) "preflight reports a file and its size: $(Format-Run $preflight)"
+        Assert-That ($preflight.Out -match ('(?m)^' + [regex]::Escape("$($pdf.Source) is a file of $(Format-Size $pdf.Bytes.Length)") + '\r?$')) "preflight reports a file and its size: $(Format-Run $preflight)"
         # A mismatched confirmation changes nothing (AC-21).
         $mismatch = Invoke-Fl $pdf @('protect-file', $pdf.Source, '--delete-original', '--yes', '--password-stdin') @($PwOne, $PwTwo)
         Assert-LwError $mismatch 'INVALID_SELECTION'
@@ -2204,12 +2232,11 @@ function Invoke-AllScenarios {
         $changed = @($before.Keys | Where-Object { $after.ContainsKey($_) -and $after[$_] -ne $before[$_] })
         $removed = @($before.Keys | Where-Object { -not $after.ContainsKey($_) })
         $added = @($after.Keys | Where-Object { -not $before.ContainsKey($_) })
-        Assert-That (($changed -join '|') -eq 'masterkey.cryptomator') "only the key file changed, changed: $($changed -join ', ')"
+        Assert-That ((($changed | Sort-Object) -join '|') -eq "masterkey.cryptomator|$SpareKeyFile") "only the key file and its spare changed, changed: $($changed -join ', ')"
         Assert-That ($removed.Count -eq 0) "no file was removed: $($removed -join ', ')"
         $badAdded = @($added | Where-Object { $_ -notmatch '^[^/]+\.bkup$' })
         Assert-That ($badAdded.Count -eq 0) "only engine backup files were added: $($added -join ', ')"
-        $keys = @(Get-KeyFiles $ctx)
-        Assert-That (($keys -join '|') -eq 'masterkey.cryptomator') "no staged or old key file is left: $($keys -join ', ')"
+        Assert-KeyFilesClean $ctx
         Assert-WrongPassword $ctx $PwOne
         Assert-FileProtected $ctx
         Restore-FileAndVerify $ctx $PwTwo $ctx.Bytes

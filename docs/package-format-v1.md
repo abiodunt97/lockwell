@@ -77,9 +77,7 @@ Related limits from the same crate:
 
 | Constant | Value | Use |
 | --- | --- | --- |
-| `secret::NEW_PASSWORD_MIN_CHARS` | `12` | Minimum length of a new password, in Unicode scalar values |
 | `secret::PASSWORD_MAX_BYTES` | `1024` | Maximum password length, in UTF-8 bytes |
-| `layout::DEFAULT_IDLE_TIMEOUT_SECS` | `300` | Default inactivity timeout before an automatic lock attempt |
 | `layout::IPC_MAX_FRAME_BYTES` | `65536` | Largest controller IPC frame |
 | `layout::WORKER_MAX_LINE_BYTES` | `1048576` | Largest engine worker protocol line |
 
@@ -225,6 +223,20 @@ stop never leaves a partly written key file under its real name. Leftover files 
 [recovery-runbook.md](recovery-runbook.md), section 6.
 
 Each of these files unlocks the whole vault with its password. Treat them as key files.
+
+### 5.1.1 The spare key file
+
+`masterkey.cryptomator.lockwell-spare` is a copy of the live key file, byte for byte, next to
+it. Without a key file nobody can open the vault, so 1 damaged or deleted file of a few hundred
+bytes must not be enough to lose everything. Lockwell writes it when the item is made, after a
+password change, and at the next unlock for editing of an item that has none. A password change
+deletes it before the new key file goes live, so it never keeps an old password working. When
+the live key file is missing or can't be read as a key file, the next unlock with the right
+password puts the spare in its place and says so. A damaged one is kept as
+`masterkey.cryptomator.lockwell-damaged`. When the live file can be read but refuses a password
+that the spare accepts, another program changed the password or the file is damaged: Lockwell
+then changes nothing and says so ([recovery-runbook.md](recovery-runbook.md), section 6).
+Upstream Cryptomator ignores both files.
 
 ### 5.2 Inside a protected file's vault
 
@@ -449,7 +461,7 @@ belongs to the user once a restore created it.
 
 | Rule | Value |
 | --- | --- |
-| Minimum for a new password | 12 characters (Unicode scalar values after NFC normalisation) |
+| Minimum for a new password | None: 1 character is accepted, and the user decides how strong it is |
 | Maximum | 1024 UTF-8 bytes, as typed |
 | Empty password | Refused |
 | NUL character | Refused |

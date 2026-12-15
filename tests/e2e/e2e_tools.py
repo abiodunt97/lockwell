@@ -51,6 +51,10 @@ the text markers every text fixture holds. Windows made of 1 repeated byte are s
 Links, junctions and other reparse points are never followed. In a leak check they count
 as a finding, because nothing under a Lockwell package should be one.
 
+On Windows, an empty file that another process holds a byte-range lock on can't be read
+(a running controller's run/control-*.lock). A leak check counts it and moves on, because
+an empty file holds nothing. A locked file with bytes in it is an error that names it.
+
 Exit status: 0 nothing found (or done), 1 something found, 2 usage or I/O error. A finding
 names the needle by its fixture path or its line number, never the secret itself.
 """
@@ -196,10 +200,28 @@ def walk(root: str) -> tuple[list[tuple[str, str | None]], list[str]]:
     return entries, problems
 
 
+def read_for_search(full: str) -> bytes | None:
+    """Every byte of a file, or None for an empty file that can't be read.
+
+    On Windows, a byte-range lock that another process holds makes every read of the file
+    fail, even of an empty one. A running controller holds its run/control-*.lock this way,
+    and a conversion holds journal/conversion.lock. Both are empty, and an empty file holds
+    no secret, so it's skipped. A file with bytes that can't be read is still an error."""
+    try:
+        with open(full, "rb") as handle:
+            return handle.read()
+    except PermissionError as error:
+        if os.stat(full).st_size == 0:
+            return None
+        # read() leaves the path out of the error, so put it back.
+        raise OSError(error.errno, error.strerror, full) from error
+
+
 def search(roots: list[str], needles: list[tuple[bytes, str]]) -> int:
     findings: list[str] = []
     total_files = 0
     total_bytes = 0
+    locked_empty = 0
     for root in roots:
         entries, problems = walk(root)
         findings += [f"{root}: {p}" for p in problems]
@@ -211,8 +233,11 @@ def search(roots: list[str], needles: list[tuple[bytes, str]]) -> int:
         for rel, full in entries:
             data = b""
             if full is not None:
-                with open(full, "rb") as handle:
-                    data = handle.read()
+                read = read_for_search(full)
+                if read is None:
+                    locked_empty += 1
+                else:
+                    data = read
                 total_files += 1
                 total_bytes += len(data)
             for chunk, what in ((data, "content"), (rel.encode("utf-8"), "path"), (rel.encode("utf-16-le"), "path")):
@@ -231,7 +256,8 @@ def search(roots: list[str], needles: list[tuple[bytes, str]]) -> int:
                 start = at + 1
     for line in findings:
         print(f"FOUND {line}")
-    print(f"read {total_files} files ({total_bytes} bytes) under {len(roots)} folder(s), "
+    skipped = f" ({locked_empty} empty and locked by another process)" if locked_empty else ""
+    print(f"read {total_files} files ({total_bytes} bytes) under {len(roots)} folder(s){skipped}, "
           f"searched for {len(needles)} needles, {len(findings)} finding(s)")
     return 1 if findings else 0
 

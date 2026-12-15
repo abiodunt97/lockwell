@@ -31,7 +31,7 @@ import java.util.Set;
  * <ul>
  * <li>A FUSE {@code flush}. fuse-nio-adapter 7.1.0 has no {@code flush}. It forces a file only in
  * {@code release}, and catches and logs the error there, and every kernel ignores what
- * {@code release} answers. cryptofs 2.8.0 holds back the error of a chunk it couldn't write
+ * {@code release} answers. cryptofs 2.12.1 holds back the error of a chunk it couldn't write
  * until the next flush, force or close. So a save that failed (a full disk, a share that went
  * away) looked like it worked to the program. Here {@code flush}, which the kernel sends when a
  * program closes the file, forces the open file, and a failure reaches the program as an error

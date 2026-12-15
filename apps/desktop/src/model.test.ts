@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { advance, bytes, canCancel, counted, dismissal, itemKind, itemState, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, lostChangesWarning, mayRunAgain, takenOverWarning, NEW_PASSWORD_RULE, newPasswordProblem, noticeFor, originalChoice, recoveryPlan, timeoutMinutes, timeoutSeconds, warningsCut, type Progress } from './model';
+import { advance, ago, bytes, canCancel, changedOriginal, claimInUse, claimReview, claimWait, countdown, counted, damagedLeftOut, dismissal, folderClaimReview, heldBy, itemKind, itemState, KEEP_ORIGINAL_DISCLAIMER, kindText, launcherKind, leftAfterClear, leftBehind, lostChangesWarning, mayRunAgain, needsRecovery, nothingToClear, takenOverWarning, NEW_PASSWORD_RULE, newPasswordProblem, noticeFor, originalChoice, recentClaim, recoveryPlan, warningsCut, type ClaimReview, type InspectedClaim, type Progress } from './model';
 
 const WRITING_RULES = /;|—|\b(could|does|do|is|are|can) not\b|\bplain(er|ly)?\b|honest|showy|crowds|reads well/i;
 
@@ -159,13 +159,13 @@ describe('a dialog asked for again', () => {
 });
 
 describe('new passwords', () => {
-  it('checks length after NFC, as the controller does, and then the match', () => {
+  it('asks for a password and a matching confirmation, and leaves its strength to the user', () => {
     expect(newPasswordProblem('', '')).toBe('Enter a password.');
-    expect(newPasswordProblem('short', 'short')).toBe('Use at least 12 characters. This password has 5.');
-    // 12 accented letters typed as a base letter plus a combining accent are 12 characters.
-    const accented = 'e\u0301'.repeat(12);
+    // No minimum length, as in the controller.
+    expect(newPasswordProblem('a', 'a')).toBeUndefined();
+    expect(newPasswordProblem('short', 'short')).toBeUndefined();
+    const accented = 'e\u0301'.repeat(6);
     expect(newPasswordProblem(accented, accented)).toBeUndefined();
-    expect(newPasswordProblem('e\u0301'.repeat(6), 'e\u0301'.repeat(6))).toContain('This password has 6.');
     expect(newPasswordProblem('long enough pass', 'long enough pasz')).toBe('The passwords don’t match. Type them again.');
     expect(newPasswordProblem('  spaces count  ', '  spaces count  ')).toBeUndefined();
     for (const text of [NEW_PASSWORD_RULE, newPasswordProblem('a', 'a') ?? '']) expect(text).not.toMatch(WRITING_RULES);
@@ -174,22 +174,167 @@ describe('new passwords', () => {
 
 describe('the item list', () => {
   it('says what an item that isn’t unlocked here is doing', () => {
-    expect(itemState({ claim: { state: 'free' } })).toEqual({ text: 'Locked', attention: false });
-    expect(itemState({})).toEqual({ text: 'Locked', attention: false });
-    expect(itemState({ claim: { state: 'free' }, pendingOperation: {} })).toEqual({ text: 'Needs recovery', attention: true });
-    expect(itemState({ claim: { state: 'held', purpose: 'session' } }).text).toBe('Unlocked on another device');
-    expect(itemState({ claim: { state: 'held', purpose: 'maintenance' } }).text).toBe('In use by another Lockwell task');
-    expect(itemState({ claim: { state: 'unreadable' } }).attention).toBe(true);
+    expect(itemState({ claim: { state: 'free' } })).toEqual({ text: 'Locked', attention: false, tone: 'locked' });
+    expect(itemState({})).toEqual({ text: 'Locked', attention: false, tone: 'locked' });
+    expect(itemState({ claim: { state: 'free' }, pendingOperation: {} })).toEqual({ text: 'Needs recovery', attention: true, tone: 'attention' });
+    expect(itemState({ claim: { state: 'held', purpose: 'session' } })).toEqual({ text: 'Unlocked on another device', attention: false, tone: 'elsewhere', review: true });
+    expect(itemState({ claim: { state: 'held', purpose: 'maintenance' } })).toEqual({ text: 'In use by another Lockwell task', attention: false, tone: 'elsewhere', review: true });
+    expect(itemState({ claim: { state: 'unreadable' } })).toEqual({ text: 'In use, or left over from an interruption', attention: true, tone: 'attention', review: true });
+  });
+
+  it('tells what this computer left behind from what another device is using', () => {
+    expect(itemState({ claim: { state: 'held', purpose: 'session', thisDevice: true } })).toEqual({ text: 'Left unlocked on this computer', attention: true, tone: 'attention', review: true });
+    expect(itemState({ claim: { state: 'held', purpose: 'maintenance', thisDevice: true } }).text).toBe('Left over on this computer');
+    // Recovery can't finish an operation of another computer, so it isn't sent there.
+    expect(itemState({ claim: { state: 'free' }, pendingOperation: { elsewhere: true } })).toEqual({ text: 'Cut off on another computer', attention: true, tone: 'attention', review: true });
+    expect(itemState({ claim: { state: 'free' }, pendingOperation: {} }).review).toBeUndefined();
   });
 });
 
-describe('the idle timeout', () => {
-  it('is shown in minutes and keeps stored seconds the user didn’t change', () => {
-    expect(timeoutMinutes(300)).toBe(5);
-    expect(timeoutMinutes(90)).toBe(2);
-    expect(timeoutSeconds(2, 2, 90)).toBe(90);
-    expect(timeoutSeconds(10, 2, 90)).toBe(600);
-    expect(timeoutSeconds(0, 5, 300)).toBe(0);
+describe('what holds an item', () => {
+  const NOW = 1_797_000_000;
+  const held = (purpose: string, deviceLabel?: string) => ({ held: { record: { createdAtUnix: NOW - 7200, purpose, deviceLabel } } });
+  const marker = (kind: string) => ({ operationId: 'one', kind, phase: 'committing', elsewhere: true });
+  const words = (page: ClaimReview) => [page.title, ...page.text, ...page.facts.flat(), page.after ?? '', page.warning ?? '', page.leftovers ?? '', page.confirm].join('\n');
+
+  it('says that an item left unlocked here is safe, and why it doesn’t open', () => {
+    const view: InspectedClaim = { claim: held('session', 'DESK'), displayName: 'Finance', thisDevice: true };
+    const page = claimReview(view, 'folder', NOW);
+    expect(page.title).toBe('Left unlocked on this computer');
+    expect(page.text[0]).toContain('Your files are safe. Lockwell stopped before it could lock Finance');
+    expect(page.facts).toHaveLength(1);
+    expect(page.facts[0][1]).toContain('(2 hours ago)');
+    expect(page.warning).toBeUndefined();
+    expect(leftBehind(view)).toBe(true);
+    expect(nothingToClear(view)).toBe(false);
+  });
+
+  it('names the other device and when it was last seen, and warns before its claim is cleared', () => {
+    const view: InspectedClaim = { claim: held('session', 'Laptop'), displayName: 'Finance', lastSeenUnix: NOW - 300 };
+    const page = claimReview(view, 'folder', NOW);
+    expect(page.title).toBe('Unlocked on another device');
+    expect(page.facts[0]).toEqual(['Unlocked on', 'Laptop']);
+    expect(page.facts[1][1]).toContain('(2 hours ago)');
+    expect(page.facts[2][1]).toContain('(5 minutes ago)');
+    expect(page.text.join(' ')).toContain('If Laptop still has Finance open, lock it there.');
+    expect(page.warning).toContain('changes would be lost');
+    // It may really be in use, so nothing leads there by itself.
+    expect(leftBehind(view)).toBe(false);
+    expect(claimReview({ ...view, lastSeenUnix: undefined }, 'folder', NOW).facts[2]).toEqual(['Last seen', 'Not since then']);
+    expect(claimReview({ claim: { unreadable: { reason: 'x' } }, displayName: 'Finance' }, 'folder', NOW).text.join(' ')).toContain('can’t tell which device made it');
+    // A record can hold any number, so a date that doesn't exist must not break the page.
+    expect(claimReview({ claim: { held: { record: { createdAtUnix: 1e17 } } } }, 'file', NOW).facts[1]).toEqual(['Since', 'Unknown']);
+  });
+
+  it('sends an operation cut off elsewhere back to that computer first', () => {
+    const view: InspectedClaim = { claim: { free: {} }, displayName: 'Finance', interruptedOperation: marker('changePassword'), leftovers: ['C:\\Fixtures\\Finance.old'] };
+    const page = claimReview(view, 'folder', NOW);
+    expect(page.title).toBe('Cut off on another computer');
+    expect(page.text.join(' ')).toContain('If that computer still works, finish it there: open Lockwell on it and go to Recovery.');
+    expect(page.after).toContain('Either the old or the new password may open the item');
+    expect(page.leftovers).toContain('Don’t delete these before Finance opens and shows everything.');
+    expect(claimReview({ ...view, leftovers: [] }, 'folder', NOW).leftovers).toBeUndefined();
+    expect(claimReview({ ...view, interruptedOperation: marker('removeProtection') }, 'folder', NOW).after).toContain('check that everything is there');
+    expect(claimReview({ ...view, interruptedOperation: marker('somethingNew') }, 'folder', NOW).text[0]).toContain('An operation on Finance didn’t finish.');
+    // The claim is free, but the item still doesn't open.
+    expect(nothingToClear(view)).toBe(false);
+    expect(nothingToClear({ claim: { free: {} } })).toBe(true);
+    expect(nothingToClear({ claim: { free: {} }, damagedMarker: 'x' })).toBe(false);
+  });
+
+  it('doesn’t list an encrypted copy that the clear puts back', () => {
+    const left = 'C:\\Fixtures\\Finance.lockwell-restoring-1a';
+    expect(leftAfterClear([left, 'C:\\Fixtures\\.lockwell-data\\.deleting-1a'])).toEqual([left]);
+    expect(leftAfterClear(['/home/sam/.lockwell-data/.deleting-1a', '/home/sam/.deleting-x/Finance'])).toEqual(['/home/sam/.deleting-x/Finance']);
+    expect(leftAfterClear()).toEqual([]);
+  });
+
+  it('says which lock holds a folder', () => {
+    expect(folderClaimReview({ claim: held('conversion', 'Laptop'), folder: 'C:\\Fixtures' }, NOW).facts[0]).toEqual(['Started on', 'Laptop']);
+    const moved: InspectedClaim = { claim: held('conversion'), movedProtect: { operationId: 'one', recordedFolder: 'C:\\Old' } };
+    expect(folderClaimReview(moved, NOW).text[0]).toContain('C:\\Old');
+    expect(leftBehind(moved)).toBe(true);
+  });
+
+  it('follows the writing rules on every page', () => {
+    const base: InspectedClaim = { claim: held('session', 'Laptop'), displayName: 'Finance', leftovers: ['x'] };
+    const views: InspectedClaim[] = [
+      base, { ...base, thisDevice: true }, { ...base, claim: held('maintenance'), thisDevice: true }, { ...base, claim: { incomplete: {} } }, { ...base, damagedMarker: 'x' },
+      ...['protect', 'changePassword', 'removeProtection', 'move'].map(kind => ({ ...base, interruptedOperation: marker(kind) })),
+    ];
+    for (const view of views) expect(words(claimReview(view, 'folder', NOW))).not.toMatch(WRITING_RULES);
+    for (const view of [base, { claim: { incomplete: {} } }, { ...base, movedProtect: { operationId: 'one', recordedFolder: 'C:\\Old' } }]) expect(words(folderClaimReview(view, NOW))).not.toMatch(WRITING_RULES);
+  });
+
+  it('names what holds the item in an error, and what to do about it', () => {
+    const view: InspectedClaim = { claim: held('session', 'Laptop'), displayName: 'Finance' };
+    expect(heldBy(view, 'folder').message).toBe('Finance is unlocked on Laptop.');
+    expect(heldBy(view, 'folder').userAction).toContain('Lock it there, then try again.');
+    expect(heldBy({ ...view, thisDevice: true }, 'folder').message).toBe('Finance was left unlocked on this computer.');
+    expect(heldBy({ claim: { incomplete: {} } }, 'file').message).toBe('This file is in use on another device.');
+    expect(heldBy({ claim: held('conversion', 'Laptop') }, 'folder', true).message).toBe('Laptop is locking another item in this folder.');
+    const views = [view, { ...view, thisDevice: true }, { ...view, damagedMarker: 'x' }, { ...view, interruptedOperation: marker('protect') }, { claim: held('maintenance') }];
+    for (const entry of views) for (const folder of [false, true]) expect(Object.values(heldBy(entry, 'folder', folder)).join(' ')).not.toMatch(WRITING_RULES);
+  });
+
+  it('counts time the way people do', () => {
+    expect(ago(NOW - 59, NOW)).toBe('just now');
+    expect(ago(NOW - 60, NOW)).toBe('1 minute ago');
+    expect(ago(NOW - 3 * 86_400, NOW)).toBe('3 days ago');
+    expect(ago(NOW + 60, NOW)).toBeUndefined();
+    expect(countdown(125)).toBe('2:05');
+    expect(countdown(0)).toBe('0:00');
+  });
+});
+
+describe('a claim that was written too recently', () => {
+  it('is read from the controller’s 2 messages, and only from an item that’s in use', () => {
+    const item = 'the claim on Finance was written 12 seconds ago, so a device may be using the item right now. Lock it on that device.';
+    const folder = 'the protect claim in C:\\Fixtures was written 1 seconds ago, so a protect may be starting or running there.';
+    expect(recentClaim({ code: 'ITEM_BUSY', message: item })).toBe(12);
+    expect(recentClaim({ code: 'ITEM_BUSY', message: folder })).toBe(1);
+    expect(recentClaim({ code: 'RECOVERY_REQUIRED', message: item })).toBeUndefined();
+    expect(recentClaim({ code: 'ITEM_BUSY', message: 'the claim changed since it was shown' })).toBeUndefined();
+  });
+
+  it('is tried again once it’s 3 minutes old', () => {
+    expect(claimWait(12)).toBe(170);
+    expect(claimWait(179)).toBe(3);
+    expect(claimWait(500)).toBe(2);
+  });
+
+  it('tells a device that’s writing it from a clock that’s ahead', () => {
+    // Nothing was written while the page waited, so the claim is at least as old as the wait.
+    expect(claimInUse(172, 170)).toBe(false);
+    // A device with the item unlocked writes about every 30 seconds.
+    expect(claimInUse(20, 170)).toBe(true);
+    expect(claimInUse(3, 12)).toBe(true);
+    // A clock 2 minutes ahead: the age started from 0, and reaches only 50 seconds.
+    expect(claimInUse(50, 170)).toBe(false);
+  });
+});
+
+describe('errors that only recovery sorts out', () => {
+  it('are the 3 that may leave the files somewhere else', () => {
+    for (const code of ['RECOVERY_REQUIRED', 'PLAINTEXT_CLEANUP_INCOMPLETE', 'WRITE_OUTCOME_UNKNOWN']) expect(needsRecovery(code)).toBe(true);
+    for (const code of ['ITEM_BUSY', 'OPEN_HANDLES', 'VERIFICATION_FAILED', 'INTERNAL', '']) expect(needsRecovery(code)).toBe(false);
+  });
+});
+
+describe('files that changed or were left out', () => {
+  it('never makes deleting what was kept the next step', () => {
+    for (const kind of ['folder', 'file'] as const) {
+      const text = Object.values(changedOriginal(kind)).join(' ');
+      expect(text).toContain('may hold the only copy of those changes');
+      expect(text).toContain(`the ${kind} Lockwell kept`);
+      expect(text).not.toMatch(/delete|isn’t protected while/i);
+      expect(text).not.toMatch(WRITING_RULES);
+    }
+  });
+
+  it('counts what was left out', () => {
+    expect(damagedLeftOut(1)).toBe('1 damaged file or folder was left out.');
+    expect(damagedLeftOut(12)).toBe('12 damaged files and folders were left out.');
   });
 });
 

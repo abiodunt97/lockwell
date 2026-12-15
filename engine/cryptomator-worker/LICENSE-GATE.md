@@ -2,13 +2,9 @@
 
 **Status: DECIDED. Lockwell is open source under AGPL-3.0-or-later (2026-12-04, ADR-002).**
 
-Releases of the worker jar still need the checklist in `docs/licensing-gate.md`: an SBOM,
-complete notices and the complete corresponding source for every release.
-
-This directory builds a development version of the Lockwell engine worker. Don't
-distribute `lockwell-worker.jar`, or any installer, package, container or
-archive that contains it, to anyone outside the development team until the licensing
-decision in plan section 3.2 (ADR-002) is approved in writing.
+**Distribution: open since 2026-12-13**, when the checklist in `docs/licensing-gate.md` was
+done. The worker jar may be shared inside a Lockwell release, which carries the licence,
+the notices, an SBOM and the complete source (`docs/releasing.md`).
 
 ## Why
 
@@ -16,8 +12,8 @@ The worker bundles these libraries into one shaded jar and runs them in one JVM:
 
 | Library | Version | License (as declared in its POM) |
 | --- | --- | --- |
-| org.cryptomator:cryptofs | 2.8.0 | GNU AGPL v3.0 |
-| org.cryptomator:cryptolib | 2.2.0 | GNU AGPL v3.0 |
+| org.cryptomator:cryptofs | 2.12.1 | GNU AGPL v3.0 |
+| org.cryptomator:cryptolib | 2.4.0 | GNU AGPL v3.0 |
 | org.cryptomator:integrations-api | 1.10.1 | GNU AGPL v3.0 |
 | org.cryptomator:fuse-nio-adapter | 7.1.0 | GNU AGPL v3.0 |
 | org.cryptomator:jfuse (and its platform modules) | 0.8.1 | LGPL-3.0-or-later |
@@ -36,13 +32,12 @@ separate process from the Rust controller isn't an automatic exemption from thes
   (see `THIRD-PARTY-NOTICES.md`).
 - Or, instead of all of this, a commercial license or an approved alternative engine.
 
-## Until then
+## Still true for every release
 
-- Internal development and automated tests only.
-- Release and packaging pipelines must refuse to publish while this file says
-  `DISTRIBUTION BLOCKED`.
+- Each release keeps the checklist in `docs/licensing-gate.md` true: pinned versions, an
+  SBOM, the notices, the source at the release tag.
 - No upstream branding in Lockwell code, names or UI. The Java package is
   `dev.lockwell.worker`.
+- A paid, store or commercial release needs a legal review first.
 
 Decision recorded in ADR-002 on 2026-12-04 by the product owner: option A, AGPL-3.0-or-later.
-Packaging pipelines may publish once the checklist in `docs/licensing-gate.md` is done.

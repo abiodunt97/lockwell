@@ -914,7 +914,7 @@ final class CountingFileSystem extends FileSystem {
                 delegate.checkAccess(inner, modes);
                 return;
             }
-            // The rule of cryptofs 2.8.0 CryptoFileSystemImpl.checkAccess, on the item itself.
+            // The rule of cryptofs 2.12.1 CryptoFileSystemImpl.checkAccess, on the item itself.
             FileStore store = delegate.getFileStore(inner);
             if (store.supportsFileAttributeView(PosixFileAttributeView.class)) {
                 Set<PosixFilePermission> permissions =

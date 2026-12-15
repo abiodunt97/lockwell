@@ -12,6 +12,12 @@ JDK selection, first match wins:
 The chosen JDK must be version 25 or later. JAVA_HOME and PATH are changed only while
 Maven runs and are restored afterwards.
 
+Every Maven artifact the build resolves must match its SHA-256 in
+engine\cryptomator-worker\.mvn\checksums\checksums.sha256, or the build fails. The options
+for that are in .mvn\maven.config next to it, which every mvn in that folder reads (Maven
+3.9.2 or later). After a version change, scripts/build-worker.sh --update-pins records the
+new ones (Git Bash runs it on Windows).
+
 Usage:
     .\scripts\build-worker.ps1
     .\scripts\build-worker.ps1 -SkipTests
@@ -70,6 +76,13 @@ function Get-VersionKey([string]$name) {
 if (-not (Test-Path -LiteralPath (Join-Path $WorkerDir 'pom.xml') -PathType Leaf)) {
     Stop-Build "no pom.xml in $WorkerDir"
 }
+# Without either file Maven would check nothing, or nothing could pass.
+$mvnDir = Join-Path $WorkerDir '.mvn'
+foreach ($needed in (Join-Path $mvnDir 'maven.config'), (Join-Path (Join-Path $mvnDir 'checksums') 'checksums.sha256')) {
+    if (-not (Test-Path -LiteralPath $needed -PathType Leaf)) {
+        Stop-Build "no $needed, so the Maven artifacts can't be checked against their pinned hashes"
+    }
+}
 
 # JDK
 $jdk = $null
@@ -102,7 +115,8 @@ if (-not $mvn) {
     Stop-Build "Maven (mvn) isn't on PATH"
 }
 
-$mvnArgs = @('-B', '-ntp')
+# Classes of its own, never the ones an editor compiled into target\classes (see pom.xml).
+$mvnArgs = @('-B', '-ntp', '-Dworker.classes=script-classes')
 if ($Offline) { $mvnArgs += '-o' }
 if ($SkipTests) {
     $mvnArgs += @('package', '-DskipTests')

@@ -79,6 +79,10 @@ pub struct JournalRecord {
     /// Remove protection: whether the user asked to delete the package afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_package: Option<bool>,
+    /// Remove protection: the user asked to leave out what's damaged inside the package. The
+    /// package is always kept then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_damaged: Option<bool>,
     /// Remove protection of a file whose vault holds other files next to it (editor sidecars,
     /// backups): the new folder in the parent they're restored into
     /// (`<target>.lockwell-extra-files`).
@@ -132,6 +136,7 @@ impl JournalRecord {
             delete_original: None,
             original_kept: None,
             delete_package: None,
+            skip_damaged: None,
             extra_files_name: None,
             claim_token: None,
             new_reminder: None,

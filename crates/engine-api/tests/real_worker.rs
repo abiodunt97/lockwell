@@ -602,6 +602,85 @@ fn spawn_hello_initialize_and_authenticate() {
     Box::new(engine).shutdown().unwrap();
 }
 
+/// The engine's spare copy of the key file (protocol section 4.3).
+const SPARE_KEY_FILE: &str = "masterkey.cryptomator.lockwell-spare";
+
+/// Audit 2026-12-15, finding 8: losing or damaging the key file alone never locks an item.
+#[test]
+fn a_lost_or_damaged_key_file_comes_back_from_its_spare() {
+    let Some(r) = real("a_lost_or_damaged_key_file_comes_back_from_its_spare") else { return };
+    let mut engine = r.spawn();
+    let vault = r.path("vault");
+    let password = pw("correct horse battery staple");
+    engine.initialize(&vault, &password).unwrap();
+    let live = vault.join(MASTERKEY_FILE);
+    let good = fs::read(&live).unwrap();
+    for damage in ["missing", "empty", "cut off"] {
+        match damage {
+            "missing" => fs::remove_file(&live).unwrap(),
+            "empty" => fs::write(&live, b"").unwrap(),
+            _ => fs::write(&live, &good[..good.len() / 2]).unwrap(),
+        }
+        // A wrong password changes nothing.
+        assert_eq!(
+            engine.authenticate(&vault, &pw("not the password")).unwrap_err().code,
+            ErrorCode::AuthFailedOrKeyMetadataInvalid,
+            "{damage}"
+        );
+        assert_ne!(fs::read(&live).ok().as_ref(), Some(&good), "{damage}");
+        let h = engine.authenticate(&vault, &password).unwrap();
+        assert!(h.key_file_restored(), "{damage}");
+        engine.close(h).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), good, "{damage}");
+        let h = engine.authenticate(&vault, &password).unwrap();
+        assert!(!h.key_file_restored(), "{damage}: told once");
+        engine.close(h).unwrap();
+    }
+    Box::new(engine).shutdown().unwrap();
+}
+
+/// Audit 2026-12-15, finding 7: a damaged file is named, and the rest can still be read.
+#[test]
+fn damage_is_named_and_the_rest_is_exported() {
+    let Some(r) = real("damage_is_named_and_the_rest_is_exported") else { return };
+    let source = r.path("Papers");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("good.txt"), pattern(5_000, 1)).unwrap();
+    fs::write(source.join("bad.bin"), pattern(70_000, 2)).unwrap();
+    let mut engine = r.spawn();
+    let vault = r.path("vault");
+    let password = pw("correct horse battery staple");
+    engine.initialize(&vault, &password).unwrap();
+    let h = engine.authenticate(&vault, &password).unwrap();
+    import(&mut engine, &h, &source).0.unwrap();
+    engine.close(h).unwrap();
+    // The larger encrypted file is the 70,000 byte one. Flip 1 bit in the middle of it.
+    let (file, mut bytes) = snapshot(&vault.join("d")).into_iter().max_by_key(|(_, bytes)| bytes.len()).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(vault.join("d").join(file), bytes).unwrap();
+
+    let h = engine.authenticate(&vault, &password).unwrap();
+    let cancel = CancelToken::new();
+    let error = engine.list_tree(&h, true, &mut |_| {}, &mut NoProgress, &cancel).unwrap_err();
+    assert_eq!(error.code, ErrorCode::VerificationFailed, "{error}");
+    assert_eq!(error.entry().unwrap().as_str(), "bad.bin");
+
+    let (mut entries, mut damaged) = (Vec::new(), Vec::new());
+    let summary = engine
+        .list_readable(&h, &mut |e| entries.push(e), &mut |path| damaged.push(path), &mut NoProgress, &cancel)
+        .unwrap();
+    assert_eq!((summary.files, summary.bytes, damaged.as_slice()), (1, 5_000, &["bad.bin".to_string()][..]));
+    assert_eq!(entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["good.txt"]);
+
+    let dest = r.path("restored");
+    let mut left_out = Vec::new();
+    engine.export_readable(&h, &dest, &mut |_| {}, &mut |path| left_out.push(path), &mut NoProgress, &cancel).unwrap();
+    assert_eq!((left_out, names_in(&dest)), (damaged, vec!["good.txt".to_string()]));
+    engine.close(h).unwrap();
+    Box::new(engine).shutdown().unwrap();
+}
+
 #[test]
 fn import_list_export_round_trip() {
     let Some(r) = real("import_list_export_round_trip") else { return };
@@ -793,7 +872,9 @@ fn rewrap_stage_commit_finish() {
     // Finish: old password rejected, new accepted, leftovers gone.
     assert!(engine.rewrap_finish(&vault, op, &new, &old).unwrap());
     assert!(!backup.exists() && !staged.exists());
-    assert!(names_in(&vault).iter().all(|n| !n.contains(".lockwell-")), "no rewrap files are left");
+    let left: Vec<String> = names_in(&vault).into_iter().filter(|n| n.contains(".lockwell-")).collect();
+    assert_eq!(left, [SPARE_KEY_FILE], "no rewrap files are left, only the spare key file");
+    assert_eq!(fs::read(vault.join(SPARE_KEY_FILE)).unwrap(), fs::read(vault.join(MASTERKEY_FILE)).unwrap());
     assert_eq!(engine.authenticate(&vault, &old).unwrap_err().code, ErrorCode::AuthFailedOrKeyMetadataInvalid);
     assert_eq!(snapshot(&vault.join("d")), d_before, "no encrypted file changed");
     assert_eq!(fs::read(vault.join(VAULT_CONFIG_FILE)).unwrap(), config_before);

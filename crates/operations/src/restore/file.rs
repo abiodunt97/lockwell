@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use lockwell_coordinator::{self as coordination, TxnMarker};
 use lockwell_core::layout::{extra_files_name, restoring_name};
 use lockwell_core::{
-    CancelToken, EngineVaultId, ErrorCode, ItemState, LwError, LwResult, OperationKind, ProgressSink, Secret,
+    CancelToken, EngineVaultId, ErrorCode, InnerPath, ItemState, LwError, LwResult, OperationKind, ProgressSink, Secret,
 };
 use lockwell_descriptor::ResolvedPackage;
 use lockwell_engine_api::{FILE_CONTENT_DIR, METADATA_DIR, TreeEntry, TreeEntryKind, VaultEngine, VaultHandle};
@@ -174,7 +174,7 @@ pub(super) fn read_file_vault(
     cancel: &CancelToken,
 ) -> LwResult<(FileItem, Vec<TreeEntry>)> {
     let handle = authenticate(engine, dir, password, id)?;
-    let mut read = list_file_vault(engine, &handle, progress, cancel);
+    let mut read = list_file_vault(engine, &handle, false, progress, cancel).map(|(item, entries, _)| (item, entries));
     if whole && read.is_ok() {
         read = super::require_whole_package(engine, &handle, cancel).and(read);
     }
@@ -184,16 +184,44 @@ pub(super) fn read_file_vault(
     Ok(read)
 }
 
+/// The metadata and the listing ([`super::list_source`]). With `skip`, other files next to the
+/// protected file may be damaged, and their paths come last. The file itself never: there'd be
+/// nothing to restore.
 fn list_file_vault(
     engine: &mut dyn VaultEngine,
     handle: &VaultHandle,
+    skip: bool,
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
-) -> LwResult<(FileItem, Vec<TreeEntry>)> {
+) -> LwResult<(FileItem, Vec<TreeEntry>, Vec<String>)> {
     let item = read_file_item(engine, handle)?;
-    let mut entries = Vec::new();
-    engine.list_tree(handle, true, &mut |entry| entries.push(entry), progress, cancel)?;
-    Ok((item, entries))
+    let (entries, damaged) = super::list_source(engine, handle, skip, progress, cancel)?;
+    let primary = item.content_path();
+    if damaged.iter().any(|path| *path == primary || *path == FILE_CONTENT_DIR) {
+        return Err(LwError::new(
+            ErrorCode::VerificationFailed,
+            "the protected file itself can't be decrypted any more. Only a backup of the item can bring it back",
+        )
+        .with_entry(InnerPath::new(&item.primary_name)));
+    }
+    Ok((item, entries, damaged))
+}
+
+fn list_file_vault_again(
+    engine: &mut dyn VaultEngine,
+    dir: &Path,
+    password: &Secret,
+    id: EngineVaultId,
+    skip: bool,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<(FileItem, Vec<TreeEntry>, Vec<String>)> {
+    let handle = authenticate(engine, dir, password, id)?;
+    let read = list_file_vault(engine, &handle, skip, progress, cancel);
+    let closed = engine.close(handle);
+    let read = read?;
+    closed?;
+    Ok(read)
 }
 
 /// The verified map of what a file restore put on disk: the file at `file` (key `content`)
@@ -290,17 +318,20 @@ pub(super) fn remove_file_protection(
     }
     let mut record = maintenance::record_for(item, OperationKind::RemoveProtection)?;
     record.delete_package = Some(request.delete_package);
+    record.skip_damaged = request.skip_damaged.then_some(true);
     let record = maintenance::begin(ctx, item, record)?;
     let op = record.operation_id;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     let mut restored = None;
     let mut extra_files = None;
+    let skip = request.skip_damaged;
+    let mut left_out = Vec::new();
     let result = (|| {
         let mut engine = ctx.engines.spawn()?;
         let id = item.descriptor.engine_vault_id;
         let dir = &item.layout.vault_dir;
         let handle = authenticate(engine.as_mut(), dir, &request.password, id)?;
-        let (file, listed) = list_file_vault(engine.as_mut(), &handle, progress, cancel)?;
+        let (file, listed, damaged) = list_file_vault(engine.as_mut(), &handle, skip, progress, cancel)?;
         if request.delete_package {
             super::require_whole_package(engine.as_mut(), &handle, cancel)?;
         }
@@ -350,9 +381,10 @@ pub(super) fn remove_file_protection(
             .map(|(key, value)| (key.clone(), *value))
             .collect();
         compare(&files, &exported)?;
-        let (fresh_item, fresh) =
-            read_file_vault(engine.as_mut(), dir, &request.password, id, false, progress, cancel)?;
+        let (fresh_item, fresh, still) =
+            list_file_vault_again(engine.as_mut(), dir, &request.password, id, skip, progress, cancel)?;
         engine.shutdown()?;
+        super::same_damage(&damaged, &still)?;
         if fresh_item != file {
             return Err(LwError::new(ErrorCode::VerificationFailed, "the protected file's metadata changed"));
         }
@@ -371,6 +403,8 @@ pub(super) fn remove_file_protection(
         tx.phase("published")?;
         restored = Some(paths.destination.clone());
         extra_files = paths.extras.clone();
+        let content = format!("{FILE_CONTENT_DIR}/");
+        left_out = damaged.iter().map(|path| path.strip_prefix(&content).unwrap_or(path).to_string()).collect();
         let commit = CancelToken::new();
         verify_restored(ctx, &paths, tx.record(), progress, &commit)?;
         clean_stage(&paths, tx.record())?;
@@ -401,7 +435,7 @@ pub(super) fn remove_file_protection(
         Err(error) => return Err(maintenance::failure(&mut tx, error)),
     };
     let restored = restored.ok_or_else(|| LwError::internal("a finished restore without its file"))?;
-    Ok(RemoveProtectionOutcome { operation_id: op, restored, package, extra_files })
+    Ok(RemoveProtectionOutcome { operation_id: op, restored, package, extra_files, damaged: left_out })
 }
 
 /// Recovery of a file restore that stopped before it journaled its names (it reads the
@@ -419,6 +453,11 @@ pub(super) fn recover_unnamed(
     }
     let op = record.operation_id;
     let item = maintenance::resolve_record(&record)?;
+    if maintenance::cleared_elsewhere(&item, &record)? {
+        ctx.journal.complete(op)?;
+        let message = maintenance::CLEARED_ELSEWHERE.to_string();
+        return Ok(RecoveryOutcome { operation_id: op, state: ItemState::Locked, message });
+    }
     let held = maintenance::check_claim(&item, &record)?;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     if held {

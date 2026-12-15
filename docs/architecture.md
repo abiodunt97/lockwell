@@ -52,12 +52,12 @@ Every Rust crate depends on `core`. Nothing in `core` does I/O.
 | `crates/engine-api` | Rust client for the worker protocol: starting the JVM with hardening flags, framing, request IDs, events, cancellation, error mapping | Done |
 | `crates/operations` | Durable workflows: protect, remove protection and change password, for folders and single files. Local journal, recovery after interruptions, a crash matrix that stops each workflow at every fault point | Done. Managed move, export and import are planned |
 | `crates/platform-api` | App folders, private mount locations, sync-folder detection, safely opening a single unlocked file in its app, file associations and file manager entries, the administrator check, logoff and shutdown events | Done. Noticing a screen lock or a user switch is planned |
-| `crates/controller` | Per-user single-instance service: IPC server, session supervisor (each item checked on its own task, a check at once after a wake from sleep, told from a clock change by 2 clocks of which only 1 stops in sleep), catalogue, inactivity locks, locks before it stops at logout and shutdown (1 round of locks at a time, stopped within about 15 seconds). A panic while 1 item locks or unlocks leaves a notice that says what to do, keeps an item that may still be mounted listed, and leaves the other items alone | Done |
+| `crates/controller` | Per-user single-instance service: IPC server, session supervisor (each item checked on its own task, a check at once after a wake from sleep, told from a clock change by 2 clocks of which only 1 stops in sleep), catalogue, the lock after sleep (there's no lock for inactivity), locks before it stops at logout and shutdown (1 round of locks at a time, stopped within about 15 seconds). Tells the right-click entries which items are unlocked, so a locked item offers Unlock and an unlocked one Lock (`lockwell_platform::menus`). A panic while 1 item locks or unlocks leaves a notice that says what to do, keeps an item that may still be mounted listed, and leaves the other items alone | Done |
 | `apps/launcher` | The `lockwell` binary: command line and open-file activation that forwards requests to the controller | Done |
 | `engine/cryptomator-worker` | Java worker that wraps the upstream Cryptomator CryptoFS library and mount integrations. Speaks [engine-worker-protocol.md](engine-worker-protocol.md) | Done. Shipped under Lockwell's AGPL-3.0-or-later once the release checklist is done |
 | `apps/desktop` | Tauri 2 app: a dialog for each action with its progress, the main window (items, recovery, settings), macFUSE setup on a Mac, opt-in Touch ID unlock on a Mac (section 8) | Engineering build |
 | `native/*` | macOS Finder Sync extension (`native/macos-finder`) and Touch ID helper (`native/macos-touchid`). The Windows Explorer verbs and the Linux Nautilus scripts, Dolphin service menus and Nemo actions are written by `crates/platform-api` | Engineering build. A Windows 11 modern-menu command is planned |
-| `packaging/*` | Notes for each OS, the Linux desktop entry and MIME type. The macOS app bundle is made by `scripts/bundle-macos.sh` (ad-hoc signed) | Installers and release signing are planned |
+| `packaging/*` | Notes for each OS, the Linux desktop entry and MIME type, and the installers' own steps (`packaging/windows/installer-hooks.nsh`, `packaging/linux/setup.sh`). The macOS app bundle is made by `scripts/bundle-macos.sh` (ad-hoc signed). `scripts/build-installer.ps1` and `scripts/build-installer.sh` build the installers, and `.github/workflows/release.yml` builds them all from a version tag ([releasing.md](releasing.md)) | macOS signing and notarisation are ready but haven't run yet. Windows signing is planned (SignPath) |
 | `tests/*` | Fixture generator, the Windows end-to-end CLI suite (`tests/e2e`), a disposable Samba share (`tests/smb`), fault-injection notes. Unit and crash-matrix tests live next to the code | Partly in place. Interoperability across 3 OSes and a full SMB suite are planned ([tests/README.md](../tests/README.md)) |
 
 ## 3. Process model
@@ -111,9 +111,13 @@ sequenceDiagram
   `needsAttentionMessage` that says why and what to do. An `inspectConversionClaim` reply
   carries `movedProtect` when an unfinished protect in this computer's journal ran in a
   folder that was renamed or moved here, because clearing the claim points that protect at
-  this folder. The types are in `crates/controller/src/protocol.rs`.
+  this folder. An `inspectClaim` reply carries `interruptedOperation` for an operation this
+  computer's journal doesn't know, and `clearStaleClaim` clears its marker only when the request
+  names it. A `protected` reply says in `original.retained.changed` when a kept original may hold
+  the only copy of the newest changes. A client and a controller of different protocol versions
+  refuse each other before anything runs. The types are in `crates/controller/src/protocol.rs`.
 - Commands: protect a folder or a file (each with a preflight), inspect, open (unlock),
-  lock, keep unlocked, lock all, list sessions and lock notices, dismiss a notice, change
+  lock, lock all, list sessions and lock notices, dismiss a notice, change
   password, remove protection, password reminders, list known items and interrupted
   operations, recover, the 2-step guided clear of a stale claim and of a protect claim,
   settings, cancel and shutdown. Long operations first send an `operationStarted` event with
@@ -127,7 +131,7 @@ sequenceDiagram
 
 ### 3.3 Engine worker
 
-- A Java process started as `java <hardening flags> -jar lockwell-worker.jar`
+- A Java process started as `java <hardening flags> [-XX:AOTCache=lockwell-worker.aot] -jar lockwell-worker.jar`
   with no other arguments. 1 worker per operation or per unlocked item.
 - Requests on stdin, responses and events on stdout, diagnostics on stderr. 1 JSON object
   per line, at most 1 MiB (`WORKER_MAX_LINE_BYTES`).
@@ -275,7 +279,7 @@ still keep transient copies. Lockwell doesn't claim perfect memory erasure.
 framework. It's a client of the controller like the CLI, and the file manager entries open
 its dialogs. Each dialog is a small window for 1 item and 1 action. Asking for the same one
 again brings it forward, and only a page that can go out of date ("already locked", a lock
-notice, the countdown before an automatic lock, an error) runs again. A page that reports
+notice, an error) runs again. A page that reports
 what an action did never does, because it may hold the only copy of a warning.
 
 | Window | Content |
@@ -283,9 +287,9 @@ what an action did never does, because it may hold the only copy of a warning.
 | Lock a folder or a file | Name and location, size and the space it needs, preflight warnings, new password with the 12-character rule and confirmation, optional reminder, keep or delete the original, a confirmation that other programs are closed. Mistakes, and anything the controller refuses before it starts, show in the form, which keeps the user's choices |
 | Progress | Counting files, Encrypting, Checking the encrypted copy, Finishing, Cleaning up, with files and bytes. Cancel until the encrypted copy is committed |
 | Unlock | Name, location, password with show and hide, the reminder on request, how to open an item in a sync folder, Touch ID on a Mac where the user turned it on. The cost of wrong passwords is said after one |
-| Lock now, the warning before an automatic lock, the notice of a lock nobody asked for | Says when an item stays unlocked and why, when changes didn't reach storage, and when another device had taken the item over |
+| Lock now, the notice of a lock nobody asked for | Says when an item stays unlocked and why, when changes didn't reach storage, and when another device had taken the item over |
 | Change password, remove protection, password reminder | The current password, the new one with the same rules, the restored name, keep or delete the encrypted copy |
-| Main window | Protected items with what each one is doing (locked, unlocked, open on another device, needs recovery) and its actions. Recovery, with what each choice does. Settings: minutes before unused items lock, lock after sleep, sync folders, keep the original, Touch ID on a Mac, and what Lockwell uses (engine, Java, drive support, log folder) |
+| Main window | Protected items with what each one is doing (locked, unlocked, open on another device, needs recovery) and its actions. Recovery, with what each choice does. Settings: lock after sleep, sync folders, keep the original, Touch ID on a Mac, and what Lockwell uses (engine, Java, drive support, log folder) |
 | macFUSE setup (Mac) | Offers to install macFUSE, checks its notarisation and pinned SHA-256, then shows how to turn it on |
 
 The app follows the system's light or dark mode, keeps keyboard focus where the user was,
@@ -304,4 +308,4 @@ events carry counts only, never names from inside a vault.
 - [error-codes.md](error-codes.md): every error code with user action and retry policy
 - [limitations.md](limitations.md): what Lockwell can't do
 - [adr/](adr/README.md): decisions, accepted and waiting for approval
-- [audit-2026-12-09.md](audit-2026-12-09.md): the latest audit and what was fixed
+- [audit-2026-12-15.md](audit-2026-12-15.md): the latest audit and what was fixed

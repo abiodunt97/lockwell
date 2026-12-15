@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
@@ -336,7 +337,9 @@ final class MountOps {
      * that may have lost a change, the FUSE loop didn't stop in time, or the sync failed) sticks
      * to the session: every later unmount answers {@code uncertain} too, never {@code clean},
      * also the unmount of a later mount of the same handle. On any other answer the mount stays
-     * in place.
+     * in place. The uncertainty also sticks after an unexpected exception from the provider, which
+     * leaves the mount in place: how far it got can't be told, and its next unmount may find
+     * nothing left to do and look clean.
      *
      * <p>A mount that failed the privacy check ({@link Session#forceUnmount}) is removed by force
      * instead, without waiting.
@@ -368,6 +371,15 @@ final class MountOps {
                 mount.unmount();
                 break;
             } catch (UnmountFailedException e) {
+                if (loopTimedOut(e)) {
+                    // As LockwellFuseMount does it: jfuse 0.8.1 has let go of the mount by now, so
+                    // trying again would do nothing and look clean. A request may still have been
+                    // running.
+                    LOG.warn("The FUSE loop didn't stop in time after the unmount");
+                    session.writeStateUnknown = true;
+                    uncertainBefore = true;
+                    break;
+                }
                 UnmountStatus status = classifyFailure(e, session);
                 long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
                 if (status != UnmountStatus.OPEN_HANDLES || left <= 0) {
@@ -381,6 +393,7 @@ final class MountOps {
                 }
             } catch (RuntimeException | LinkageError e) {
                 LOG.warn("Unmount failed unexpectedly ({})", e.getClass().getSimpleName());
+                session.writeStateUnknown = true;
                 return UnmountStatus.UNCERTAIN;
             }
         }
@@ -438,6 +451,7 @@ final class MountOps {
             mount.unmountForced();
         } catch (UnmountFailedException | RuntimeException | LinkageError e) {
             LOG.warn("Forced unmount failed ({})", e.getClass().getSimpleName());
+            session.writeStateUnknown |= loopTimedOut(e);
             return UnmountStatus.UNCERTAIN;
         }
         UnmountStatus status = session.writeStateUnknown ? UnmountStatus.UNCERTAIN : UnmountStatus.CLEAN;
@@ -455,6 +469,15 @@ final class MountOps {
         session.mountReadOnly = false;
         session.forceUnmount = false;
         return status;
+    }
+
+    /**
+     * True when an unmount failed because the FUSE loop didn't stop in time. fuse-nio-adapter
+     * 7.1.0's WinFsp mount stops the loop in {@code unmount} itself, and jfuse 0.8.1 releases
+     * everything even when that takes too long.
+     */
+    private static boolean loopTimedOut(Throwable e) {
+        return Errors.hasCause(e, TimeoutException.class);
     }
 
     /** True once nothing is open through the mount, false if something still is at {@code deadline}. */

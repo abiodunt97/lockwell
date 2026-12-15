@@ -33,8 +33,8 @@ pub mod validate;
 pub use claim::{
     CLAIM_MAX_BYTES, CLAIM_SCHEMA_VERSION, CLAIM_TOMBSTONE_PREFIX, CLOCK_PROBE_PREFIX, ClaimIds, ClaimInfo,
     ClaimPurpose, ClaimStatus, HEARTBEAT_FILE, Heartbeat, HeldClaim, ReleaseFailed, acquire, claim_ages_on_share,
-    clear_stale, heartbeat_age_on_share, inspect, read_heartbeat, release, remove_heartbeat, touch_heartbeat,
-    try_release, verify_held,
+    clear_stale, heartbeat_age_on_share, inspect, marker_age_on_share, read_heartbeat, release, remove_heartbeat,
+    touch_heartbeat, try_release, verify_held,
 };
 pub use fsio::ensure_coordination_dir;
 pub use txn::{

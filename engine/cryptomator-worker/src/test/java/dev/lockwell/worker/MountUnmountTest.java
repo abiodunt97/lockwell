@@ -19,6 +19,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -107,7 +108,7 @@ class MountUnmountTest {
     }
 
     private Session session(Mount mount, OpenHandles handles) {
-        Session session = new Session("0123456789abcdef0123456789abcdef", null, tmp, "b5d77645-c6e4-4b1a-9b75-292837438940");
+        Session session = new Session("0123456789abcdef0123456789abcdef", null, tmp, "b5d77645-c6e4-4b1a-9b75-292837438940", null, null);
         session.mount = mount;
         session.mountPoint = tmp;
         session.provider = "WinFsp";
@@ -285,6 +286,92 @@ class MountUnmountTest {
         assertEquals(1, mount.closeCalls);
         Map<String, Object> result = MountOps.unmountResult(session, MountOps.unmount(session, 0));
         assertEquals(Map.of("status", "uncertain", "mounted", false, "failedWrites", 0L), result);
+    }
+
+    /**
+     * A WinFsp mount whose FUSE loop doesn't stop in time. fuse-nio-adapter stops the loop in
+     * {@code unmount} itself, and jfuse 0.8.1 lets go of everything even when that times out, so
+     * the next {@code unmount} finds nothing to do and succeeds.
+     */
+    private static final class SlowLoopMount implements Mount {
+        private boolean timedOut;
+        int unmountCalls;
+        int closeCalls;
+
+        @Override
+        public Mountpoint getMountpoint() {
+            return Mountpoint.forPath(Path.of("unused"));
+        }
+
+        @Override
+        public void unmount() throws UnmountFailedException {
+            unmountForced();
+        }
+
+        @Override
+        public void unmountForced() throws UnmountFailedException {
+            unmountCalls++;
+            if (!timedOut) {
+                timedOut = true;
+                throw new UnmountFailedException(new TimeoutException("fuse main loop continued run"));
+            }
+        }
+
+        @Override
+        public void close() {
+            closeCalls++;
+        }
+    }
+
+    @Test
+    void anUnmountThatTimedOutNeverLooksCleanAfterwards() {
+        SlowLoopMount mount = new SlowLoopMount();
+        Session session = session(mount, new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertNull(session.mount, "jfuse has let go of it");
+        assertEquals(1, mount.unmountCalls);
+        assertEquals(1, mount.closeCalls);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertEquals(Map.of("status", "uncertain", "mounted", false, "failedWrites", 0L),
+                MountOps.unmountResult(session, MountOps.unmount(session, 0)));
+
+        // The drive that failed its privacy check is removed by force, with the same trap.
+        Session forced = session(new SlowLoopMount(), new OpenHandles());
+        forced.forceUnmount = true;
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(forced, 0));
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(forced, 0));
+        assertNull(forced.mount);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(forced, 0));
+    }
+
+    /** An exception the provider doesn't announce leaves open how far it got, so the next unmount isn't clean either. */
+    @Test
+    void anUnexpectedFailureNeverLooksCleanAfterwards() {
+        Mount mount = new Mount() {
+            private boolean failed;
+
+            @Override
+            public Mountpoint getMountpoint() {
+                return Mountpoint.forPath(Path.of("unused"));
+            }
+
+            @Override
+            public void unmount() {
+                if (!failed) {
+                    failed = true;
+                    throw new IllegalStateException("synthetic");
+                }
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Session session = session(mount, new OpenHandles());
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertSame(mount, session.mount);
+        assertEquals(MountOps.UnmountStatus.UNCERTAIN, MountOps.unmount(session, 0));
+        assertNull(session.mount);
     }
 
     /**

@@ -31,7 +31,8 @@ final class WorkerProcess implements AutoCloseable {
     private final StringBuffer stderr = new StringBuffer();
     private long nextId = 1;
 
-    record Response(long id, boolean ok, Map<String, Object> result, String code, String message,
+    /** {@code path} is the entry an error names (protocol section 2), or null. */
+    record Response(long id, boolean ok, Map<String, Object> result, String code, String message, String path,
                     List<Map<String, Object>> events) {
 
         List<Map<String, Object>> events(String name) {
@@ -205,10 +206,11 @@ final class WorkerProcess implements AutoCloseable {
             }
             boolean ok = (Boolean) line.get("ok");
             if (ok) {
-                return new Response(id, true, (Map<String, Object>) line.get("result"), null, null, events);
+                return new Response(id, true, (Map<String, Object>) line.get("result"), null, null, null, events);
             }
             Map<String, Object> error = (Map<String, Object>) line.get("error");
-            return new Response(id, false, null, (String) error.get("code"), (String) error.get("message"), events);
+            return new Response(id, false, null, (String) error.get("code"), (String) error.get("message"),
+                    (String) error.get("path"), events);
         }
     }
 

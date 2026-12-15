@@ -34,7 +34,7 @@ import java.util.function.IntSupplier;
  * <p>A handle that could change a file and whose changes then fail to reach storage adds that
  * file to the view's failed writes (protocol section 4.11), so each file counts once: a failed
  * write, truncation, transfer into the file or writable mapping, and a failed force or close.
- * cryptofs 2.8.0 holds back the error of a chunk it failed to write until the next flush, force
+ * cryptofs 2.12.1 holds back the error of a chunk it failed to write until the next flush, force
  * or close, and the mount providers ignore an error from closing a file, so without the count
  * nobody would hear about it. A write can also fail on its own, when cryptofs can't load the
  * chunk it changes (a share that went away for a moment). The kernel may already have told the

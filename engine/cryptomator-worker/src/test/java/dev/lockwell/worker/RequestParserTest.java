@@ -88,6 +88,19 @@ class RequestParserTest {
     }
 
     @Test
+    void skipDamagedIsOptionalForTheWalksOutOfAVault() throws Exception {
+        for (String op : new String[] {"\"listTree\",\"handle\":\"h\"", "\"exportTree\",\"handle\":\"h\",\"destRoot\":\"/x\""}) {
+            String head = "{\"v\":1,\"id\":5,\"op\":" + op;
+            assertEquals(false, parse(head + "}").bool("skipDamaged", false));
+            assertEquals(true, parse(head + ",\"skipDamaged\":true}").bool("skipDamaged", false));
+            assertEquals(false, parse(head + ",\"skipDamaged\":false}").bool("skipDamaged", true));
+            rejected(head + ",\"skipDamaged\":\"true\"}");
+            rejected(head + ",\"skipDamaged\":null}");
+        }
+        rejected("{\"v\":1,\"id\":5,\"op\":\"importTree\",\"handle\":\"h\",\"sourceRoot\":\"/x\",\"skipDamaged\":true}");
+    }
+
+    @Test
     void wrongVersionIsRejected() {
         rejected("{\"v\":2,\"id\":5,\"op\":\"hello\"}");
         rejected("{\"id\":5,\"op\":\"hello\"}");

@@ -45,9 +45,9 @@ The list follows plan section 11.2. Lockwell adds 1 code the plan doesn't list:
 | `PAYLOAD_MISSING` | The encrypted data for this item wasn't found in the .lockwell-data folder next to its launcher. Put the launcher back next to that folder, or restore both from a backup. | After user action |
 | `VAULT_ID_MISMATCH` | The encrypted data next to this launcher belongs to another item. Open the item from its own launcher, or restore the launcher and its .lockwell-data folder together from a backup. | After user action |
 | `UNSUPPORTED_FORMAT` | This item was made by a newer or unknown version. Update Lockwell. | Never |
-| `DEPENDENCY_MISSING` | 1 text per platform, see below. | After user action |
+| `DEPENDENCY_MISSING` | A part of Lockwell is missing or couldn't start. Try again. If it keeps happening, restart the computer, then reinstall Lockwell. A missing driver has its own text, see below. | After user action |
 | `AUTH_FAILED_OR_KEY_METADATA_INVALID` | The password is wrong or the item's key file is damaged. Try again. If the password is right, restore the item's .lockwell-data folder from a backup. | After user action |
-| `ITEM_BUSY` | This item is in use or being changed on this or another device. Try again later. | Safe |
+| `ITEM_BUSY` | Something is using this item, on this computer or another one. The details say what. Close it there, then try again. If Lockwell stopped while the item was unlocked (a crash, a power cut, a forced restart), clear the claim it left: in the Lockwell app, or with lockwell recover-claim and the item's launcher. | Safe |
 | `SOURCE_CHANGED` | Files changed while Lockwell was working. Close every program using them and start again. | After user action |
 | `VERIFICATION_FAILED` | The encrypted copy didn't match the original. Nothing was deleted. Try again. | After user action |
 | `MOUNT_FAILED` | 1 text per platform, see below. | Safe |
@@ -56,16 +56,23 @@ The list follows plan section 11.2. Lockwell adds 1 code the plan doesn't list:
 | `PLAINTEXT_CLEANUP_INCOMPLETE` | The encrypted copy is safe, but some original files are still there. Finish the cleanup under Recovery in the Lockwell app, or with lockwell pending and lockwell recover. | Recovery only |
 | `RECOVERY_REQUIRED` | This item needs recovery before it can be used. The details say which kind. Finish an interrupted operation under Recovery in the Lockwell app, or with lockwell pending and lockwell recover. Clear a claim left behind with lockwell recover-claim and the item's launcher. | Recovery only |
 | `CANCELLED` | The operation was cancelled. | After user action |
-| `INTERNAL` | Something unexpected went wrong. No data was deleted. Please report this issue. | Never |
+| `INTERNAL` | Something unexpected went wrong. Check under Recovery in the Lockwell app, or with lockwell pending, whether an operation needs to be finished. Please report this issue. | Never |
 
-`DEPENDENCY_MISSING` and `MOUNT_FAILED` name the driver that shows unlocked files, so their
-text depends on the platform Lockwell was built for:
+`DEPENDENCY_MISSING` says to reinstall Lockwell when a part of Lockwell itself is missing or
+won't start, such as its Java runtime, its engine worker or its controller. When this
+computer has no driver that can show unlocked files, the error's details end in the
+sentence that names the driver (`MOUNT_PROVIDER_NEEDED`), and the action names the driver
+too (`user_action_for`). So a missing Java runtime never sends the user to install WinFsp.
+That action and `MOUNT_FAILED`'s name the driver, so their text depends on the platform
+Lockwell was built for:
 
 | Code | Platform | User action (exact text) |
 | --- | --- | --- |
-| `DEPENDENCY_MISSING` | Windows | A component Lockwell needs is missing. To unlock items, install WinFsp from https://winfsp.dev/rel/. If it's installed, reinstall Lockwell. |
-| `DEPENDENCY_MISSING` | macOS | A component Lockwell needs is missing. To unlock items, Lockwell needs macFUSE: unlock the item in the Lockwell app, which offers to set it up. If it's set up, reinstall Lockwell. |
-| `DEPENDENCY_MISSING` | Linux | A component Lockwell needs is missing. To unlock items, install FUSE 3 (the fuse3 package of your distribution). If it's installed, reinstall Lockwell. |
+| `DEPENDENCY_MISSING`, no driver | Windows | A component Lockwell needs is missing. To unlock items, install WinFsp from https://winfsp.dev/rel/. If it's installed, reinstall Lockwell. |
+| `DEPENDENCY_MISSING`, no driver | macOS | A component Lockwell needs is missing. To unlock items, Lockwell needs macFUSE: unlock the item in the Lockwell app, which offers to set it up. If it's set up, reinstall Lockwell. |
+| `DEPENDENCY_MISSING`, no driver | Linux | A component Lockwell needs is missing. To unlock items, install FUSE 3 (the fuse3 package of your distribution). If it's installed, reinstall Lockwell. |
+| `VERIFICATION_FAILED`, a damaged file inside the item | All | Something inside the item is damaged, and the encrypted copy was kept. Get the rest back: remove protection again and leave out what's damaged (the Lockwell app offers it, or lockwell restore --skip-damaged), or unlock the item and copy what you need. Look for the damaged file in a backup. |
+| `UNSUPPORTED_FORMAT`, another version's controller runs | All | Lock your items and stop the Lockwell that's running, then try again. Signing out and in again does both. |
 | `MOUNT_FAILED` | Windows | The unlocked view couldn't be opened. Try again. If it keeps failing, reinstall WinFsp from https://winfsp.dev/rel/. |
 | `MOUNT_FAILED` | macOS | The unlocked view couldn't be opened. Try again. If it keeps failing, check that macFUSE is turned on in System Settings, General, Login Items & Extensions. |
 | `MOUNT_FAILED` | Linux | The unlocked view couldn't be opened. Try again. If it keeps failing, check that FUSE 3 (the fuse3 package) is installed and that your account can use /dev/fuse. |
@@ -108,8 +115,8 @@ The engine worker reports the same codes, plus `PROTOCOL` for malformed requests
 unknown handles. `PROTOCOL` isn't a Lockwell `ErrorCode` and isn't meant for users. See
 [engine-worker-protocol.md](engine-worker-protocol.md), section 3.
 
-An error from the worker's `importTree` or `exportTree` that stops at 1 entry also names
-that entry in a `path` field next to the message, whatever its code except `CANCELLED`
+An error from the worker's `importTree`, `listTree` or `exportTree` that stops at 1 entry also
+names that entry in a `path` field next to the message, whatever its code except `CANCELLED`
 ([engine-worker-protocol.md](engine-worker-protocol.md), section 2): a `PATH_UNSAFE` for a
 name that isn't portable, 2 names that differ only in letter case or a link, a
 `PERMISSION_DENIED` for an encrypted file Lockwell can't read, a `VERIFICATION_FAILED` for

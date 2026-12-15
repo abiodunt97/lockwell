@@ -148,6 +148,54 @@ fn file_check(e: &crate::InventoryEntry) -> FileCheck {
     FileCheck { size: e.size, modified: e.modified, id: e.file_id, changed: e.changed, created: e.created }
 }
 
+/// The files of `current` whose change or creation time isn't the one `expected` has, where
+/// both are known. The contents were hashed after `expected` was scanned, so such a file may
+/// have been rewritten since with its size and its old modification time, which
+/// [`diff_inventories`] can't see. `current` must have passed that comparison.
+fn touched_since(expected: &Inventory, current: &Inventory) -> Vec<String> {
+    fn differ(a: Option<std::time::SystemTime>, b: Option<std::time::SystemTime>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if a != b)
+    }
+    let before = expected.by_key();
+    let mut touched: Vec<String> = current
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == InventoryKind::File)
+        .filter(|entry| {
+            before
+                .get(&entry.rel.nfc_key())
+                .is_some_and(|old| differ(old.changed, entry.changed) || differ(old.created, entry.created))
+        })
+        .map(|entry| entry.rel.to_slash_string())
+        .collect();
+    touched.sort();
+    touched
+}
+
+/// `SOURCE_CHANGED` when [`touched_since`] finds anything.
+fn require_untouched(expected: &Inventory, current: &Inventory, what: &str) -> LwResult<()> {
+    let touched = touched_since(expected, current);
+    let Some(first) = touched.first() else {
+        return Ok(());
+    };
+    let more = match touched.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    Err(LwError::new(
+        ErrorCode::SourceChanged,
+        format!("{what} changed since it was verified, nothing was removed: '{first}' has a new change time{more}"),
+    ))
+}
+
+/// Delete the file at `path` only while it's still the one `entry` describes, scanned before
+/// its content was verified: the same size, times and file ID, checked on the handle (Windows)
+/// or in the folder (Unix) that deletes it, and on Windows with no program that can still
+/// write to it. [`fsx::is_changed_error`] is true for the error of a file that changed.
+pub fn remove_entry_verified(path: &Path, entry: &crate::InventoryEntry) -> io::Result<()> {
+    sys::remove_file_nofollow(path, Some(&file_check(entry))).map_err(|fail| fail.err)
+}
+
 /// A failed step: the low-level failure plus where it happened.
 #[derive(Debug)]
 pub(crate) struct StepFail {
@@ -332,9 +380,10 @@ fn verified_failure(fail: StepFail, report: &RemoveReport) -> LwError {
 ///
 /// 1. Rescan `root` with `policy`. Any blocking issue: the code from
 ///    [`crate::scan::ScanReport::into_inventory`] (normally `PATH_UNSAFE`), nothing deleted.
-/// 2. Compare with `expected` (`diff_inventories`, which includes file IDs). Any
-///    difference: `SOURCE_CHANGED`, nothing deleted. So `expected` must come from a scan
-///    of the same path, made after the content was verified.
+/// 2. Compare with `expected` (`diff_inventories`, which includes file IDs), then the files'
+///    change and creation times where both have them. Any difference: `SOURCE_CHANGED`,
+///    nothing deleted. So `expected` must come from a scan of the same path, and the content
+///    must have been verified after that scan: whatever changed since the scan stops this.
 /// 3. Delete files, then directories deepest first, re-checking each entry with
 ///    `lstat` immediately before deleting it. Clear read-only attributes first on Windows.
 ///    A link or reparse point appearing mid-way stops with `PATH_UNSAFE`.
@@ -415,6 +464,7 @@ pub fn remove_tree_verified_detailed(
         )
         .into());
     }
+    require_untouched(expected, &current, "the folder")?;
     cancel.check()?;
     let plan = Plan::from_inventory(&current, true, root_id);
     let mut report = RemoveReport::default();
@@ -423,13 +473,13 @@ pub fn remove_tree_verified_detailed(
 }
 
 /// Remove the one regular file at `path` only if it still matches `expected`, a single-file
-/// inventory from [`crate::scan::scan_file`] of the same path, made after its content was
+/// inventory from [`crate::scan::scan_file`] of the same path, made before its content was
 /// verified. The file counterpart of [`remove_tree_verified`], with the same rules:
 ///
 /// 1. Rescan `path` with [`crate::scan::scan_file`]. Any blocking issue: that code, nothing
 ///    deleted.
-/// 2. Compare with `expected` ([`diff_inventories`], which includes the file ID). Any
-///    difference, or an `expected` that isn't a single-file inventory of this path:
+/// 2. Compare with `expected` ([`diff_inventories`], which includes the file ID), then the
+///    change and creation times where both have them. Any difference, or an `expected` that isn't a single-file inventory of this path:
 ///    `SOURCE_CHANGED`, nothing deleted.
 /// 3. Pin the parent folder, then delete the file through a handle (Windows) or directory
 ///    descriptor (Unix) that checks size, modification time and file ID first. A read-only
@@ -475,6 +525,7 @@ pub fn remove_file_verified_detailed(
         )
         .into());
     }
+    require_untouched(expected, &current, "the file")?;
     cancel.check()?;
     let entry = &current.entries[0];
     let name = &entry.rel.0[0];

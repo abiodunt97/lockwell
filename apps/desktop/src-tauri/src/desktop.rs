@@ -35,11 +35,13 @@ enum Route {
     ProtectFile(PathBuf),
     Open(PathBuf),
     Lock(PathBuf),
-    /// The warning before an automatic lock, started by the controller.
-    AutoLock(PathBuf),
     /// The notice of a lock nobody asked for (lost changes, or a session that ended without a
     /// clean lock), started by the controller. Never from a `lockwell://` URL.
     LockWarning(PathBuf),
+    /// What holds an item that isn't unlocked here: the claim a device left on it, or an
+    /// operation that was cut off on another computer. It can be cleared there. Only from the
+    /// app's own windows and arguments, never from a `lockwell://` URL.
+    Claim(PathBuf),
     /// Set, change or remove an item's password reminder.
     Reminder(PathBuf),
     ChangePassword(PathBuf),
@@ -78,8 +80,8 @@ impl Route {
         match verb {
             "open" => Self::Open(path),
             "lock" => Self::Lock(path),
-            "auto-lock" => Self::AutoLock(path),
             "lock-warning" => Self::LockWarning(path),
+            "claim" => Self::Claim(path),
             "reminder" => Self::Reminder(path),
             "change-password" => Self::ChangePassword(path),
             "restore" => Self::Restore(path),
@@ -99,8 +101,8 @@ impl Route {
             Self::ProtectFile(path) => ("protect-file", path),
             Self::Open(path) => ("open", path),
             Self::Lock(path) => ("lock", path),
-            Self::AutoLock(path) => ("auto-lock", path),
             Self::LockWarning(path) => ("lock-warning", path),
+            Self::Claim(path) => ("claim", path),
             Self::Reminder(path) => ("reminder", path),
             Self::ChangePassword(path) => ("change-password", path),
             Self::Restore(path) => ("restore", path),
@@ -320,6 +322,8 @@ fn needs_busy_guard(command: &Command) -> bool {
             | Command::RemoveProtection(_)
             | Command::SetReminder(_)
             | Command::Recover(_)
+            | Command::ClearStaleClaim(_)
+            | Command::ClearConversionClaim(_)
             | Command::Lock(_)
             | Command::LockAll {}
             | Command::OpenProtectedItem(OpenArgs { password: Some(_), .. })
@@ -337,7 +341,6 @@ fn check_allowed(command: &Command) -> Result<(), ErrorReply> {
         | Command::InspectItem(_)
         | Command::OpenProtectedItem(_)
         | Command::Lock(_)
-        | Command::KeepUnlocked(_)
         | Command::ShowReminder(_)
         | Command::SetReminder(_)
         | Command::LockAll {}
@@ -349,6 +352,10 @@ fn check_allowed(command: &Command) -> Result<(), ErrorReply> {
         | Command::ListKnownItems {}
         | Command::ListPendingOperations {}
         | Command::Recover(_)
+        | Command::InspectClaim(_)
+        | Command::ClearStaleClaim(_)
+        | Command::InspectConversionClaim(_)
+        | Command::ClearConversionClaim(_)
         | Command::GetSettings {}
         | Command::UpdateSettings(_)
         | Command::Cancel(_) => Ok(()),
@@ -418,7 +425,7 @@ fn show_from(app: &AppHandle, route: Route, origin: Origin) -> tauri::Result<()>
     let size = match route {
         Route::Manage | Route::Recovery => (1056., 690.),
         Route::Protect(_) | Route::ProtectFile(_) => (560., 710.),
-        Route::ChangePassword(_) | Route::Restore(_) => (492., 545.),
+        Route::ChangePassword(_) | Route::Restore(_) | Route::Claim(_) => (492., 545.),
         Route::Reminder(_) => (492., 470.),
         _ => (468., 400.),
     };
@@ -979,10 +986,23 @@ fn close_dialog(window: WebviewWindow) -> Result<(), ErrorReply> {
     window.close().map_err(|_| ErrorReply::from(LwError::internal("couldn't close the Lockwell dialog")))
 }
 
+/// Work in the program's own folder. Windows keeps a program's working folder in use, so the
+/// folder the app was started from, or the one a file dialog last showed, couldn't be renamed
+/// or locked while the app is open. Relative paths in the arguments are resolved before this.
+fn leave_start_folder() {
+    let folder = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    if let Some(Err(error)) = folder.map(std::env::set_current_dir) {
+        eprintln!("Lockwell keeps the folder it was started from in use: {error}");
+    }
+}
+
 #[tauri::command]
 async fn choose_folder() -> Option<PathBuf> {
     tauri::async_runtime::spawn_blocking(|| {
-        rfd::FileDialog::new().set_title("Select a folder to protect").pick_folder()
+        let chosen = rfd::FileDialog::new().set_title("Select a folder to protect").pick_folder();
+        // On Windows the dialog makes the folder it shows the working folder.
+        leave_start_folder();
+        chosen
     })
     .await
     .ok()
@@ -991,10 +1011,14 @@ async fn choose_folder() -> Option<PathBuf> {
 
 #[tauri::command]
 async fn choose_file() -> Option<PathBuf> {
-    tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().set_title("Select a file to protect").pick_file())
-        .await
-        .ok()
-        .flatten()
+    tauri::async_runtime::spawn_blocking(|| {
+        let chosen = rfd::FileDialog::new().set_title("Select a file to protect").pick_file();
+        leave_start_folder();
+        chosen
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Title of the message box that confirms a lock.
@@ -1011,8 +1035,8 @@ fn locked_message(display_name: &str) -> String {
 }
 
 /// After a lock started from this app succeeded: a native modal message box over the window
-/// with 1 OK button. Returns once it's closed. Idle auto-lock has no window, so it never
-/// shows this. The window counts as busy meanwhile, so a repeated request doesn't run its
+/// with 1 OK button. Returns once it's closed. The lock after sleep has no window, so it
+/// never shows this. The window counts as busy meanwhile, so a repeated request doesn't run its
 /// page again under the message box.
 #[tauri::command]
 async fn show_locked(window: WebviewWindow, display_name: String) -> Result<(), ErrorReply> {
@@ -1070,6 +1094,47 @@ async fn diagnostics() -> Result<Diagnostics, ErrorReply> {
     .map_err(|_| ErrorReply::from(LwError::internal("dependency check stopped")))?
 }
 
+/// The source code of this exact version: its release tag on GitHub.
+const SOURCE_URL: &str = concat!("https://github.com/abiodunt97/lockwell/tree/v", env!("CARGO_PKG_VERSION"));
+/// The licence Lockwell is under: the GNU AGPL, version 3 or any later version.
+const LICENCE_URL: &str = "https://www.gnu.org/licenses/agpl-3.0.html";
+
+/// What the About section in Settings shows, as the AGPL asks of a program with a window:
+/// the version and where its source code is. The page shows the copyright, licence and
+/// no-warranty lines itself.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct About {
+    version: &'static str,
+    source: &'static str,
+}
+
+#[tauri::command]
+fn about() -> About {
+    About { version: env!("CARGO_PKG_VERSION"), source: SOURCE_URL }
+}
+
+/// The address for each page the About section links to. The page names 1 of these and
+/// never passes an address of its own.
+fn web_page(page: &str) -> Option<&'static str> {
+    match page {
+        "licence" => Some(LICENCE_URL),
+        "source" => Some(SOURCE_URL),
+        _ => None,
+    }
+}
+
+/// Open the licence or the source code in the default browser.
+#[tauri::command]
+async fn open_web_page(page: String) -> Result<(), ErrorReply> {
+    let url = web_page(&page)
+        .ok_or_else(|| LwError::new(ErrorCode::InvalidSelection, "that page isn't one Lockwell links to"))?;
+    tauri::async_runtime::spawn_blocking(move || lockwell_platform::open_web_page(url))
+        .await
+        .map_err(|_| ErrorReply::from(LwError::internal("opening the page stopped")))?
+        .map_err(ErrorReply::from)
+}
+
 /// Documents macOS asks this app to open, for example on a double-click in Finder. They
 /// arrive as an event, not as arguments, and on a cold launch they can arrive before the app
 /// is ready to show windows (plan section 9.2).
@@ -1106,7 +1171,8 @@ fn opened_routes(urls: &[tauri::Url]) -> Vec<(Route, Origin)> {
 /// (`native/macos-finder/LockwellMenu.swift`), as the same route the verb and path would give
 /// as arguments. Only the extension's verbs, exactly 1 `path` and nothing else in the URL:
 /// any other program, a web page included, can open such a URL too. Every route opens a
-/// dialog, and only Lock now acts without a password, as it does from Explorer.
+/// dialog, and only Lock acts without a password, as it does from Explorer. Change password
+/// isn't 1 of the extension's verbs: it's in the main window.
 #[cfg(any(target_os = "macos", test))]
 fn finder_request_route(url: &tauri::Url) -> Route {
     use lockwell_platform::assoc::{FINDER_VERBS, MACOS_URL_SCHEME};
@@ -1200,6 +1266,28 @@ fn single_instance_start() -> Option<Option<lockwell_controller::transport::List
     }
 }
 
+/// `lockwell-desktop register-shell` and `lockwell-desktop unregister-shell` do what the
+/// launcher's commands of the same names do, for this program and without a console window.
+/// The Windows installer runs them: it runs as administrator itself, which Lockwell refuses,
+/// so it starts them as the signed-in user. `None` for every other start.
+#[cfg(windows)]
+fn shell_registration(args: &[std::ffi::OsString]) -> Option<LwResult<()>> {
+    let [verb] = args else {
+        return None;
+    };
+    match verb.to_str()? {
+        "register-shell" => Some(
+            std::env::current_exe()
+                .map_err(|error| {
+                    LwError::from_io(ErrorCode::InvalidSelection, "locating the app for shell registration", &error)
+                })
+                .and_then(|exe| lockwell_platform::registry::register_for_current_user(&exe)),
+        ),
+        "unregister-shell" => Some(lockwell_platform::registry::unregister_for_current_user()),
+        _ => None,
+    }
+}
+
 pub fn run() {
     // Plan section 4.4: no elevated controller. The desktop app starts the controller, which
     // would inherit the administrator rights, so it stops here with a message instead.
@@ -1210,6 +1298,18 @@ pub fn run() {
             .set_buttons(rfd::MessageButtons::Ok)
             .set_level(rfd::MessageLevel::Warning)
             .show();
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(result) = shell_registration(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        if let Err(error) = result {
+            rfd::MessageDialog::new()
+                .set_title("Lockwell")
+                .set_description(format!("Lockwell couldn't change its entries in File Explorer. {}", error.message))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+        }
         return;
     }
     // macOS and Windows: a later launch hands its request to the first one and ends here.
@@ -1248,6 +1348,9 @@ pub fn run() {
             let args: Result<Vec<_>, _> = std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect();
             let cwd = std::env::current_dir()?;
             let route = args.map_or(Route::Invalid, |args| Route::from_args(&args, &cwd));
+            // Not earlier: the single-instance check before this hands the folder to the app
+            // that's already running.
+            leave_start_folder();
             #[cfg(target_os = "macos")]
             setup_opened_documents(app.handle(), route)?;
             #[cfg(not(target_os = "macos"))]
@@ -1275,7 +1378,9 @@ pub fn run() {
             unlock_with_touch_id,
             macfuse_status,
             install_macfuse,
-            open_macfuse_settings
+            open_macfuse_settings,
+            about,
+            open_web_page
         ])
         .build(tauri::generate_context!());
     let app = match result {
@@ -1350,6 +1455,65 @@ mod tests {
         })
     }
 
+    fn clear_claim() -> lockwell_controller::protocol::ClearStaleClaimArgs {
+        lockwell_controller::protocol::ClearStaleClaimArgs {
+            path: fixtures().join("Finance.lwfolder"),
+            observed: lockwell_controller::protocol::ObservedClaim::Incomplete {},
+            confirmed: true,
+            interrupted_operation: Some(OperationId::new_random()),
+        }
+    }
+
+    /// The app works in its own folder, so the one it was started from can be renamed and
+    /// locked while it's open. (The test program's folder stands in for the app's. Every test
+    /// here uses absolute paths, so the move doesn't matter to the others.)
+    #[test]
+    fn the_folder_the_app_was_started_from_isnt_kept_in_use() {
+        let started_in = tempfile::tempdir().unwrap();
+        let folder = started_in.path().join("Finance");
+        std::fs::create_dir(&folder).unwrap();
+        std::env::set_current_dir(&folder).unwrap();
+        // As at the start: a relative argument is resolved first.
+        let route = Route::from_args(&["Taxes.lwfolder".into()], &std::env::current_dir().unwrap());
+        leave_start_folder();
+        let program = std::env::current_exe().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            std::fs::canonicalize(program.parent().unwrap()).unwrap()
+        );
+        std::fs::rename(&folder, started_in.path().join("Renamed")).expect("the folder isn't in use any more");
+        let Route::Open(path) = route else { panic!("{route:?}") };
+        assert!(path.is_absolute() && path.ends_with("Finance/Taxes.lwfolder"), "{}", path.display());
+    }
+
+    /// The installer's 2 commands need exactly 1 argument, spelled exactly. Everything else
+    /// opens a window as before. (The 2 commands themselves change the real registration, so
+    /// they aren't run here: crates/platform-api tests the registration in a test root.)
+    #[test]
+    fn the_about_links_go_to_fixed_pages() {
+        assert_eq!(web_page("licence"), Some("https://www.gnu.org/licenses/agpl-3.0.html"));
+        let source = web_page("source").unwrap();
+        assert_eq!(source, format!("https://github.com/abiodunt97/lockwell/tree/v{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(about().source, source);
+        for page in ["", "Licence", "https://example.com", "file:///C:/Windows/notepad.exe"] {
+            assert_eq!(web_page(page), None, "{page:?} isn't a page Lockwell links to");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_installer_commands_skip_the_window() {
+        let window = |args: &[&str]| {
+            shell_registration(&args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>()).is_none()
+        };
+        assert!(window(&[]));
+        assert!(window(&["A.lwfolder"]));
+        assert!(window(&["open", "A.lwfolder"]));
+        assert!(window(&["register-shell", "A.lwfolder"]));
+        assert!(window(&["Register-Shell"]));
+        assert!(window(&["--register-shell"]));
+    }
+
     #[test]
     fn same_item_focuses_existing_prompt_and_paths_stay_data() {
         let cwd = &fixtures();
@@ -1378,6 +1542,7 @@ mod tests {
             ("lock", Route::Lock(launcher.clone())),
             ("change-password", Route::ChangePassword(launcher.clone())),
             ("restore", Route::Restore(launcher.clone())),
+            ("claim", Route::Claim(launcher.clone())),
         ] {
             assert_eq!(Route::from_args(&[verb.into(), launcher.to_string_lossy().into_owned()], cwd), route, "{verb}");
         }
@@ -1441,13 +1606,14 @@ mod tests {
             Route::Lock(path.clone()),
             Route::ChangePassword(path.clone()),
             Route::Restore(path.clone()),
+            Route::Claim(path.clone()),
             Route::Protect(path.clone()),
             Route::ProtectFile(path),
         ]
         .iter()
         .map(Route::key)
         .collect();
-        assert_eq!(keys.len(), 6, "each action has its own window");
+        assert_eq!(keys.len(), 7, "each action has its own window");
     }
 
     /// The page URL as each platform's webview reports it, parsed the way Tauri hands it to
@@ -1484,12 +1650,12 @@ mod tests {
             ("protect-folder", &plain_folder, Route::Protect(PathBuf::from(&plain_folder))),
             ("protect-file", &plain_file, Route::ProtectFile(PathBuf::from(&plain_file))),
             ("open", &protected_file, Route::Open(PathBuf::from(&protected_file))),
-            ("change-password", &protected_file, Route::ChangePassword(PathBuf::from(&protected_file))),
             ("restore", &folder, Route::Restore(PathBuf::from(&folder))),
         ] {
             assert_eq!(finder_request_route(&finder_url(verb, path)), expected, "{verb}");
         }
         assert_eq!(finder_request_route(&finder_url("open", &plain_file)), Route::Invalid);
+        assert_eq!(finder_request_route(&finder_url("change-password", &protected_file)), Route::Invalid);
 
         let lock = finder_url("lock", &folder);
         let query = lock.query().unwrap();
@@ -1498,6 +1664,7 @@ mod tests {
             format!("lockwell://auto-lock?{query}"),
             format!("lockwell://lock-warning?{query}"),
             format!("lockwell://reminder?{query}"),
+            format!("lockwell://claim?{query}"),
             "lockwell://lock?path=relative.lwfolder".into(),
             format!("{lock}&{query}"),
             format!("{lock}&x=1"),
@@ -1612,9 +1779,11 @@ mod tests {
             args: args.map(|args| args.iter().map(|arg| (*arg).to_owned()).collect()),
         };
         assert_eq!(
-            launch_route(&launch(Some(&["auto-lock", "Finance.lwfolder"]))),
-            Route::AutoLock(PathBuf::from("/Users/sam/Finance.lwfolder"))
+            launch_route(&launch(Some(&["lock", "Finance.lwfolder"]))),
+            Route::Lock(PathBuf::from("/Users/sam/Finance.lwfolder"))
         );
+        // Older controllers asked for the warning before an automatic lock. There's none now.
+        assert_eq!(launch_route(&launch(Some(&["auto-lock", "Finance.lwfolder"]))), Route::Invalid);
         assert_eq!(
             launch_route(&launch(Some(&["lock-warning", "Finance.lwfolder"]))),
             Route::LockWarning(PathBuf::from("/Users/sam/Finance.lwfolder"))
@@ -1623,9 +1792,8 @@ mod tests {
         assert_eq!(launch_route(&launch(None)), Route::Invalid, "arguments that weren't text");
     }
 
-    /// Lock now asked for again when the first request found the item locked, the warning
-    /// before an automatic lock after an earlier one ended, a newer lock notice: the
-    /// dialog's page runs again, unless an operation of it is running (then it's only
+    /// Lock now asked for again when the first request found the item locked, a newer lock
+    /// notice: the dialog's page runs again, unless an operation of it is running (then it's only
     /// focused, and the page itself also waits while the user types or a request is under
     /// way). The main window and recovery are only focused.
     #[test]
@@ -1635,9 +1803,9 @@ mod tests {
         let alive = |_: &str| true;
         for route in [
             Route::Lock(item.clone()),
-            Route::AutoLock(item.clone()),
             Route::LockWarning(item.clone()),
             Route::Open(item.clone()),
+            Route::Claim(item.clone()),
             Route::ChangePassword(item.clone()),
         ] {
             let Placement::New(label) = windows.place(&route, Origin::App, alive) else { panic!("{route:?}") };
@@ -1727,6 +1895,9 @@ mod tests {
             reminder: None,
         });
         assert!(needs_busy_guard(&protect_file));
+        assert!(needs_busy_guard(&Command::ClearStaleClaim(clear_claim())));
+        assert!(needs_busy_guard(&Command::ClearConversionClaim(clear_claim())));
+        assert!(!needs_busy_guard(&Command::InspectClaim(PathArgs { path: path() })));
         assert!(!needs_busy_guard(&Command::PreflightProtectFile(PathArgs { path: path() })));
         assert!(!needs_busy_guard(&Command::InspectItem(PathArgs { path: path() })));
         assert!(!needs_busy_guard(&Command::ListPendingOperations {}));
@@ -1748,6 +1919,10 @@ mod tests {
                 package_id: lockwell_core::PackageId::new_random(),
                 at_unix: 1_700_000_000,
             }),
+            Command::InspectClaim(PathArgs { path: path() }),
+            Command::ClearStaleClaim(clear_claim()),
+            Command::InspectConversionClaim(PathArgs { path: path() }),
+            Command::ClearConversionClaim(clear_claim()),
             open_with_password(r"C:\Fixtures\Finance.lwfolder"),
             open_with_password(r"C:\Fixtures\Tax return.pdf.lwfile"),
             Command::PreflightProtectFile(PathArgs { path: PathBuf::from(r"C:\Fixtures\Tax return.pdf") }),
@@ -1832,6 +2007,7 @@ mod tests {
             destination_name: None,
             delete_package: false,
             acknowledged_plaintext: true,
+            skip_damaged: true,
         });
         assert_eq!(password_target(&change), spelled(&fixture("Finance.lwfolder")));
         assert_eq!(password_target(&restore), spelled(&fixture("Finance.lwfolder")));
@@ -1856,7 +2032,7 @@ mod tests {
 
     #[test]
     fn the_capability_allows_exactly_the_app_commands() {
-        const COMMANDS: [&str; 14] = [
+        const COMMANDS: [&str; 16] = [
             "boot",
             "controller",
             "open_dialog",
@@ -1871,6 +2047,8 @@ mod tests {
             "macfuse_status",
             "install_macfuse",
             "open_macfuse_settings",
+            "about",
+            "open_web_page",
         ];
         let build = include_str!("../build.rs");
         let capability = include_str!("../capabilities/desktop.json");
