@@ -96,22 +96,27 @@ fn clean_tree_inventory() {
     assert_eq!((docs.kind, docs.size), (InventoryKind::Dir, 0));
 }
 
+#[cfg(windows)]
+fn icacls(path: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("icacls.exe").arg(path).args(args).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
 /// Permissions somebody set are lost, so the user is told before locking. Inherited ones come
 /// back by themselves and aren't mentioned.
 #[cfg(windows)]
 #[test]
 fn permissions_set_on_an_item_are_warnings() {
     let t = tempfile::tempdir().unwrap();
+    // Signed-in users, for everything in the folder. Whatever the temp folder passes on, if
+    // anything, doesn't matter then.
+    icacls(t.path(), &["/inheritance:r", "/grant", "*S-1-5-11:(OI)(CI)F"]);
     let root = t.path().join("r");
     write(&root.join("ordinary.txt"), b"x");
     write(&root.join("shared").join("inherits.txt"), b"x");
     write(&root.join("cut off.txt"), b"x");
     let scan = || scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
     assert_eq!(scan().warnings, [], "a new folder only inherits");
-    let icacls = |path: &std::path::Path, args: &[&str]| {
-        let done = std::process::Command::new("icacls.exe").arg(path).args(args).output().unwrap();
-        assert!(done.status.success(), "{done:?}");
-    };
     // Everyone may read this folder. What's in it inherits that, so only the folder is named.
     icacls(&root.join("shared"), &["/grant", "*S-1-1-0:(OI)(CI)R"]);
     // The same entries as before, but no longer taken from the folder above.
@@ -121,6 +126,29 @@ fn permissions_set_on_an_item_are_warnings() {
     assert_eq!(warnings, ["cut off.txt", "shared"].map(|rel| ScanIssue::OwnPermissions { rel: rel.into() }));
     icacls(&root, &["/grant", "*S-1-1-0:R"]);
     assert!(scan().warnings.contains(&ScanIssue::OwnPermissions { rel: ".".into() }), "the folder itself");
+}
+
+/// In a folder with nothing to inherit, Windows gives a new item its maker's default permissions
+/// and doesn't mark them as inherited. Nobody set them, and a restored item gets them again, so
+/// they aren't mentioned. GitHub's Windows runners have such a temp folder.
+#[cfg(windows)]
+#[test]
+fn default_permissions_arent_warnings() {
+    let t = tempfile::tempdir().unwrap();
+    icacls(t.path(), &["/inheritance:r", "/grant", "*S-1-5-11:F"]);
+    let root = t.path().join("r");
+    write(&root.join("ordinary.txt"), b"x");
+    write(&root.join("folder").join("in it.txt"), b"x");
+    write(&root.join("shared.txt"), b"x");
+    write(&root.join("taken away.txt"), b"x");
+    let scan = || scan_tree(&root, &ScanPolicy::default(), &CancelToken::new()).unwrap().into_inventory().unwrap();
+    assert_eq!(scan().warnings, [], "nobody set any permissions");
+    // Everyone may read the one, and the system may no longer open the other.
+    icacls(&root.join("shared.txt"), &["/grant", "*S-1-1-0:R"]);
+    icacls(&root.join("taken away.txt"), &["/remove", "*S-1-5-18"]);
+    let mut warnings = scan().warnings;
+    warnings.sort_by_key(ToString::to_string);
+    assert_eq!(warnings, ["shared.txt", "taken away.txt"].map(|rel| ScanIssue::OwnPermissions { rel: rel.into() }));
 }
 
 /// Audit 2026-12-15: these attributes don't survive, so the user is told before locking.

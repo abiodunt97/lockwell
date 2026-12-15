@@ -27,25 +27,28 @@ use windows_sys::Win32::Foundation::{
     STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_EAS,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, INHERITED_ACE, SE_DACL_PROTECTED,
+    ACE_HEADER, CreatePrivateObjectSecurityEx, DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity,
+    GENERIC_MAPPING, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    INHERITED_ACE, SE_DACL_PROTECTED, SEF_DACL_AUTO_INHERIT, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
-    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW,
-    FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
-    GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DEVICE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW, GetVolumeInformationW,
+    GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
+    SYNCHRONIZE, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{DeleteBlocker, ExtraData, FileCheck, Observed, Others, Persistent, RemoveFail, ScanFacts};
 use crate::fsx::{EntryInfo, EntryType, changed_error, unsafe_path_error};
@@ -372,16 +375,27 @@ pub(crate) fn lstat_for_scan(path: &Path, selection_root: bool) -> io::Result<(E
     };
     let device = volume_serial(&info);
     let hidden_or_system = attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0;
-    let own_permissions = has_own_permissions(&h);
+    let own_permissions = has_own_permissions(path, info.entry_type == EntryType::Dir, &h);
     let has_eas = ea_size(&h) > 0;
     Ok((info, ScanFacts { device, denied, has_eas, hidden_or_system, own_permissions, ..ScanFacts::PLAIN }))
 }
 
-/// Whether the entry has permissions that were set on it: an entry in its access list that it
-/// didn't inherit from its folder, or a list cut off from the folder's. The others come back by
-/// themselves, because a restored item inherits from the folder it's put in. `false` when the
-/// list can't be read, and on a volume that keeps none (FAT, exFAT).
-fn has_own_permissions(h: &OwnedHandle) -> bool {
+/// Whether the entry has permissions that were set on it: a list cut off from its folder's, or
+/// one with an entry it didn't inherit, unless a new item in the same folder gets the same list
+/// ([`is_what_a_new_item_gets`]). The others come back by themselves, because a restored item
+/// gets its permissions from the folder it's put in. `false` when the list can't be read, and on
+/// a volume that keeps none (FAT, exFAT).
+fn has_own_permissions(path: &Path, is_dir: bool, h: &OwnedHandle) -> bool {
+    let Some(mut descriptor) = permissions_of(h) else { return false };
+    // SAFETY: `descriptor` was just filled in by Windows and outlives `list`.
+    let Some(list) = (unsafe { AccessList::of(descriptor.as_mut_ptr().cast()) }) else { return false };
+    let own = list.cut_off || list.any_not_inherited() && !is_what_a_new_item_gets(path, is_dir, &list);
+    own && keeps_permissions(h)
+}
+
+/// The security descriptor of an open file or folder, with only its access list. `None` when it
+/// can't be read.
+fn permissions_of(h: &OwnedHandle) -> Option<Vec<u64>> {
     let mut needed = 0;
     // u64 for the alignment a security descriptor needs. 2 KiB hold almost every one.
     let mut buffer = vec![0u64; 256];
@@ -393,37 +407,133 @@ fn has_own_permissions(h: &OwnedHandle) -> bool {
             GetKernelObjectSecurity(raw(h), DACL_SECURITY_INFORMATION, buffer.as_mut_ptr().cast(), size, &mut needed)
         };
         if ok != 0 {
-            break;
+            return Some(buffer);
         }
         if needed <= size || needed > 1024 * 1024 {
-            return false;
+            return None;
         }
         buffer.resize((needed as usize).div_ceil(size_of::<u64>()), 0);
     }
-    let descriptor = buffer.as_mut_ptr().cast::<c_void>();
-    let (mut control, mut revision) = (0, 0);
-    let (mut present, mut defaulted, mut list) = (0, 0, std::ptr::null_mut());
-    // SAFETY: `descriptor` was just filled in by Windows, and every output is a valid local.
-    let read = unsafe {
-        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
-            && GetSecurityDescriptorDacl(descriptor, &mut present, &mut list, &mut defaulted) != 0
-    };
-    if !read || present == 0 || list.is_null() {
+}
+
+/// The access list in a security descriptor that outlives it.
+struct AccessList<'a> {
+    /// The list takes nothing from the folder above ("inheritance disabled").
+    cut_off: bool,
+    /// Every entry: its header, then the rest of its bytes.
+    entries: Vec<&'a [u8]>,
+}
+
+impl AccessList<'_> {
+    /// `None` without a list, which grants everyone everything.
+    ///
+    /// # Safety
+    ///
+    /// `descriptor` points to a valid security descriptor that nothing changes or frees while
+    /// the result is in use.
+    unsafe fn of(descriptor: *mut c_void) -> Option<Self> {
+        let (mut control, mut revision) = (0, 0);
+        let (mut present, mut defaulted, mut list) = (0, 0, std::ptr::null_mut());
+        // SAFETY: the caller vouches for `descriptor`, and every output is a valid local.
+        let read = unsafe {
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                && GetSecurityDescriptorDacl(descriptor, &mut present, &mut list, &mut defaulted) != 0
+        };
+        if !read || present == 0 || list.is_null() {
+            return None;
+        }
+        // SAFETY: `list` points to the access list inside the descriptor.
+        let count = unsafe { (*list).AceCount };
+        let entries = (0..u32::from(count))
+            .filter_map(|index| {
+                let mut entry = std::ptr::null_mut();
+                // SAFETY: `index` is below the list's own count. An access list entry starts with
+                // its header, which holds the size of the whole entry.
+                unsafe {
+                    (GetAce(list, index, &mut entry) != 0).then(|| {
+                        let size = (*entry.cast::<ACE_HEADER>()).AceSize;
+                        std::slice::from_raw_parts(entry.cast::<u8>(), usize::from(size))
+                    })
+                }
+            })
+            .collect();
+        Some(Self { cut_off: control & SE_DACL_PROTECTED != 0, entries })
+    }
+
+    fn any_not_inherited(&self) -> bool {
+        self.entries.iter().any(|entry| u32::from(entry[ACE_FLAGS]) & INHERITED_ACE == 0)
+    }
+
+    /// The entries in a form that is the same for 2 items with the same permissions: without the
+    /// inherited mark, and without the number of the sign-in. Windows lets the programs of the
+    /// sign-in that made an item read it, and that number is another one after the next sign-in.
+    fn comparable(&self) -> Vec<Vec<u8>> {
+        /// Where the SID of an allow or deny entry starts: after the header and the rights.
+        const SID: usize = size_of::<ACE_HEADER>() + size_of::<u32>();
+        /// `S-1-5-5-`, which 2 more numbers follow.
+        const SIGN_IN: [u8; 12] = [1, 3, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0];
+        self.entries
+            .iter()
+            .map(|entry| {
+                let mut entry = entry.to_vec();
+                entry[ACE_FLAGS] &= !(INHERITED_ACE as u8);
+                if entry.get(SID..).is_some_and(|sid| sid.starts_with(&SIGN_IN)) {
+                    entry.truncate(SID + SIGN_IN.len());
+                }
+                entry
+            })
+            .collect()
+    }
+}
+
+/// Where the flags are in an access list entry ([`ACE_HEADER`]).
+const ACE_FLAGS: usize = 1;
+
+/// Whether `list` is what Windows gives a new item in the folder of `path`. In a folder that has
+/// nothing for its items to inherit, a new item gets the default list of the account that makes
+/// it. None of those entries is marked as inherited, though nobody set them, and a restored item
+/// gets them again. `false` when the folder's permissions can't be read.
+fn is_what_a_new_item_gets(path: &Path, is_dir: bool, list: &AccessList) -> bool {
+    let Some(folder) = path.parent() else { return false };
+    let Ok(folder) = open_handle(folder, READ_CONTROL, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS) else { return false };
+    let Some(mut folder) = permissions_of(&folder) else { return false };
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process handle is always valid, and `token` is a valid place for the result.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return false;
     }
-    // SAFETY: `list` points to the access list inside `buffer`, which is still alive.
-    let count = unsafe { (*list).AceCount };
-    let own = control & SE_DACL_PROTECTED != 0
-        || (0..u32::from(count)).any(|index| {
-            let mut entry = std::ptr::null_mut();
-            // SAFETY: `index` is below the list's own count, and an access list entry starts
-            // with its header.
-            unsafe {
-                GetAce(list, index, &mut entry) != 0
-                    && u32::from((*entry.cast::<ACE_HEADER>()).AceFlags) & INHERITED_ACE == 0
-            }
-        });
-    own && keeps_permissions(h)
+    // SAFETY: `token` was just opened and isn't owned by anything else.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let rights = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    let mut made = std::ptr::null_mut();
+    // SAFETY: `folder` holds a valid descriptor, `token` is open, and `rights` and `made` are
+    // valid locals. No permissions of the maker's choice and no object type are documented as
+    // null. Nothing is created but the descriptor.
+    let ok = unsafe {
+        CreatePrivateObjectSecurityEx(
+            folder.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
+            &mut made,
+            std::ptr::null(),
+            i32::from(is_dir),
+            SEF_DACL_AUTO_INHERIT,
+            raw(&token),
+            &rights,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    // SAFETY: `made` was just filled in by Windows and is freed below, after its last use.
+    let same = unsafe { AccessList::of(made) }.is_some_and(|new| new.comparable() == list.comparable());
+    // SAFETY: allocated by CreatePrivateObjectSecurityEx and freed once.
+    unsafe { DestroyPrivateObjectSecurity(&made) };
+    same
 }
 
 /// Whether the volume of `h` keeps access lists at all.

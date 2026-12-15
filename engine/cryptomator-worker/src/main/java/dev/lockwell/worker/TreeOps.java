@@ -113,6 +113,8 @@ final class TreeOps {
     private long damagedEntries;
     /** A single file copy: an existing destination is DESTINATION_EXISTS, never a name collision. */
     private boolean singleFile;
+    /** Whether closing a vault file can move its creation time ({@link #putCreatedBack}). Set in tests. */
+    boolean readingMovesCreated = MountProviders.Os.current() == MountProviders.Os.MAC;
 
     /** For a copy into a vault. */
     TreeOps(OpContext ctx) {
@@ -239,7 +241,7 @@ final class TreeOps {
                     pipeline.file(rel, times.modified(), (buf, read, check) -> {
                         try {
                             MessageDigest md = MasterkeyFiles.sha256();
-                            long size = copyFile(src, dst, md, direction, readStep, srcProbe, dstProbe, buf, read, check);
+                            long size = copyFile(src, dst, times, md, direction, readStep, srcProbe, dstProbe, buf, read, check);
                             setTimes(dst, times, dstProbe);
                             return new FileResult(size, HEX.formatHex(md.digest()));
                         } catch (WorkerException e) {
@@ -272,7 +274,7 @@ final class TreeOps {
             ctx.checkCancelled();
             MessageDigest md = MasterkeyFiles.sha256();
             long[] done = {0};
-            long size = copyFile(src, dst, md, direction, readStep, srcProbe, dstProbe, buffer, n -> {
+            long size = copyFile(src, dst, times, md, direction, readStep, srcProbe, dstProbe, buffer, n -> {
                 done[0] += n;
                 ctx.progress(files, bytes + done[0]);
             }, ctx::checkCancelled);
@@ -335,7 +337,7 @@ final class TreeOps {
                         pipeline.file(rel, attrs.lastModifiedTime(), (buf, read, check) -> {
                             try {
                                 MessageDigest md = MasterkeyFiles.sha256();
-                                long size = hashFile(path, md, probe, buf, read, check);
+                                long size = hashFile(path, Times.of(attrs), md, probe, buf, read, check);
                                 return new FileResult(size, HEX.formatHex(md.digest()));
                             } catch (WorkerException e) {
                                 if (!isSkippedDamage(e)) {
@@ -641,8 +643,9 @@ final class TreeOps {
      * read to {@code md}, and forces the copy to storage. {@code read} is told each chunk's size
      * for progress. {@code check} runs before {@code dst} is created and before every read, so a
      * job that comes back from stuck storage after its request was answered changes nothing more.
+     * {@code times} are the source's, for {@link #putCreatedBack}.
      */
-    private long copyFile(Path src, Path dst, MessageDigest md, Direction direction, Errors.Step readStep,
+    private long copyFile(Path src, Path dst, Times times, MessageDigest md, Direction direction, Errors.Step readStep,
                           Path srcProbe, Path dstProbe, ByteBuffer buffer, LongConsumer read, Check check)
             throws WorkerException {
         long total = 0;
@@ -692,12 +695,16 @@ final class TreeOps {
         } catch (IOException e) {
             // Thrown by close(). For the vault side this is where buffered ciphertext is written.
             throw Errors.io(e, Errors.Step.WRITE, dstProbe, "closing a file");
+        } finally {
+            if (direction == Direction.EXPORT) {
+                putCreatedBack(src, times);
+            }
         }
         return total;
     }
 
-    private long hashFile(Path path, MessageDigest md, Path probe, ByteBuffer buffer, LongConsumer read, Check check)
-            throws WorkerException {
+    private long hashFile(Path path, Times times, MessageDigest md, Path probe, ByteBuffer buffer, LongConsumer read,
+                          Check check) throws WorkerException {
         long total = 0;
         try (SeekableByteChannel in = openForRead(path, Errors.Step.READ_VAULT, probe)) {
             while (true) {
@@ -713,6 +720,8 @@ final class TreeOps {
             }
         } catch (IOException e) {
             throw Errors.io(e, Errors.Step.READ_VAULT, probe, "reading a file");
+        } finally {
+            putCreatedBack(path, times);
         }
         if (total == 0) {
             requireStoredEmpty(path, probe);
@@ -791,6 +800,28 @@ final class TreeOps {
             }
         } catch (IOException e) {
             throw Errors.io(e, Errors.Step.WRITE, probe, "setting a modification time");
+        }
+    }
+
+    /**
+     * macOS: gives a vault file that was just read the creation time back that it had before.
+     * When cryptofs closes a file, it sets the encrypted file's access time, and Java sets the
+     * last-modified time again with it. macOS then moves a creation time that is later than that
+     * back to it. A copied or downloaded file has such times, so without this it would lose its
+     * creation date to the check that follows every protect. Best effort, like the creation time
+     * in {@link #setTimes}.
+     */
+    private void putCreatedBack(Path vaultFile, Times times) {
+        if (!readingMovesCreated || times.created().compareTo(times.modified()) <= 0) {
+            return;
+        }
+        try {
+            BasicFileAttributeView view = Files.getFileAttributeView(vaultFile, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+            if (view != null) {
+                view.setTimes(null, null, times.created());
+            }
+        } catch (IOException | RuntimeException e) {
+            // Only the date is lost.
         }
     }
 

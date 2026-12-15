@@ -369,7 +369,8 @@ Request: `{"handle": "...", "sourceRoot": "..."}`.
   source's, to the millisecond.
 - Keeps creation times too, on the encrypted file or folder, where the platform and the file
   system can set one (Linux can't). That's best effort: it's never an error, no event reports it
-  and nothing verifies it.
+  and nothing verifies it. On macOS, closing a vault file that was only read can move its creation
+  time, so `exportTree`, `exportFile` and a `listTree` with hashes set it again afterwards.
 - Carries only the bytes and these 2 times. The read-only attribute, other DOS
   attributes and Unix permission bits aren't carried, and no request or event field holds
   them (`docs/limitations.md` section 10 says why).

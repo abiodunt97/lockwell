@@ -341,6 +341,9 @@ class TreeOpsParallelTest {
             OpContext ctx = new OpContext(1, new AtomicBoolean(), new Protocol(new ByteArrayOutputStream()));
             new TreeOps(ctx).copyTree(source, fs.getPath("/"), TreeOps.Direction.IMPORT, source, vault);
             checkTimes(times, fs.getPath("/"));
+            // Protecting a folder reads the copy back before the original is deleted.
+            new TreeOps(ctx, opened.sizes(), false).listTree(fs.getPath("/"), true, vault);
+            checkTimes(times, fs.getPath("/"));
             new TreeOps(ctx, opened.sizes(), false).copyTree(fs.getPath("/"), dest, TreeOps.Direction.EXPORT, vault, dest);
             checkTimes(times, dest);
 
@@ -348,6 +351,49 @@ class TreeOpsParallelTest {
             FileOps.exportFile(session, "copied.txt", dest.resolve("single.txt").toString(), ctx);
             assertEquals(times.get("copied.txt"), TreeOps.Times.of(Files.readAttributes(dest.resolve("single.txt"), BasicFileAttributes.class)));
         }
+    }
+
+    /**
+     * On macOS, closing a vault file that was only read moves a creation time that is later than
+     * the last-modified time back to it, as a copied or downloaded file has. Every way the worker
+     * reads a vault file puts it back.
+     */
+    @Test
+    @EnabledOnOs({OS.WINDOWS, OS.MAC})
+    void readingAVaultFileKeepsItsCreationTimeOnMacOs() throws Exception {
+        Path source = Files.createDirectory(tmp.resolve("source"));
+        Files.writeString(source.resolve("copied.txt"), "its content is older than the file itself");
+        Map<String, TreeOps.Times> times = Map.of("copied.txt",
+                new TreeOps.Times(FileTime.fromMillis(1_300_000_000_000L), FileTime.fromMillis(1_650_000_000_000L)));
+        TreeOps.setTimes(source.resolve("copied.txt"), times.get("copied.txt"), source);
+        Path vault = tmp.resolve("vault");
+        new VaultOps(new MasterkeyFiles(new SecureRandom())).initialize(vault, PASSWORD.clone());
+        HookedStorage storage = new HookedStorage();
+        storage.timesLikeMacOs = true;
+        OpContext ctx = new OpContext(1, new AtomicBoolean(), new Protocol(new ByteArrayOutputStream()));
+        try (CryptoFileSystem fs = storage.openVault(vault, PASSWORD.clone())) {
+            Path root = fs.getPath("/");
+            likeMacOs(ctx).copyTree(source, root, TreeOps.Direction.IMPORT, source, vault);
+            checkTimes(times, root);
+            likeMacOs(ctx).listTree(root, true, vault);
+            checkTimes(times, root);
+            Path dest = Files.createDirectory(tmp.resolve("dest"));
+            likeMacOs(ctx).copyTree(root, dest, TreeOps.Direction.EXPORT, vault, dest);
+            checkTimes(times, dest);
+            checkTimes(times, root);
+            Path single = Files.createDirectory(tmp.resolve("single"));
+            Path file = root.resolve("copied.txt");
+            likeMacOs(ctx).copyOneFile(file, single.resolve("copied.txt"), "copied.txt",
+                    TreeOps.Times.of(Files.readAttributes(file, BasicFileAttributes.class)), TreeOps.Direction.EXPORT, vault, single);
+            checkTimes(times, single);
+            checkTimes(times, root);
+        }
+    }
+
+    private static TreeOps likeMacOs(OpContext ctx) {
+        TreeOps ops = new TreeOps(ctx);
+        ops.readingMovesCreated = true;
+        return ops;
     }
 
     private static void checkTimes(Map<String, TreeOps.Times> times, Path root) throws IOException {

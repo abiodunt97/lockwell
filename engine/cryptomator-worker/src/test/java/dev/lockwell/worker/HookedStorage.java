@@ -30,9 +30,11 @@ import java.nio.file.PathMatcher;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.WatchService;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.FileAttributeView;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.UserPrincipalLookupService;
 import java.nio.file.spi.FileSystemProvider;
 import java.security.SecureRandom;
@@ -63,6 +65,11 @@ final class HookedStorage extends FileSystem {
     volatile Hook beforeChange = path -> { };
     /** A move that replaces a file deletes it first, like FAT, exFAT and some SMB servers do it. */
     volatile boolean replacesInTwoSteps;
+    /**
+     * Times like on macOS. A last-modified time before the creation time moves the creation time
+     * back to it, and Java sets the last-modified time again whenever it sets the access time.
+     */
+    volatile boolean timesLikeMacOs;
 
     private final FileSystem real = FileSystems.getDefault();
     private final Provider provider = new Provider();
@@ -249,6 +256,27 @@ final class HookedStorage extends FileSystem {
         return real.newWatchService();
     }
 
+    /** See {@link #timesLikeMacOs}. */
+    private record MacTimes(BasicFileAttributeView inner) implements BasicFileAttributeView {
+        @Override
+        public String name() {
+            return inner.name();
+        }
+
+        @Override
+        public BasicFileAttributes readAttributes() throws IOException {
+            return inner.readAttributes();
+        }
+
+        @Override
+        public void setTimes(FileTime modified, FileTime accessed, FileTime created) throws IOException {
+            BasicFileAttributes before = inner.readAttributes();
+            FileTime written = modified == null && accessed != null ? before.lastModifiedTime() : modified;
+            boolean movesBack = written != null && before.creationTime().compareTo(written) > 0;
+            inner.setTimes(written, accessed, created == null && movesBack ? written : created);
+        }
+    }
+
     private final class Provider extends FileSystemProvider {
         private final FileSystemProvider inner = real.provider();
 
@@ -359,7 +387,8 @@ final class HookedStorage extends FileSystem {
 
         @Override
         public <V extends FileAttributeView> V getFileAttributeView(Path path, Class<V> type, LinkOption... options) {
-            return inner.getFileAttributeView(path, type, options);
+            V view = inner.getFileAttributeView(path, type, options);
+            return timesLikeMacOs && type == BasicFileAttributeView.class ? type.cast(new MacTimes((BasicFileAttributeView) view)) : view;
         }
 
         @Override
