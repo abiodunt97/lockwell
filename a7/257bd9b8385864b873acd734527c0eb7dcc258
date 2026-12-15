@@ -1,0 +1,41 @@
+crates/storage/src/sys/windows.rs
+  s_2669cb3639b981::t_c1011c18d5c888 30-32,35-48,51,378,383-398,410,413,417-511,513-529,532-536
+docs/limitations.md
+  s_2669cb3639b981::t_0a9c5138b311de 214-215
+engine/cryptomator-worker/src/test/java/dev/lockwell/worker/HookedStorage.java
+  s_2669cb3639b981::t_c61b5eae47b989 33,37,68-72,259-279,390-391
+crates/storage/tests/scan.rs
+  s_2669cb3639b981::t_b18c3dbd176276 99-104,111-113,131-153
+engine/cryptomator-worker/src/test/java/dev/lockwell/worker/TreeOpsParallelTest.java
+  s_2669cb3639b981::t_c61b5eae47b989 344-346,356-397
+  s_2669cb3639b981::t_d6b799488c8c50 398
+engine/cryptomator-worker/src/main/java/dev/lockwell/worker/TreeOps.java
+  s_2669cb3639b981::t_929611a14255c8 244,277,340,646,648,698-701,706-707,723-724,806-825
+  s_2669cb3639b981::t_c61b5eae47b989 116-117
+  s_2669cb3639b981::t_5d8b72f7700944 826-827
+crates/storage/Cargo.toml
+  s_2669cb3639b981::t_c1011c18d5c888 28
+docs/engine-worker-protocol.md
+  s_2669cb3639b981::t_0a9c5138b311de 372-373
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a7257bd9b8385864b873acd734527c0eb7dcc258",
+  "prompts": {},
+  "humans": {
+    "h_c5f2cc788c4060": {
+      "author": "abiodunt <toluabiodun@outlook.com>"
+    }
+  },
+  "sessions": {
+    "s_2669cb3639b981": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "42a37a62-9a6a-4792-abb4-941d92fe0625",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "abiodunt <toluabiodun@outlook.com>"
+    }
+  }
+}
