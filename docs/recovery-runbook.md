@@ -79,8 +79,9 @@ Look in `.lockwell-data\<packageId>\coordination\`:
 | A `claim.released-<letters and digits>` folder | A claim that was being released when Lockwell stopped | Harmless. It can be deleted once no Lockwell device is using the item |
 | A `clock-probe-<letters and digits>` file | `recover-claim` writes it for a moment to read the share's clock (section 8), and stopped before it removed it | Harmless, it holds nothing. It can be deleted |
 | `txn.json` | An operation didn't finish | Open it in a text editor and note `kind` and `phase`, then read sections 4 to 6 for that kind before you go on |
+| `txn.json`, and the computer it names the operation of is gone | The operation can't be finished any more | Lockwell can clear it: section 8, "An operation whose computer is gone" |
 
-Don't delete the claim or the marker. You're only copying data, so you don't need to.
+Don't delete the claim or the marker by hand. You're only copying data, so you don't need to.
 
 ## 3. Recover with upstream Cryptomator
 
@@ -514,6 +515,14 @@ If you removed key files of the change by hand while `pending` says phase `commi
 file is left to tell whether the change happened. Recovery then goes by the passwords as
 you entered them: enter them in the right order.
 
+**The spare key file.** `masterkey.cryptomator.lockwell-spare` is a copy of the live key file
+([package-format-v1.md](package-format-v1.md), section 5.1.1). Lockwell uses it by itself when
+the live file is missing or unreadable. If Lockwell says that the spare accepts your password
+and the live file doesn't, first try the password you may have set in another program. If none
+works, copy the whole `vault` folder to a safe place, then in the item's `vault` folder rename
+`masterkey.cryptomator` to `masterkey.cryptomator.old` and copy the spare to
+`masterkey.cryptomator`.
+
 **Testing a key file with Cryptomator.** Cryptomator only reads the file named
 `masterkey.cryptomator`. To test a `lockwell-old-` or `lockwell-new-` file, copy the whole vault
 folder first, then in the **copy** rename that file to `masterkey.cryptomator` (replacing
@@ -595,13 +604,33 @@ Guided recovery:
 
 | It says | Why | What to do |
 | --- | --- | --- |
-| `RECOVERY_REQUIRED` (exit code 3): an operation on the item didn't finish | The package has a shared operation marker (`txn.json`), or this computer's journal has an unfinished operation for it | `lockwell pending`, then sections 4 to 6 |
+| `RECOVERY_REQUIRED` (exit code 3): an operation on the item didn't finish | This computer's journal has an unfinished operation for it | `lockwell pending`, then sections 4 to 6 |
 | `ITEM_BUSY`: the item is unlocked on this computer | This controller has it unlocked, or is unlocking or locking it right now | `lockwell lock <launcher>` |
 | `ITEM_BUSY`: a Lockwell drive is still mounted on this computer (`V:\`, for example) | A Lockwell drive (on macOS and Linux a session folder under Lockwell's mount folder) that no session of this controller accounts for. Its worker may still write to a vault, and which one can't be told | Close the programs that use that drive and wait until it's gone, then run `recover-claim` again |
 | `ITEM_BUSY`: the claim changed since it was inspected | The claim on the share isn't the one you were shown. Another device may have just unlocked the item | Run `recover-claim` again and read what it shows now |
 | `ITEM_BUSY`: the claim on the item was written N seconds ago | Something in the claim (its folder, `claim.json` or `heartbeat.json`) was written less than 3 minutes ago, whatever state the claim is in: a device may be using the item, or still unlocking it. A device writes its first heartbeat as it unlocks and then one every 30 seconds. The age is taken by the share's clock: `recover-claim` writes a small `clock-probe-` file next to the claim and compares the claim's times with that file's, then removes it. The times written inside the claim and its heartbeat count too, by that device's clock against this one's. Each time counts on its own: one far in the future (written while a clock was wrong) never hides another that's recent. A claim whose record is missing or unreadable (a newer Lockwell's, say) is no exception | Lock the item on that device. If it's off, or its clock is far ahead, wait 3 minutes and try again |
 | `ITEM_BUSY`: the claim's heartbeat couldn't be read | `heartbeat.json` couldn't be read at all (a disk or network error), so Lockwell can't tell whether a device uses the item | Try again in a moment. If it keeps failing, check the share |
 | `INVALID_SELECTION`: make sure no other device has the item open, then run `recover-claim` again with `--yes` | There's no terminal to ask in, and `--yes` wasn't given | Do steps 1 and 2, then run it in a terminal or with `--yes` |
+
+**An operation whose computer is gone.** A password change, a remove protection or a protect
+that was cut off leaves `coordination\txn.json` with the item, and the record to finish it only
+on the computer that ran it. Finish it there when that computer still works (`lockwell pending`,
+then sections 4 to 6). When it doesn't, or the item came from a backup made in the middle of the
+operation, any other computer can clear it: unlock the item in the Lockwell app and follow the
+page that opens, or run `lockwell recover-claim <launcher>`. It shows the operation and what it
+left behind, and after your confirmation it removes the marker and the claim. It deletes nothing
+else:
+
+- **Password change:** the item opens with the new password or with the one from before. Try both.
+- **Remove protection:** a package that was already moved to `.deleting-<operationId>` is put
+  back. A `<name>.lockwell-restoring-<operationId>` folder holds unencrypted files that may be
+  incomplete.
+- **Protect:** `<name>.lockwell-retired-<operationId>` is the unencrypted original.
+
+Open the item and check that everything is there before you delete any of these. It refuses while
+the marker or the claim was written in the last 3 minutes. If the first computer comes back,
+its `lockwell recover` finds that the operation was cleared, removes its own record and changes
+nothing else.
 
 A free item has nothing to clear: `recover-claim` says so and exits with `0`.
 
@@ -618,8 +647,7 @@ same record and token, or the same unreadable content). The claim folder is rena
 `claim.released-<letters and digits>`, checked once more and deleted. A `claim.released-*`
 folder left behind is harmless (section 2). The clear is written to the controller log
 (error codes and path tags only) and to the operation history in the local catalogue. The
-desktop app can call the same steps through the controller commands `inspectClaim` and
-`clearStaleClaim`.
+desktop app offers the same steps when you unlock an item that still counts as in use.
 
 Clearing a claim that's still in use can let 2 devices write the same vault at once and
 damage it. Without Lockwell: do steps 1 to 3, then delete the `claim` folder by hand.

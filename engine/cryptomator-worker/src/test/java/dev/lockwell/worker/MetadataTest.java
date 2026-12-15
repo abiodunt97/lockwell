@@ -50,7 +50,7 @@ class MetadataTest {
         vaultDir = tmp.resolve("vault");
         vaults.initialize(vaultDir, PASSWORD.clone());
         opened = vaults.authenticate(vaultDir, PASSWORD.clone());
-        session = new Session("0123456789abcdef0123456789abcdef", opened.fs(), vaultDir, opened.vaultId());
+        session = new Session("0123456789abcdef0123456789abcdef", vaultDir, opened);
     }
 
     @AfterEach
@@ -117,7 +117,9 @@ class MetadataTest {
             for (Path p : all.filter(Files::isRegularFile).toList()) {
                 String raw = new String(Files.readAllBytes(p), StandardCharsets.ISO_8859_1);
                 assertFalse(raw.contains("Renamed") || raw.contains("primaryName") || raw.contains("item.json"), p.toString());
-                assertFalse(vaultDir.relativize(p).toString().contains("lockwell"), "a clear name on disk");
+                // Next to the vault's folders there's the spare key file, which has Lockwell's name.
+                boolean item = p.startsWith(vaultDir.resolve("d"));
+                assertFalse(item && vaultDir.relativize(p).toString().contains("lockwell"), "a clear name on disk");
             }
         }
     }

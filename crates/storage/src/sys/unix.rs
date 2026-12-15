@@ -19,7 +19,7 @@ use std::time::SystemTime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::{DeleteBlocker, ExtraData, FileCheck, Observed, Persistent, RemoveFail, ScanFacts};
+use super::{DeleteBlocker, ExtraData, FileCheck, Observed, Others, Persistent, RemoveFail, ScanFacts};
 use crate::fsx::{EntryInfo, EntryType, changed_error, unsafe_path_error};
 
 /// macOS `SF_DATALESS`: an iCloud or File Provider file whose content isn't on disk.
@@ -217,6 +217,8 @@ fn scan_facts(path: &Path, check_permission: bool) -> io::Result<(EntryInfo, Sca
         flag: None,
         denied: None,
         has_eas: false,
+        hidden_or_system: false,
+        own_permissions: false,
         owned: meta.uid == euid(),
         sticky: meta.info.entry_type == EntryType::Dir && meta.mode & STICKY != 0,
     };
@@ -578,6 +580,17 @@ pub(crate) fn open_read_nofollow(path: &Path) -> io::Result<File> {
         return Err(changed_error("was replaced while it was being opened"));
     }
     Ok(file)
+}
+
+/// [`open_read_nofollow`]. macOS and Linux don't say who else has a file open, so a change
+/// is only found by comparing contents and times.
+pub(crate) fn open_read_alone(path: &Path, _others: Others) -> io::Result<File> {
+    open_read_nofollow(path)
+}
+
+/// Never: macOS and Linux rename a folder whoever has it open.
+pub(crate) fn folder_in_use(_path: &Path, _selection_root: bool) -> io::Result<bool> {
+    Ok(false)
 }
 
 pub(crate) fn create_dir_exclusive(path: &Path) -> io::Result<()> {

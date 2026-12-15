@@ -144,7 +144,9 @@ impl ErrorCode {
             ErrorCode::AuthFailedOrKeyMetadataInvalid => {
                 "The password is wrong or the item's key file is damaged. Try again. If the password is right, restore the item's .lockwell-data folder from a backup."
             }
-            ErrorCode::ItemBusy => "This item is in use or being changed on this or another device. Try again later.",
+            ErrorCode::ItemBusy => {
+                "Something is using this item, on this computer or another one. The details say what. Close it there, then try again. If Lockwell stopped while the item was unlocked (a crash, a power cut, a forced restart), clear the claim it left: in the Lockwell app, or with lockwell recover-claim and the item's launcher."
+            }
             ErrorCode::SourceChanged => {
                 "Files changed while Lockwell was working. Close every program using them and start again."
             }
@@ -163,7 +165,9 @@ impl ErrorCode {
                 "This item needs recovery before it can be used. The details say which kind. Finish an interrupted operation under Recovery in the Lockwell app, or with lockwell pending and lockwell recover. Clear a claim left behind with lockwell recover-claim and the item's launcher."
             }
             ErrorCode::Cancelled => "The operation was cancelled.",
-            ErrorCode::Internal => "Something unexpected went wrong. No data was deleted. Please report this issue.",
+            ErrorCode::Internal => {
+                "Something unexpected went wrong. Check under Recovery in the Lockwell app, or with lockwell pending, whether an operation needs to be finished. Please report this issue."
+            }
         }
     }
 
@@ -194,15 +198,53 @@ impl ErrorCode {
     }
 }
 
-/// [`ErrorCode::DependencyMissing`]'s action. A missing driver for showing unlocked files is
-/// the usual cause, so it's named, with where to get it. Only the Mac's desktop app can set one
-/// up itself.
+/// [`ErrorCode::DependencyMissing`]'s action when the missing part is Lockwell's own: its Java
+/// runtime, its engine worker or its controller. The driver that shows unlocked files has its
+/// own action, [`MOUNT_PROVIDER_MISSING_ACTION`], so this one never sends the user to a driver
+/// they already have.
+const DEPENDENCY_MISSING_ACTION: &str = "A part of Lockwell is missing or couldn't start. Try again. If it keeps happening, restart the computer, then reinstall Lockwell.";
+
+/// [`ErrorCode::DependencyMissing`]'s action when this computer has no driver that can show
+/// unlocked files ([`user_action_for`]). Only the Mac's desktop app can set one up itself.
 #[cfg(windows)]
-const DEPENDENCY_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, install WinFsp from https://winfsp.dev/rel/. If it's installed, reinstall Lockwell.";
+const MOUNT_PROVIDER_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, install WinFsp from https://winfsp.dev/rel/. If it's installed, reinstall Lockwell.";
 #[cfg(target_os = "macos")]
-const DEPENDENCY_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, Lockwell needs macFUSE: unlock the item in the Lockwell app, which offers to set it up. If it's set up, reinstall Lockwell.";
+const MOUNT_PROVIDER_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, Lockwell needs macFUSE: unlock the item in the Lockwell app, which offers to set it up. If it's set up, reinstall Lockwell.";
 #[cfg(not(any(windows, target_os = "macos")))]
-const DEPENDENCY_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, install FUSE 3 (the fuse3 package of your distribution). If it's installed, reinstall Lockwell.";
+const MOUNT_PROVIDER_MISSING_ACTION: &str = "A component Lockwell needs is missing. To unlock items, install FUSE 3 (the fuse3 package of your distribution). If it's installed, reinstall Lockwell.";
+
+/// The action for an error with this code and message. The same as [`ErrorCode::user_action`],
+/// except for a `DEPENDENCY_MISSING` error about the driver that shows unlocked files: every
+/// such message ends in [`MOUNT_PROVIDER_NEEDED`], and its action names the driver. A missing
+/// Java runtime or worker gets [`ErrorCode::user_action`]'s "reinstall Lockwell" instead.
+///
+/// A `VERIFICATION_FAILED` error about a file that's damaged inside the encrypted copy ends in
+/// [`DAMAGED_ITEM`], and its action says how to get the rest back. Trying again never helps.
+pub fn user_action_for(code: ErrorCode, message: &str) -> &'static str {
+    if code == ErrorCode::DependencyMissing && message.contains(MOUNT_PROVIDER_NEEDED) {
+        MOUNT_PROVIDER_MISSING_ACTION
+    } else if code == ErrorCode::ItemBusy && message.contains(OPEN_IN_A_PROGRAM) {
+        "Close the programs that use it, then try again."
+    } else if code == ErrorCode::UnsupportedFormat && message.contains(OTHER_VERSION_RUNNING) {
+        "Lock your items and stop the Lockwell that's running, then try again. Signing out and in again does both."
+    } else if code == ErrorCode::VerificationFailed && message.contains(DAMAGED_ITEM) {
+        "Something inside the item is damaged, and the encrypted copy was kept. Get the rest back: remove protection again and leave out what's damaged (the Lockwell app offers it, or lockwell restore --skip-damaged), or unlock the item and copy what you need. Look for the damaged file in a backup."
+    } else {
+        code.user_action()
+    }
+}
+
+/// In the details of an `ITEM_BUSY` error when a program on this computer has a file or folder
+/// open, so no claim and no other device is in the way.
+pub const OPEN_IN_A_PROGRAM: &str = "open in another program";
+
+/// In the details of an error when this program and the controller that runs are of different
+/// Lockwell versions.
+pub const OTHER_VERSION_RUNNING: &str = "another version of Lockwell is running in the background";
+
+/// How the details of an error end when a file or folder inside an item can't be decrypted,
+/// so nothing that reads the whole item can go on. The error names the entry.
+pub const DAMAGED_ITEM: &str = "it's damaged inside the encrypted copy";
 
 /// [`ErrorCode::MountFailed`]'s action: the driver that shows unlocked files, not Lockwell's
 /// settings, is what can be checked.
@@ -316,8 +358,9 @@ impl LwError {
         Self::new(code, format!("{context}: {}", describe_io(err)))
     }
 
+    /// The action shown with this error ([`user_action_for`]).
     pub fn user_action(&self) -> &'static str {
-        self.code.user_action()
+        user_action_for(self.code, &self.message)
     }
 }
 
@@ -417,14 +460,52 @@ mod tests {
         } else {
             "fuse3"
         };
-        for text in
-            [ErrorCode::DependencyMissing.user_action(), ErrorCode::MountFailed.user_action(), MOUNT_PROVIDER_NEEDED]
-        {
+        let no_driver = LwError::new(
+            ErrorCode::DependencyMissing,
+            format!("no local mount provider is available. {MOUNT_PROVIDER_NEEDED}"),
+        );
+        for text in [no_driver.user_action(), ErrorCode::MountFailed.user_action(), MOUNT_PROVIDER_NEEDED] {
             assert!(text.contains(driver), "{text}");
         }
         if cfg!(windows) {
             assert!(MOUNT_PROVIDER_NEEDED.contains("https://winfsp.dev/rel/"));
         }
+    }
+
+    /// A missing Java runtime once said to install WinFsp, which the user already had. Only
+    /// an error about the driver names it. Every other missing part says to reinstall.
+    #[test]
+    fn only_a_missing_driver_names_the_driver() {
+        let java = LwError::new(ErrorCode::DependencyMissing, "the bundled Java runtime wasn't found next to Lockwell");
+        let worker = LwError::new(ErrorCode::DependencyMissing, "the engine worker didn't start correctly (INTERNAL)");
+        for error in [&java, &worker] {
+            assert_eq!(error.user_action(), DEPENDENCY_MISSING_ACTION);
+        }
+        assert_eq!(ErrorCode::DependencyMissing.user_action(), DEPENDENCY_MISSING_ACTION);
+        for driver in ["WinFsp", "macFUSE", "FUSE"] {
+            assert!(!DEPENDENCY_MISSING_ACTION.contains(driver), "{driver}");
+        }
+        assert!(DEPENDENCY_MISSING_ACTION.contains("reinstall Lockwell"));
+        let no_driver =
+            LwError::new(ErrorCode::DependencyMissing, format!("no supported mount provider. {MOUNT_PROVIDER_NEEDED}"));
+        assert_eq!(no_driver.user_action(), MOUNT_PROVIDER_MISSING_ACTION);
+        // The driver's sentence only changes the action of a DEPENDENCY_MISSING error.
+        let busy = LwError::new(ErrorCode::ItemBusy, MOUNT_PROVIDER_NEEDED);
+        assert_eq!(busy.user_action(), ErrorCode::ItemBusy.user_action());
+    }
+
+    /// Audit 2026-12-15: "try again" never helps with a damaged file or another version's
+    /// controller, and an internal error can't promise that nothing was deleted.
+    #[test]
+    fn actions_fit_what_happened() {
+        let damaged = LwError::new(ErrorCode::VerificationFailed, format!("engine: reading a file. {DAMAGED_ITEM}"));
+        assert!(damaged.user_action().contains("--skip-damaged") && !damaged.user_action().contains("Try again"));
+        let other = LwError::new(ErrorCode::UnsupportedFormat, format!("{OTHER_VERSION_RUNNING}, so nothing was done"));
+        assert_ne!(other.user_action(), ErrorCode::UnsupportedFormat.user_action());
+        assert!(!ErrorCode::Internal.user_action().contains("No data was deleted"));
+        assert!(ErrorCode::ItemBusy.user_action().contains("lockwell recover-claim"));
+        let open = LwError::new(ErrorCode::ItemBusy, format!("C:\\a.txt is {OPEN_IN_A_PROGRAM}"));
+        assert_eq!(open.user_action(), "Close the programs that use it, then try again.");
     }
 
     #[test]
@@ -445,6 +526,9 @@ mod tests {
             assert!(!text.contains('\u{2014}'), "em dash in {code}");
             assert!(!text.contains(';'), "semicolon in {code}");
             assert!(!text.to_lowercase().contains("password") || code == ErrorCode::AuthFailedOrKeyMetadataInvalid);
+        }
+        for text in [MOUNT_PROVIDER_MISSING_ACTION, MOUNT_PROVIDER_NEEDED] {
+            assert!(!text.contains('\u{2014}') && !text.contains(';'), "{text}");
         }
     }
 

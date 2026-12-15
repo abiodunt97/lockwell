@@ -2,9 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Finder Sync extensions must run in the App Sandbox. The extension reads no files: it
-	     gets the selection from Finder and opens a lockwell:// request. -->
+	<!-- Finder Sync extensions must run in the App Sandbox. The extension gets the selection
+	     from Finder and opens a lockwell:// request. The only file it reads is the app's list of
+	     unlocked items, so a locked item offers Unlock and an unlocked one Lock. -->
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
+	<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+	<array>
+		<string>/Library/Application Support/Lockwell/unlocked-items.json</string>
+	</array>
 </dict>
 </plist>

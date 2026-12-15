@@ -5,16 +5,16 @@
 //! Client to controller, 1 request per frame:
 //!
 //! ```json
-//! {"v":1,"id":7,"command":{"openProtectedItem":{"path":"Z:\\Shared\\Personal.lwfolder","readOnly":false}}}
+//! {"v":2,"id":7,"command":{"openProtectedItem":{"path":"Z:\\Shared\\Personal.lwfolder","readOnly":false}}}
 //! ```
 //!
 //! Controller to client: 0 or more events, then exactly 1 final `ok` or `error` message, all
 //! carrying the request `id`:
 //!
 //! ```json
-//! {"v":1,"id":7,"message":{"event":{"progress":{"operationId":"...","progress":{...}}}}}
-//! {"v":1,"id":7,"message":{"ok":{"unlocked":{"session":{...}}}}}
-//! {"v":1,"id":7,"message":{"error":{"code":"ITEM_BUSY","userAction":"...","retry":"safe","message":"..."}}}
+//! {"v":2,"id":7,"message":{"event":{"progress":{"operationId":"...","progress":{...}}}}}
+//! {"v":2,"id":7,"message":{"ok":{"unlocked":{"session":{...}}}}}
+//! {"v":2,"id":7,"message":{"error":{"code":"ITEM_BUSY","userAction":"...","retry":"safe","message":"..."}}}
 //! ```
 //!
 //! Long operations (protect, change password, remove protection, recover) first send an
@@ -41,7 +41,7 @@
 use std::path::PathBuf;
 
 use lockwell_coordinator::{ClaimInfo, ClaimPurpose, ClaimStatus};
-use lockwell_core::{EngineVaultId, layout::DEFAULT_IDLE_TIMEOUT_SECS};
+use lockwell_core::EngineVaultId;
 use lockwell_core::{
     ErrorCode, InnerPath, ItemKind, ItemState, LwError, OperationId, OperationKind, PackageId, Progress, RetryPolicy,
     Secret, SessionId,
@@ -49,8 +49,10 @@ use lockwell_core::{
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The only protocol version this build speaks.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The only protocol version this build speaks. Raise it with every change that an older or
+/// newer build can't read: the types refuse unknown and missing fields. 2 since 2026-12-15
+/// (version 1 had the inactivity lock's fields, and none of the claim recovery's newer ones).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Longest list sent in one reply. Longer lists are cut and flagged. Lists are cut by size
 /// too ([`MAX_LIST_BYTES`]), so a reply always fits in 1 frame.
@@ -108,12 +110,9 @@ pub enum Command {
     /// item opens again from the existing mount, no second worker) or `needsPassword`.
     OpenProtectedItem(OpenArgs),
     Lock(LockArgs),
-    /// Keep an unlocked item unlocked: its idle time starts again and a pending automatic
-    /// lock is called off.
-    KeepUnlocked(LockArgs),
     LockAll {},
     ListSessions {},
-    /// What locks nobody asked for (inactivity, a lost claim, a maintenance step, a
+    /// What locks nobody asked for (after sleep, a lost claim, a maintenance step, a
     /// shutdown) have to tell the user: lost changes, or a session that ended without a clean
     /// lock. Kept until dismissed.
     ListLockNotices {},
@@ -157,7 +156,7 @@ pub enum Command {
 
 impl Command {
     /// Wire names of every command, in declaration order.
-    pub const NAMES: [&'static str; 29] = [
+    pub const NAMES: [&'static str; 28] = [
         "ping",
         "preflightProtect",
         "protectFolder",
@@ -166,7 +165,6 @@ impl Command {
         "inspectItem",
         "openProtectedItem",
         "lock",
-        "keepUnlocked",
         "lockAll",
         "listSessions",
         "listLockNotices",
@@ -200,7 +198,6 @@ impl Command {
             Command::InspectItem(_) => "inspectItem",
             Command::OpenProtectedItem(_) => "openProtectedItem",
             Command::Lock(_) => "lock",
-            Command::KeepUnlocked(_) => "keepUnlocked",
             Command::LockAll {} => "lockAll",
             Command::ListSessions {} => "listSessions",
             Command::ListLockNotices {} => "listLockNotices",
@@ -336,6 +333,11 @@ pub struct RemoveProtectionArgs {
     pub delete_package: bool,
     /// The user confirmed that this creates plaintext.
     pub acknowledged_plaintext: bool,
+    /// Restore what can be read and leave out files and folders that are damaged inside the
+    /// encrypted copy. The encrypted copy is always kept then: it's refused together with
+    /// `deletePackage`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_damaged: bool,
 }
 
 /// The user's choice in the guided recovery dialog.
@@ -362,8 +364,6 @@ pub struct RecoverArgs {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsUpdate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_session_lock: Option<bool>,
     /// Keep the unencrypted original after a lock by default (ADR-010).
@@ -437,6 +437,11 @@ pub struct ClearStaleClaimArgs {
     /// The user confirmed that no device has the item open and that no device still shows
     /// its unlocked drive or folder. Without it nothing is cleared.
     pub confirmed: bool,
+    /// The operation ID of `interruptedOperation` from `inspectClaim`, when there was one:
+    /// its marker is cleared too, and only while it's still this operation's. Never sent with
+    /// `clearConversionClaim`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_operation: Option<OperationId>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -623,10 +628,6 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         claim_taken_over: bool,
     },
-    /// The item stays unlocked, with its idle time started again.
-    KeptUnlocked {
-        session: SessionView,
-    },
     LockAll(LockAllView),
     Sessions {
         sessions: Vec<SessionView>,
@@ -726,11 +727,12 @@ pub struct ErrorReply {
 
 impl ErrorReply {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
             code,
-            user_action: code.user_action().to_owned(),
+            user_action: lockwell_core::error::user_action_for(code, &message).to_owned(),
             retry: code.retry_policy(),
-            message: message.into(),
+            message,
             rejection: None,
             operation_id: None,
             still_unlocked: Vec::new(),
@@ -797,6 +799,12 @@ pub enum OriginalView {
     /// Encrypted copy created. Original still exists at this path. Not full protection.
     Retained {
         path: PathBuf,
+        /// Set when Lockwell was asked to delete the original and kept it, or part of it,
+        /// because it changed while Lockwell worked or couldn't be read: what was kept and
+        /// why, for the user. What's at `path` may then be the only copy of the newest
+        /// changes, so never tell the user to delete it without showing this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed: Option<String>,
     },
 }
 
@@ -834,6 +842,10 @@ pub struct ClaimView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<ClaimPurpose>,
     pub description: String,
+    /// This computer made the claim (its device label matches), and the item isn't unlocked
+    /// here now: it's left over from a crash, a power cut or a forced restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this_device: bool,
 }
 
 /// A claim exactly as it was read from the share, for the guided stale claim recovery. A
@@ -898,6 +910,19 @@ pub struct ClaimRecoveryView {
     /// then clears it too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damaged_marker: Option<String>,
+    /// This computer made the claim (its device label matches).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this_device: bool,
+    /// An operation on the item that didn't finish, and that this computer has no record of:
+    /// it ran on another computer, or the item came from a backup. Only that computer can
+    /// finish it. Send its ID back with `clearStaleClaim` to clear its marker too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_operation: Option<MarkerView>,
+    /// Files and folders next to the launcher that `interruptedOperation` left. They may hold
+    /// unencrypted files, or the only whole copy. Clearing never touches them. At most
+    /// [`MAX_LIST_ENTRIES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftovers: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -952,6 +977,10 @@ pub struct MarkerView {
     pub operation_id: OperationId,
     pub kind: OperationKind,
     pub phase: String,
+    /// This computer has no record of the operation, so `listPendingOperations` doesn't list
+    /// it and `recover` can't finish it here. `inspectClaim` and `clearStaleClaim` can clear it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,14 +1023,6 @@ pub struct SessionView {
     pub notice: Option<String>,
     pub read_only: bool,
     pub unlocked_at_unix: u64,
-    /// Seconds since the item was last used: opened through Lockwell, or a file or folder
-    /// on its drive opened or closed (as of the last inactivity check). See
-    /// [`IDLE_DEFINITION`].
-    pub idle_secs: u64,
-    /// The item has been idle for its whole timeout and locks at this time (Unix seconds)
-    /// unless it's used or kept unlocked first. Absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_lock_at_unix: Option<u64>,
     /// A lock attempt is running right now.
     pub locking: bool,
     /// The last lock attempt left the item "Still unlocked / needs attention".
@@ -1030,7 +1051,7 @@ impl StillUnlocked {
             session_id,
             display_name: display_name.into(),
             code: err.code,
-            user_action: err.code.user_action().to_owned(),
+            user_action: err.user_action().to_owned(),
             message: err.message.clone(),
         }
     }
@@ -1082,7 +1103,7 @@ impl EndedSession {
             session_id,
             display_name: display_name.into(),
             code: err.code,
-            user_action: err.code.user_action().to_owned(),
+            user_action: err.user_action().to_owned(),
             message: err.message.clone(),
         }
     }
@@ -1151,6 +1172,19 @@ pub struct RemovedView {
     /// the restored file that holds them (`<file name>.lockwell-extra-files`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_files: Option<PathBuf>,
+    /// Files and folders left out because they're damaged (`skipDamaged`). Absent when none were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged: Option<DamagedView>,
+}
+
+/// What a remove protection with `skipDamaged` left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DamagedView {
+    pub total: u64,
+    /// Their paths inside the item, cut to what fits in the reply. Decrypted names: shown to
+    /// the user, never logged.
+    pub names: Vec<InnerPath>,
 }
 
 /// A row of the local catalogue. Not authoritative: the launcher on disk is.
@@ -1164,9 +1198,6 @@ pub struct KnownItem {
     pub launcher: PathBuf,
     pub display_name: String,
     pub last_seen_unix: u64,
-    /// Preferred lock policy: an idle timeout for this item. Absent means the global one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1200,23 +1231,10 @@ pub struct RecoveredView {
     pub message: String,
 }
 
-/// What "idle" means for the inactivity lock. Sent with the settings so the UI shows the
-/// real behaviour (plan section 6.4).
-pub const IDLE_DEFINITION: &str = "Idle time counts from the last time the item was used: a file or folder on \
-its drive opened or closed, or the item opened through Lockwell. A file that stays open counts as in use. A program \
-that keeps unsaved changes in memory without touching the drive isn't seen, so save your work. Time the computer \
-slept counts as idle time. Every 30 seconds Lockwell checks for idle items. An idle item first shows a warning and \
-locks about a minute later, unless it's used \
-or kept unlocked first. If files are busy, it stays unlocked and Lockwell tries again later. A lock is never \
-forced. A timeout of 0 turns the automatic lock off.";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsView {
-    pub idle_timeout_secs: u64,
     pub lock_on_session_lock: bool,
-    /// Always [`IDLE_DEFINITION`].
-    pub idle_definition: String,
     /// True when `lock_on_session_lock` can take effect: the controller locks every item once
     /// it notices that the computer woke from sleep. A screen that's only locked isn't noticed
     /// (docs/limitations.md). A client shows the setting off while this is false.
@@ -1242,9 +1260,7 @@ pub struct SettingsView {
 impl Default for SettingsView {
     fn default() -> Self {
         Self {
-            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             lock_on_session_lock: true,
-            idle_definition: IDLE_DEFINITION.to_owned(),
             session_events_supported: false,
             keep_original: false,
             sync_folders: SyncFolderPolicy::ReadOnly,
@@ -1325,7 +1341,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request, DecodeError> {
             error: Box::new(ErrorReply::rejected(
                 Rejection::UnsupportedVersion,
                 ErrorCode::UnsupportedFormat,
-                format!("protocol version {v} isn't supported, this controller speaks version {PROTOCOL_VERSION}"),
+                format!(
+                    "{} (protocol version {PROTOCOL_VERSION}, not {v}), so nothing was done",
+                    lockwell_core::error::OTHER_VERSION_RUNNING
+                ),
             )),
         });
     }
@@ -1488,7 +1507,6 @@ mod tests {
                 sync_edit: None,
             }),
             Command::Lock(LockArgs { session_id: SessionId::new_random() }),
-            Command::KeepUnlocked(LockArgs { session_id: SessionId::new_random() }),
             Command::LockAll {},
             Command::ListSessions {},
             Command::ListLockNotices {},
@@ -1509,6 +1527,7 @@ mod tests {
                 destination_name: Some("Restored".into()),
                 delete_package: true,
                 acknowledged_plaintext: true,
+                skip_damaged: false,
             }),
             Command::ListKnownItems {},
             Command::ListPendingOperations {},
@@ -1520,7 +1539,6 @@ mod tests {
             }),
             Command::GetSettings {},
             Command::UpdateSettings(SettingsUpdate {
-                idle_timeout_secs: Some(600),
                 lock_on_session_lock: Some(false),
                 keep_original: Some(true),
                 sync_folders: None,
@@ -1534,6 +1552,7 @@ mod tests {
                 path: path(),
                 observed: ObservedClaim::Held { record: held_record() },
                 confirmed: true,
+                interrupted_operation: None,
             }),
             Command::ShowReminder(PathArgs { path: path() }),
             Command::SetReminder(SetReminderArgs {
@@ -1546,6 +1565,7 @@ mod tests {
                 path: folder(),
                 observed: ObservedClaim::Unreadable { reason: "claim record isn't valid".into() },
                 confirmed: true,
+                interrupted_operation: None,
             }),
         ]
     }
@@ -1603,6 +1623,14 @@ mod tests {
             description: "a claim exists but its record is missing".into(),
             last_seen_unix: Some(1_700_000_000),
             damaged_marker: None,
+            this_device: true,
+            interrupted_operation: Some(MarkerView {
+                operation_id: OperationId::new_random(),
+                kind: OperationKind::ChangePassword,
+                phase: "staged".into(),
+                elsewhere: true,
+            }),
+            leftovers: vec![path()],
         });
         let back: Reply = serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert_eq!(back, reply);
@@ -1712,11 +1740,11 @@ mod tests {
     fn optional_password_may_be_absent_or_null() {
         let p = serde_json::to_string(&path()).unwrap();
         for body in [format!(r#"{{"path":{p}}}"#), format!(r#"{{"path":{p},"password":null,"readOnly":true}}"#)] {
-            let frame = format!(r#"{{"v":1,"id":2,"command":{{"openProtectedItem":{body}}}}}"#);
+            let frame = format!(r#"{{"v":2,"id":2,"command":{{"openProtectedItem":{body}}}}}"#);
             let Command::OpenProtectedItem(args) = decode_request(frame.as_bytes()).unwrap().command else { panic!() };
             assert!(args.password.is_none());
         }
-        let frame = format!(r#"{{"v":1,"id":2,"command":{{"openProtectedItem":{{"path":{p},"password":"pw"}}}}}}"#);
+        let frame = format!(r#"{{"v":2,"id":2,"command":{{"openProtectedItem":{{"path":{p},"password":"pw"}}}}}}"#);
         let Command::OpenProtectedItem(args) = decode_request(frame.as_bytes()).unwrap().command else { panic!() };
         assert_eq!(args.password.unwrap().expose_str(), "pw");
         assert!(!args.read_only);
@@ -1724,12 +1752,13 @@ mod tests {
 
     #[test]
     fn wrong_version_is_a_typed_rejection() {
-        let err = decode_request(br#"{"v":2,"id":5,"command":{"ping":{}}}"#).unwrap_err();
+        let err = decode_request(br#"{"v":1,"id":5,"command":{"ping":{}}}"#).unwrap_err();
         let DecodeError::Rejected { id, error } = err else { panic!("{err:?}") };
         assert_eq!(id, 5);
         assert_eq!(error.rejection, Some(Rejection::UnsupportedVersion));
         assert_eq!(error.code, ErrorCode::UnsupportedFormat);
-        assert_eq!(error.user_action, ErrorCode::UnsupportedFormat.user_action());
+        assert!(error.message.contains("another version of Lockwell"), "{}", error.message);
+        assert!(error.user_action.contains("stop the Lockwell that's running"), "{}", error.user_action);
         // A newer client's unknown command is still answered with the version problem.
         let err = decode_request(br#"{"v":0,"id":6,"command":{"teleport":{}}}"#).unwrap_err();
         assert!(
@@ -1739,12 +1768,12 @@ mod tests {
 
     #[test]
     fn unknown_command_is_a_typed_rejection() {
-        let err = decode_request(br#"{"v":1,"id":7,"command":{"formatDisk":{"drive":"C"}}}"#).unwrap_err();
+        let err = decode_request(br#"{"v":2,"id":7,"command":{"formatDisk":{"drive":"C"}}}"#).unwrap_err();
         let DecodeError::Rejected { id, error } = err else { panic!("{err:?}") };
         assert_eq!(id, 7);
         assert_eq!(error.rejection, Some(Rejection::UnknownCommand));
         assert!(error.message.contains("formatDisk"));
-        let err = decode_request(br#"{"v":1,"id":8,"command":{"bad name; rm -rf":{}}}"#).unwrap_err();
+        let err = decode_request(br#"{"v":2,"id":8,"command":{"bad name; rm -rf":{}}}"#).unwrap_err();
         let DecodeError::Rejected { error, .. } = err else { panic!() };
         assert!(!error.message.contains("rm -rf"), "{}", error.message);
     }
@@ -1752,17 +1781,17 @@ mod tests {
     #[test]
     fn invalid_arguments_never_echo_values() {
         // The password ended up in a boolean field by mistake.
-        let frame = r#"{"v":1,"id":9,"command":{"openProtectedItem":{"path":"x","readOnly":"hunter2-secret"}}}"#;
+        let frame = r#"{"v":2,"id":9,"command":{"openProtectedItem":{"path":"x","readOnly":"hunter2-secret"}}}"#;
         let DecodeError::Rejected { error, .. } = decode_request(frame.as_bytes()).unwrap_err() else { panic!() };
         assert_eq!(error.rejection, Some(Rejection::InvalidArguments));
         assert!(!error.message.contains("hunter2"), "{}", error.message);
         // Unknown fields are refused.
-        let frame = r#"{"v":1,"id":9,"command":{"ping":{"extra":1}}}"#;
+        let frame = r#"{"v":2,"id":9,"command":{"ping":{"extra":1}}}"#;
         assert!(matches!(decode_request(frame.as_bytes()), Err(DecodeError::Rejected { .. })));
-        let frame = r#"{"v":1,"id":9,"command":{"ping":{}},"extra":true}"#;
+        let frame = r#"{"v":2,"id":9,"command":{"ping":{}},"extra":true}"#;
         assert!(matches!(decode_request(frame.as_bytes()), Err(DecodeError::Rejected { .. })));
         // Bad identifiers are refused.
-        let frame = r#"{"v":1,"id":9,"command":{"lock":{"sessionId":"../../etc"}}}"#;
+        let frame = r#"{"v":2,"id":9,"command":{"lock":{"sessionId":"../../etc"}}}"#;
         assert!(matches!(decode_request(frame.as_bytes()), Err(DecodeError::Rejected { .. })));
     }
 
@@ -1772,13 +1801,13 @@ mod tests {
             &b"not json"[..],
             b"[1,2,3]",
             b"{}",
-            br#"{"v":1}"#,
-            br#"{"v":1,"id":-1,"command":{"ping":{}}}"#,
+            br#"{"v":2}"#,
+            br#"{"v":2,"id":-1,"command":{"ping":{}}}"#,
             br#"{"v":"1","id":1,"command":{"ping":{}}}"#,
-            br#"{"v":1,"id":1}"#,
-            br#"{"v":1,"id":1,"command":{}}"#,
-            br#"{"v":1,"id":1,"command":{"ping":{},"lockAll":{}}}"#,
-            br#"{"v":1,"id":1,"command":{"ping":{}}"#,
+            br#"{"v":2,"id":1}"#,
+            br#"{"v":2,"id":1,"command":{}}"#,
+            br#"{"v":2,"id":1,"command":{"ping":{},"lockAll":{}}}"#,
+            br#"{"v":2,"id":1,"command":{"ping":{}}"#,
             b"\xff\xfe",
         ] {
             assert!(
@@ -1815,7 +1844,7 @@ mod tests {
                 files: 1,
                 dirs: 2,
                 bytes: 3,
-                original: OriginalView::Retained { path: path() },
+                original: OriginalView::Retained { path: path(), changed: Some("kept".into()) },
                 warnings: vec!["w".into()],
                 warnings_total: 1,
             }))),
@@ -1861,14 +1890,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_definition_follows_writing_rules() {
-        assert!(!IDLE_DEFINITION.contains(';'));
-        assert!(!IDLE_DEFINITION.contains('\u{2014}'));
-        assert!(IDLE_DEFINITION.contains("opened or closed"));
-        assert!(IDLE_DEFINITION.contains("save your work"));
-    }
-
-    #[test]
     fn truncate_list_flags_cuts() {
         assert_eq!(truncate_list(vec![1, 2, 3], 5), (vec![1, 2, 3], false));
         assert_eq!(truncate_list(vec![1, 2, 3], 2), (vec![1, 2], true));
@@ -1891,7 +1912,7 @@ mod tests {
         let frame = serde_json::to_vec(&Request::new(42, every_command().remove(2))).unwrap();
         assert_eq!(request_id(&frame), Some(42));
         assert_eq!(request_id(br#"{"v":9,"id":7,"command":{"future":{"x":1}}}"#), Some(7));
-        assert_eq!(request_id(br#"{"v":1,"command":{"ping":{}}}"#), None);
+        assert_eq!(request_id(br#"{"v":2,"command":{"ping":{}}}"#), None);
         assert_eq!(request_id(b"not json"), None);
     }
 
@@ -1916,14 +1937,14 @@ mod tests {
     #[test]
     fn launch_defaults_to_true_and_can_be_turned_off() {
         let p = serde_json::to_string(&path()).unwrap();
-        let frame = format!(r#"{{"v":1,"id":2,"command":{{"openProtectedItem":{{"path":{p}}}}}}}"#);
+        let frame = format!(r#"{{"v":2,"id":2,"command":{{"openProtectedItem":{{"path":{p}}}}}}}"#);
         let Command::OpenProtectedItem(args) = decode_request(frame.as_bytes()).unwrap().command else { panic!() };
         assert!(args.launch, "an older client still gets the file manager");
-        let frame = format!(r#"{{"v":1,"id":2,"command":{{"openProtectedItem":{{"path":{p},"launch":false}}}}}}"#);
+        let frame = format!(r#"{{"v":2,"id":2,"command":{{"openProtectedItem":{{"path":{p},"launch":false}}}}}}"#);
         let Command::OpenProtectedItem(args) = decode_request(frame.as_bytes()).unwrap().command else { panic!() };
         assert!(!args.launch);
         // Strict like every other field: a string isn't a flag.
-        let frame = format!(r#"{{"v":1,"id":2,"command":{{"openProtectedItem":{{"path":{p},"launch":"no"}}}}}}"#);
+        let frame = format!(r#"{{"v":2,"id":2,"command":{{"openProtectedItem":{{"path":{p},"launch":"no"}}}}}}"#);
         let DecodeError::Rejected { error, .. } = decode_request(frame.as_bytes()).unwrap_err() else { panic!() };
         assert_eq!(error.rejection, Some(Rejection::InvalidArguments));
     }
@@ -1933,31 +1954,33 @@ mod tests {
         // The default: the original is deleted after verification (ADR-010).
         assert!(!SettingsView::default().keep_original);
         let view: SettingsView = serde_json::from_value(serde_json::json!({
-            "idleTimeoutSecs": 900, "lockOnSessionLock": true, "idleDefinition": IDLE_DEFINITION,
+            "lockOnSessionLock": true,
             "sessionEventsSupported": false, "keepOriginal": true,
         }))
         .unwrap();
         assert!(view.keep_original);
         assert_eq!(serde_json::to_value(&view).unwrap()["keepOriginal"], true);
         // A round trip, and an update that leaves it out doesn't change it.
-        let frame = br#"{"v":1,"id":4,"command":{"updateSettings":{"keepOriginal":true}}}"#;
+        let frame = br#"{"v":2,"id":4,"command":{"updateSettings":{"keepOriginal":true}}}"#;
         let Command::UpdateSettings(update) = decode_request(frame).unwrap().command else { panic!() };
         assert_eq!(update, SettingsUpdate { keep_original: Some(true), ..Default::default() });
         assert_eq!(serde_json::to_string(&update).unwrap(), r#"{"keepOriginal":true}"#);
-        let frame = br#"{"v":1,"id":4,"command":{"updateSettings":{"idleTimeoutSecs":600}}}"#;
+        let frame = br#"{"v":2,"id":4,"command":{"updateSettings":{"lockOnSessionLock":false}}}"#;
         let Command::UpdateSettings(update) = decode_request(frame).unwrap().command else { panic!() };
         assert_eq!(update.keep_original, None);
         // A bad value or a misspelt name is refused, never read as "off".
         for bad in [
-            &br#"{"v":1,"id":4,"command":{"updateSettings":{"keepOriginal":"yes"}}}"#[..],
-            br#"{"v":1,"id":4,"command":{"updateSettings":{"keepOriginal":1}}}"#,
-            br#"{"v":1,"id":4,"command":{"updateSettings":{"keepOriginals":true}}}"#,
+            &br#"{"v":2,"id":4,"command":{"updateSettings":{"keepOriginal":"yes"}}}"#[..],
+            br#"{"v":2,"id":4,"command":{"updateSettings":{"keepOriginal":1}}}"#,
+            br#"{"v":2,"id":4,"command":{"updateSettings":{"keepOriginals":true}}}"#,
+            // There's no idle timer, so a client that still sets one is told, not ignored.
+            br#"{"v":2,"id":4,"command":{"updateSettings":{"idleTimeoutSecs":600}}}"#,
         ] {
             let DecodeError::Rejected { error, .. } = decode_request(bad).unwrap_err() else { panic!() };
             assert_eq!(error.rejection, Some(Rejection::InvalidArguments));
         }
         let missing = serde_json::json!({
-            "idleTimeoutSecs": 900, "lockOnSessionLock": true, "idleDefinition": IDLE_DEFINITION,
+            "lockOnSessionLock": true,
             "sessionEventsSupported": false,
         });
         assert!(serde_json::from_value::<SettingsView>(missing).is_err(), "a reply always says which policy applies");
@@ -2005,7 +2028,7 @@ mod tests {
     fn touch_id_unlock_is_off_unless_a_reply_says_otherwise() {
         assert!(!SettingsView::default().touch_id_unlock);
         let without: SettingsView = serde_json::from_value(serde_json::json!({
-            "idleTimeoutSecs": 900, "lockOnSessionLock": true, "idleDefinition": IDLE_DEFINITION,
+            "lockOnSessionLock": true,
             "sessionEventsSupported": false, "keepOriginal": false,
         }))
         .unwrap();
@@ -2018,18 +2041,18 @@ mod tests {
     #[test]
     fn file_commands_have_their_own_names_and_strict_arguments() {
         let p = serde_json::to_string(&file_path()).unwrap();
-        let frame = format!(r#"{{"v":1,"id":3,"command":{{"preflightProtectFile":{{"path":{p}}}}}}}"#);
+        let frame = format!(r#"{{"v":2,"id":3,"command":{{"preflightProtectFile":{{"path":{p}}}}}}}"#);
         let Command::PreflightProtectFile(args) = decode_request(frame.as_bytes()).unwrap().command else { panic!() };
         assert_eq!(args.path, file_path());
         let frame = format!(
-            r#"{{"v":1,"id":3,"command":{{"protectFile":{{"path":{p},"password":"{PW}","confirmation":"{PW}","keepOriginal":false,"acknowledgedQuiescence":true}}}}}}"#
+            r#"{{"v":2,"id":3,"command":{{"protectFile":{{"path":{p},"password":"{PW}","confirmation":"{PW}","keepOriginal":false,"acknowledgedQuiescence":true}}}}}}"#
         );
         let Command::ProtectFile(args) = decode_request(frame.as_bytes()).unwrap().command else { panic!() };
         assert!(args.password.ct_eq(&args.confirmation));
         assert!(!args.keep_original && args.acknowledged_quiescence);
         // An unknown field is refused, and the password isn't echoed.
         let frame = format!(
-            r#"{{"v":1,"id":3,"command":{{"protectFile":{{"path":{p},"password":"{PW}","confirmation":"{PW}","keepOriginal":false,"acknowledgedQuiescence":true,"kind":"file"}}}}}}"#
+            r#"{{"v":2,"id":3,"command":{{"protectFile":{{"path":{p},"password":"{PW}","confirmation":"{PW}","keepOriginal":false,"acknowledgedQuiescence":true,"kind":"file"}}}}}}"#
         );
         let DecodeError::Rejected { error, .. } = decode_request(frame.as_bytes()).unwrap_err() else { panic!() };
         assert_eq!(error.rejection, Some(Rejection::InvalidArguments));
@@ -2049,8 +2072,6 @@ mod tests {
             notice: Some("The protected file opened in its folder.".into()),
             read_only: false,
             unlocked_at_unix: 1,
-            idle_secs: 0,
-            auto_lock_at_unix: None,
             locking: false,
             needs_attention: None,
             needs_attention_message: None,
@@ -2080,9 +2101,11 @@ mod tests {
             restored: file_path(),
             package: PackageView::Deleted {},
             extra_files: Some(path()),
+            damaged: Some(DamagedView { total: 3, names: vec![InnerPath::new("a/b.txt")] }),
         };
         let json = serde_json::to_value(&removed).unwrap();
         assert!(json["extraFiles"].is_string(), "{json}");
+        assert_eq!(json["damaged"], serde_json::json!({"total": 3, "names": ["a/b.txt"]}));
         assert_eq!(serde_json::from_value::<RemovedView>(json).unwrap(), removed);
         let none = RemovedView { extra_files: None, ..removed };
         assert!(serde_json::to_value(&none).unwrap().get("extraFiles").is_none());

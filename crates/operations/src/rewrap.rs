@@ -191,6 +191,17 @@ fn resume(
         return Err(LwError::new(ErrorCode::InvalidSelection, "the pending operation is not a password change"));
     }
     let item = resolve_change(&record)?;
+    if maintenance::cleared_elsewhere(&item, &record)? {
+        ctx.journal.complete(op)?;
+        return Ok(RecoveryOutcome {
+            operation_id: op,
+            state: ItemState::Locked,
+            message: format!(
+                "{}. The item opens with the new password or with the one from before",
+                maintenance::CLEARED_ELSEWHERE
+            ),
+        });
+    }
     let held = maintenance::check_claim(&item, &record)?;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
     cancel.check()?;

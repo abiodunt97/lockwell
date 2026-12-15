@@ -567,6 +567,22 @@ pub fn open_with_default_app(path: &Path) -> LwResult<()> {
     platform::open(path)
 }
 
+/// Open an https web page in the user's default browser. Callers pass only Lockwell's own
+/// fixed addresses (its licence and its source code), never one from a page or a file.
+pub fn open_web_page(url: &'static str) -> LwResult<()> {
+    check_web_page(url)?;
+    platform::open(Path::new(url))
+}
+
+/// Every check [`open_web_page`] makes before it hands the address to the OS.
+fn check_web_page(url: &str) -> LwResult<()> {
+    let host = url.strip_prefix("https://").unwrap_or_default();
+    if host.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') {
+        return Err(LwError::new(ErrorCode::InvalidSelection, "only https web pages open in the browser"));
+    }
+    Ok(())
+}
+
 /// Every check [`open_with_default_app`] makes before it hands the path to the OS.
 pub fn check_openable_file(path: &Path) -> LwResult<()> {
     require_absolute(path)?;
@@ -833,6 +849,23 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_https_addresses_open_in_the_browser() {
+        assert!(check_web_page("https://www.gnu.org/licenses/agpl-3.0.html").is_ok());
+        for url in [
+            "",
+            "https://",
+            "http://example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\notepad.exe",
+            "https://example.com/a b",
+            "https://example.com/\"x\"",
+            "https://example.com/\n",
+        ] {
+            assert!(check_web_page(url).is_err(), "{url:?} is refused");
+        }
+    }
 
     #[test]
     fn windows_refusal_list() {

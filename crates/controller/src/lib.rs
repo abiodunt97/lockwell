@@ -1,5 +1,6 @@
 //! Per-user Lockwell controller and identity-checked local protocol.
 
+mod awake;
 pub mod backend;
 pub mod catalogue;
 pub mod client;

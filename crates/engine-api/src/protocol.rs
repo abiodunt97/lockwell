@@ -91,10 +91,15 @@ pub enum RequestOp<'a> {
     ListTree {
         handle: &'a str,
         hashes: bool,
+        /// Report damaged items as such and go on, instead of failing at the first.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        skip_damaged: bool,
     },
     ExportTree {
         handle: &'a str,
         dest_root: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        skip_damaged: bool,
     },
     ImportFile {
         handle: &'a str,
@@ -359,6 +364,9 @@ pub struct EntryEvent {
     pub mtime_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// The item can't be decrypted, so it was left out. Only with `skipDamaged`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub damaged: bool,
 }
 
 /// An event, tagged by its `event` field.
@@ -500,6 +508,9 @@ pub struct WireCapabilities {
     /// `setReadOnly` (protocol section 4.19).
     #[serde(default)]
     pub read_only_switch: bool,
+    /// `listTree` and `exportTree` take `skipDamaged`.
+    #[serde(default)]
+    pub skip_damaged: bool,
     #[serde(default)]
     pub mount: bool,
     #[serde(default)]
@@ -527,6 +538,9 @@ pub struct InitializeResult {
 pub struct AuthenticateResult {
     pub handle: String,
     pub engine_vault_id: EngineVaultId,
+    /// The key file was missing or damaged, and the worker put its spare copy in its place.
+    #[serde(default)]
+    pub key_file_restored: bool,
 }
 
 /// Result of `importTree`, `listTree`, `exportTree`, `importFile` and `exportFile`.
@@ -536,6 +550,9 @@ pub struct TreeResult {
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,
+    /// Entries reported as damaged. `files` and `dirs` count them too.
+    #[serde(default)]
+    pub damaged_entries: u64,
 }
 
 /// The `{}` result. Extra fields are ignored.
@@ -741,11 +758,11 @@ mod tests {
                 json!({"v":1,"id":3,"op":"importTree","handle":"h","sourceRoot":"/src"}),
             ),
             (
-                Request::new(4, RequestOp::ListTree { handle: "h", hashes: true }),
+                Request::new(4, RequestOp::ListTree { handle: "h", hashes: true, skip_damaged: false }),
                 json!({"v":1,"id":4,"op":"listTree","handle":"h","hashes":true}),
             ),
             (
-                Request::new(5, RequestOp::ExportTree { handle: "h", dest_root: "/dst" }),
+                Request::new(5, RequestOp::ExportTree { handle: "h", dest_root: "/dst", skip_damaged: false }),
                 json!({"v":1,"id":5,"op":"exportTree","handle":"h","destRoot":"/dst"}),
             ),
             (Request::new(6, RequestOp::Close { handle: "h" }), json!({"v":1,"id":6,"op":"close","handle":"h"})),
@@ -937,14 +954,14 @@ mod tests {
     fn writing_operations_are_marked() {
         let writes = [
             RequestOp::ImportTree { handle: "h", source_root: "/s" },
-            RequestOp::ExportTree { handle: "h", dest_root: "/d" },
+            RequestOp::ExportTree { handle: "h", dest_root: "/d", skip_damaged: false },
             RequestOp::ImportFile { handle: "h", source_file: "/s", dest_path: InnerStr("a") },
             RequestOp::ExportFile { handle: "h", src_path: InnerStr("a"), dest_file: "/d" },
             RequestOp::WriteMetadata { handle: "h", path: InnerStr(".lockwell/a"), json: InnerStr("{}") },
         ];
         assert!(writes.iter().all(RequestOp::writes_data));
         let reads = [
-            RequestOp::ListTree { handle: "h", hashes: true },
+            RequestOp::ListTree { handle: "h", hashes: true, skip_damaged: false },
             RequestOp::ReadMetadata { handle: "h", path: InnerStr(".lockwell/a") },
             RequestOp::Hello,
         ];
@@ -1017,7 +1034,7 @@ mod tests {
     #[test]
     fn result_examples_decode() {
         let hello: HelloResult = serde_json::from_str(
-            r#"{"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.8.0","javaVersion":"25.0.5",
+            r#"{"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.12.1","javaVersion":"25.0.5",
  "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,"exportTree":true,
                  "rewrap":true,"importFile":true,"exportFile":true,"metadata":true,"mountRoot":true,
                  "mount":true,"mountProviders":["WinFsp"]}}"#,
@@ -1045,7 +1062,7 @@ mod tests {
         assert!(serde_json::from_str::<ReadMetadataResult>(r#"{"json": 7}"#).is_err());
 
         let tree: TreeResult = serde_json::from_str(r#"{"files": 3, "dirs": 2, "bytes": 99}"#).unwrap();
-        assert_eq!(tree, TreeResult { files: 3, dirs: 2, bytes: 99 });
+        assert_eq!(tree, TreeResult { files: 3, dirs: 2, bytes: 99, damaged_entries: 0 });
         let _: EmptyResult = serde_json::from_str("{}").unwrap();
         let fin: RewrapFinishResult = serde_json::from_str(r#"{"oldPasswordRejected": true}"#).unwrap();
         assert!(fin.old_password_rejected);

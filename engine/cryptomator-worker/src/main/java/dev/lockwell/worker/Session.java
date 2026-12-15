@@ -16,6 +16,15 @@ final class Session {
     final CryptoFileSystem fs;
     final Path vaultDir;
     final String vaultId;
+    /** The sizes an encrypted file of this vault can have. */
+    final StoredSizes sizes;
+    /** The live key file's bytes when the password of this handle was checked against them. */
+    final byte[] checkedKeyFile;
+    /**
+     * True once a request left a file job behind that storage never answered. The vault can't be
+     * closed then: closing waits for that job.
+     */
+    boolean stuck;
     Mount mount;
     String provider;
     Path mountPoint;
@@ -42,11 +51,17 @@ final class Session {
      */
     boolean forceUnmount;
 
-    Session(String handle, CryptoFileSystem fs, Path vaultDir, String vaultId) {
+    Session(String handle, Path vaultDir, VaultOps.Opened opened) {
+        this(handle, opened.fs(), vaultDir, opened.vaultId(), opened.sizes(), opened.keyFile());
+    }
+
+    Session(String handle, CryptoFileSystem fs, Path vaultDir, String vaultId, StoredSizes sizes, byte[] checkedKeyFile) {
         this.handle = handle;
         this.fs = fs;
         this.vaultDir = vaultDir;
         this.vaultId = vaultId;
+        this.sizes = sizes;
+        this.checkedKeyFile = checkedKeyFile;
     }
 
     boolean isMounted() {

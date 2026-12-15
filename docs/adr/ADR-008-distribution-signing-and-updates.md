@@ -1,6 +1,7 @@
 # ADR-008: Distribution, signing and update policy
 
-- **Status:** Proposed. Blocked by ADR-002 (licensing).
+- **Status:** Proposed, partly decided (see "Decisions made" below). ADR-002 (licensing)
+  is Accepted.
 - **Date:** 2026-12-04
 - **Plan sections:** 4.4, 15, 16
 
@@ -53,8 +54,8 @@ won't break an open session or a vault, and that uninstalling won't delete their
   codes and times. Paths and IDs are redacted by default and the user can inspect an
   export first. Never contents, inner names, passwords or keys. No telemetry by default.
 - User documentation: first use, NAS setup, native integration, lock compared with
-  permanent removal, moving the 2-part object, password changes, metadata leaks, busy
-  auto-lock, backups, recovery without the app, uninstall and issue reporting.
+  permanent removal, moving the 2-part object, password changes, metadata leaks, a busy
+  lock, backups, recovery without the app, uninstall and issue reporting.
 
 ### Security review
 
@@ -66,12 +67,55 @@ A security review is required before general availability (release gate 3).
 - Signing needs certificates and developer accounts per OS.
 - Update logic has to coordinate with the controller's session state.
 
+## Decisions made (2026-12-12)
+
+The product owner chose, for the first installers:
+
+- **Java is bundled**, trimmed with jlink to the modules the worker uses. Nobody installs
+  Java for Lockwell.
+- **WinFsp is included** in the Windows setup program, and installed only when the user
+  says yes. A silent install never installs it.
+- **Windows installs for all users** in `C:\Program Files\Lockwell`, an ASCII path. The
+  File Explorer entries stay per user, written by `register-shell` as the signed-in user.
+- **1 installer per OS**: an NSIS setup program on Windows, a `.pkg` on macOS, and a
+  self-extracting `.run` on Linux. `scripts/build-installer.ps1` and
+  `scripts/build-installer.sh` build them, and the packaging notes for each OS describe them.
+
+Before an installer replaces or removes Lockwell's files, it checks whether Lockwell runs
+from them. If it does, it asks, then locks every item and stops Lockwell, or stops itself.
+
+## Decisions made (2026-12-13)
+
+- **Releases come from GitHub Actions.** `.github/workflows/release.yml` builds every
+  installer (Windows x64, macOS on Apple silicon and Intel, Linux x86_64 and aarch64) and
+  puts them in a draft GitHub release with `SHA256SUMS.txt`, the SBOMs, `LICENSE.txt` and
+  `NOTICE.md`. The maintainer publishes the draft by hand. Since 2026-12-15 it runs
+  after every merge into `main`, chooses the version and tags the commit it built. A version
+  tag pushed by hand starts it too.
+  [docs/releasing.md](../releasing.md) has the steps.
+- **macOS: Developer ID and notarisation.** The product owner has an Apple Developer Program
+  membership. The build scripts sign with the hardened runtime and notarise the package
+  when the signing variables are set, and the release workflow sets them from its secrets
+  (packaging/macos/README.md, "Signing and notarisation").
+- **Windows: SignPath Foundation**, free code signing for open source projects, once it
+  approves Lockwell's application. Its certificate names SignPath Foundation as the
+  publisher. Until then the setup program isn't signed and SmartScreen warns.
+- **Linux: checksums.** `SHA256SUMS.txt` in each release. No package signing key yet.
+
+The licensing gate's checklist ([licensing-gate.md](../licensing-gate.md)) still applies
+before a release is published.
+
 ## Decision needed from the product owner
 
 - [ ] Signing identities: Windows code signing (and MSIX or sparse package identity),
-      Apple Developer ID with notarisation, Linux package signing keys.
+      Apple Developer ID with notarisation, Linux package signing keys. Partly decided
+      (2026-12-13): Apple Developer ID, SignPath Foundation for Windows once approved, and
+      checksums for Linux. The sparse package identity for the compact Windows 11 menu
+      waits for a Windows certificate.
 - [ ] Distribution channels per OS (website download, package repositories, stores).
+      Partly decided (2026-12-13): GitHub releases.
 - [ ] Update mechanism and whether updates are automatic, prompted or manual.
-- [ ] Whether the Java runtime is bundled and trimmed or required separately.
+- [x] Whether the Java runtime is bundled and trimmed or required separately: bundled
+      and trimmed (2026-12-12).
 - [ ] Whether an offline installer is offered.
 - [ ] Who runs the security review and when.

@@ -41,6 +41,15 @@ impl RemoveFail {
     }
 }
 
+/// Who else may have a file open while Lockwell reads it ([`open_read_alone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Others {
+    /// Programs that only read it.
+    Readers,
+    /// No program at all.
+    Nobody,
+}
+
 /// What a file must still be when it is deleted: the file that was scanned and verified,
 /// not one that replaced it or changed since. Checked on the handle (Windows) or through
 /// the directory descriptor (Unix) that deletes it.
@@ -157,6 +166,10 @@ pub(crate) struct ScanFacts {
     /// Windows: the entry has NTFS extended attributes, read on the handle the scan opened
     /// anyway, so only those entries are opened again to list them.
     pub(crate) has_eas: bool,
+    /// Windows: the entry has the hidden or the system attribute.
+    pub(crate) hidden_or_system: bool,
+    /// Windows: the entry has permissions that were set on it, not only inherited ones.
+    pub(crate) own_permissions: bool,
     /// This account owns the entry. Always true on Windows.
     pub(crate) owned: bool,
     /// A folder with the sticky bit: only the owner of an entry in it (or of the folder) may
@@ -174,6 +187,8 @@ impl ScanFacts {
         flag: None,
         denied: None,
         has_eas: false,
+        hidden_or_system: false,
+        own_permissions: false,
         owned: true,
         sticky: false,
     };

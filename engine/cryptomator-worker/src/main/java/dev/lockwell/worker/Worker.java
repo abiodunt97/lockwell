@@ -254,6 +254,7 @@ final class Worker {
         caps.put("mountActivity", true);
         caps.put("failedWrites", true);
         caps.put("readOnlySwitch", true);
+        caps.put("skipDamaged", true);
         caps.put("mount", !names.isEmpty());
         caps.put("mountProviders", names);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -286,10 +287,13 @@ final class Worker {
             Passwords.wipe(password);
         }
         String handle = newHandle();
-        sessions.put(handle, new Session(handle, opened.fs(), vaultDir, opened.vaultId()));
+        sessions.put(handle, new Session(handle, vaultDir, opened));
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("handle", handle);
         result.put("engineVaultId", opened.vaultId());
+        if (opened.keyFileRestored()) {
+            result.put("keyFileRestored", true);
+        }
         return result;
     }
 
@@ -323,13 +327,15 @@ final class Worker {
         } catch (IOException e) {
             throw Errors.io(e, Errors.Step.READ_VAULT, s.vaultDir, "checking the vault root");
         }
-        return new TreeOps(ctx).copyTree(source, root, TreeOps.Direction.IMPORT, source, s.vaultDir);
+        return noticingStuckJobs(s, ctx, () -> new TreeOps(ctx)
+                .copyTree(source, root, TreeOps.Direction.IMPORT, source, s.vaultDir));
     }
 
     private Map<String, Object> listTree(Request r, OpContext ctx) throws WorkerException {
         Session s = session(r);
         boolean hashes = r.bool("hashes", false);
-        return new TreeOps(ctx).listTree(s.fs.getPath("/"), hashes, s.vaultDir);
+        return noticingStuckJobs(s, ctx, () -> new TreeOps(ctx, s.sizes, r.bool("skipDamaged", false))
+                .listTree(s.fs.getPath("/"), hashes, s.vaultDir));
     }
 
     private Map<String, Object> exportTree(Request r, OpContext ctx) throws WorkerException {
@@ -343,7 +349,23 @@ final class Worker {
         } catch (IOException e) {
             throw Errors.io(e, Errors.Step.WRITE, dest.getParent(), "creating destRoot");
         }
-        return new TreeOps(ctx).copyTree(s.fs.getPath("/"), dest, TreeOps.Direction.EXPORT, s.vaultDir, dest);
+        return noticingStuckJobs(s, ctx, () -> new TreeOps(ctx, s.sizes, r.bool("skipDamaged", false))
+                .copyTree(s.fs.getPath("/"), dest, TreeOps.Direction.EXPORT, s.vaultDir, dest));
+    }
+
+    /** A walk of a tree. */
+    @FunctionalInterface
+    private interface Walk {
+        Map<String, Object> run() throws WorkerException;
+    }
+
+    /** Runs {@code walk}, and marks the session when it left a file job stuck in storage. */
+    private static Map<String, Object> noticingStuckJobs(Session s, OpContext ctx, Walk walk) throws WorkerException {
+        try {
+            return walk.run();
+        } finally {
+            s.stuck |= ctx.hasStuckJob();
+        }
     }
 
     private Map<String, Object> close(Request r) throws WorkerException {
@@ -417,8 +439,13 @@ final class Worker {
 
     private Map<String, Object> mount(Request r) throws WorkerException {
         Session s = session(r);
-        return MountOps.mount(s, r.string("mountPoint"), r.bool("readOnly", false), r.optionalString("volumeName"),
+        boolean readOnly = r.bool("readOnly", false);
+        Map<String, Object> result = MountOps.mount(s, r.string("mountPoint"), readOnly, r.optionalString("volumeName"),
                 r.optionalString("root"), providers());
+        if (!readOnly) {
+            VaultOps.refreshSpareBestEffort(s);
+        }
+        return result;
     }
 
     private Map<String, Object> importFile(Request r, OpContext ctx) throws WorkerException {
@@ -509,6 +536,11 @@ final class Worker {
 
     private void closeSession(Session s) throws WorkerException {
         sessions.remove(s.handle);
+        if (s.stuck) {
+            // Closing would wait for the job that storage never answered. The key goes with the
+            // process, which the client ends next.
+            throw new WorkerException(ErrorCode.NETWORK_UNAVAILABLE, "storage stopped responding, so the vault wasn't closed");
+        }
         try {
             s.fs.close();
         } catch (IOException e) {

@@ -8,6 +8,10 @@ use crate::framing::{FRAME_TIMEOUT, FrameError, read_frame, write_frame};
 use crate::protocol::{Command, Event, PROTOCOL_VERSION, Reply, Request, ServerFrame, ServerMessage};
 use crate::transport::{ConnectError, Endpoint, connect};
 
+/// How long a controller that was just started gets to answer. The first start after the
+/// computer did can take many seconds: the disk is busy and virus scanners look at the program.
+const START_WAIT: Duration = Duration::from_secs(30);
+
 /// Starts the controller when nothing listens on its endpoint.
 type Starter = Box<dyn Fn() -> LwResult<()> + Send + Sync>;
 
@@ -30,7 +34,7 @@ impl Client {
     }
 
     pub async fn wait_ready(&self, start: impl FnOnce() -> LwResult<()>) -> LwResult<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + START_WAIT;
         let mut start = Some(start);
         loop {
             match connect(&self.endpoint).await {
@@ -44,7 +48,10 @@ impl Client {
                 Err(ConnectError::Busy) => {}
             }
             if Instant::now() >= deadline {
-                return Err(LwError::new(ErrorCode::DependencyMissing, "the local controller did not become ready"));
+                return Err(LwError::new(
+                    ErrorCode::DependencyMissing,
+                    "Lockwell's background controller didn't start in time",
+                ));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -209,6 +216,25 @@ enum Failed {
     Other(LwError),
 }
 
+/// Only the version of a controller's message.
+#[derive(serde::Deserialize)]
+struct VersionProbe {
+    v: u32,
+}
+
+/// The controller that runs is of another Lockwell version, so it refused the request before
+/// it did anything.
+fn other_version() -> LwError {
+    LwError::new(
+        ErrorCode::UnsupportedFormat,
+        format!(
+            "{}, so nothing was done. Close its windows and run lockwell shutdown from its program folder, or sign \
+             out and in again. That locks every item",
+            lockwell_core::error::OTHER_VERSION_RUNNING
+        ),
+    )
+}
+
 /// Send the request and read the answer. The request is dropped (and its secrets wiped)
 /// as soon as it was sent, and kept for another try when it couldn't be sent.
 ///
@@ -240,12 +266,16 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 format!("controller reply interrupted: {error}"),
             ))
         })?;
+        // The version first: another version's messages may not parse at all.
+        if let Ok(VersionProbe { v }) = serde_json::from_slice(&raw)
+            && v != PROTOCOL_VERSION
+        {
+            return Err(Failed::Other(other_version()));
+        }
         let frame: ServerFrame = serde_json::from_slice(&raw)
             .map_err(|_| Failed::Other(LwError::internal("controller returned an invalid message")))?;
-        if frame.v != PROTOCOL_VERSION || frame.id != 1 {
-            return Err(Failed::Other(LwError::internal(
-                "controller returned an unexpected protocol version or request ID",
-            )));
+        if frame.id != 1 {
+            return Err(Failed::Other(LwError::internal("controller returned an unexpected request ID")));
         }
         match frame.message {
             ServerMessage::Event(event) => on_event(event),
@@ -269,6 +299,30 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCode::ItemBusy, "{error}");
         assert!(request.is_some(), "kept for another try");
+    }
+
+    /// Audit 2026-12-15, finding 15: a controller of another version says so, instead of an
+    /// internal error after the item was already unlocked.
+    #[tokio::test]
+    async fn another_versions_controller_is_named() {
+        for answer in [
+            r#"{"v":1,"id":1,"message":{"error":{"code":"UNSUPPORTED_FORMAT"}}}"#,
+            r#"{"v":3,"id":1,"message":{"somethingNew":{}}}"#,
+        ] {
+            let (mut ours, mut theirs) = tokio::io::duplex(64 * 1024);
+            let controller = tokio::spawn(async move {
+                read_frame(&mut theirs, Some(Duration::from_secs(5)), Duration::from_secs(5)).await.unwrap();
+                let value: serde_json::Value = serde_json::from_str(answer).unwrap();
+                write_frame(&mut theirs, &value, FRAME_TIMEOUT).await.unwrap();
+            });
+            let mut request = Some(Request::new(1, Command::Ping {}));
+            let Err(Failed::Other(error)) = exchange(&mut ours, &mut request, &mut |_| {}).await else {
+                panic!("expected another version's answer");
+            };
+            controller.await.unwrap();
+            assert_eq!(error.code, ErrorCode::UnsupportedFormat, "{error}");
+            assert!(error.message.contains("another version of Lockwell"), "{error}");
+        }
     }
 
     #[tokio::test]

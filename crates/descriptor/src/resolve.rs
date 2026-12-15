@@ -16,6 +16,8 @@ use crate::schema::{Descriptor, parse};
 pub const VAULT_CONFIG_FILE: &str = "vault.cryptomator";
 /// Cryptomator master key file inside `vault/`. Opaque to this crate.
 pub const MASTERKEY_FILE: &str = "masterkey.cryptomator";
+/// The engine's spare copy of the key file, byte for byte the live one.
+pub const MASTERKEY_SPARE_FILE: &str = "masterkey.cryptomator.lockwell-spare";
 
 /// A launcher whose descriptor is valid and whose payload directories exist as real
 /// directories, checked without following links.
@@ -160,7 +162,8 @@ pub(crate) fn read_error(path: &Path, err: &io::Error) -> ReadFailure {
 ///    one inside the one before it.
 /// 2. `vault/vault.cryptomator` and `vault/masterkey.cryptomator` must be regular files:
 ///    missing gives `PAYLOAD_MISSING`, a link or non-file gives `PATH_UNSAFE`. Their
-///    contents aren't read. They belong to the engine.
+///    contents aren't read. They belong to the engine. A missing key file is accepted while
+///    its spare copy ([`MASTERKEY_SPARE_FILE`]) is there: the engine restores it from that.
 /// 3. `coordination/` is optional. A real directory sets `coordination_present`, a link
 ///    or non-directory there gives `PATH_UNSAFE`.
 ///
@@ -178,8 +181,13 @@ pub fn load(path: &Path) -> LwResult<ResolvedPackage> {
     check_payload_entry(&layout.data_root, EntryType::Dir)?;
     check_payload_entry(&layout.package_dir, EntryType::Dir)?;
     check_payload_entry(&layout.vault_dir, EntryType::Dir)?;
-    for name in [VAULT_CONFIG_FILE, MASTERKEY_FILE] {
-        check_payload_entry(&layout.vault_dir.join(name), EntryType::File)?;
+    check_payload_entry(&layout.vault_dir.join(VAULT_CONFIG_FILE), EntryType::File)?;
+    match check_payload_entry(&layout.vault_dir.join(MASTERKEY_FILE), EntryType::File) {
+        // The engine puts the spare copy in its place when the password opens it.
+        Err(e) if e.code == ErrorCode::PayloadMissing => {
+            check_payload_entry(&layout.vault_dir.join(MASTERKEY_SPARE_FILE), EntryType::File).map_err(|_| e)?;
+        }
+        checked => checked?,
     }
     let coordination_present = match check_payload_entry(&layout.coordination_dir, EntryType::Dir) {
         Ok(()) => true,

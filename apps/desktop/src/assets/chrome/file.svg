@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+  <!-- Lockwell file. The turned corner shades the engraved lines on the face. -->
+  <defs>
+    <linearGradient id="face" x1="0" y1=".2" x2="1" y2=".86">
+      <stop stop-color="#becad5"/>
+      <stop offset=".26" stop-color="#fff"/>
+      <stop offset=".51" stop-color="#e0e7ed"/>
+      <stop offset=".80" stop-color="#a6b3c0"/>
+      <stop offset="1" stop-color="#f3f8fc"/>
+    </linearGradient>
+    <linearGradient id="fold" x1=".12" y1=".87" x2=".65" y2=".30">
+      <stop stop-color="#adb9c5"/>
+      <stop offset=".62" stop-color="#fff"/>
+      <stop offset="1" stop-color="#9aa8b6"/>
+    </linearGradient>
+    <path id="lines" d="M12 18.5h16m-16 5h16m-16 5h10"/>
+  </defs>
+  <path fill="url(#face)" stroke="#485562" d="M6.5 34V6L9 3.5h14L33.5 14v20L31 36.5H9z"/>
+  <path fill="none" stroke="#fff" d="M7.5 33.5v-27l2-2H23m9.5 10v19l-2 2h-21"/>
+  <path fill="url(#fold)" stroke="#54626f" stroke-linejoin="round" d="m23 3.5 10.5 10.5H25l-2-2z"/>
+  <use href="#lines" stroke="#fff" transform="translate(0 1)"/>
+  <use href="#lines" stroke="#5e6a77"/>
+</svg>

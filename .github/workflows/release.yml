@@ -1,0 +1,562 @@
+name: Release
+
+# Builds the installer for each OS, then puts them all in a draft GitHub release with
+# SHA256SUMS.txt, the SBOMs, LICENSE.txt and NOTICE.md. Nothing is public until a maintainer
+# checks the draft and presses Publish. How to cut a release: docs/releasing.md.
+#
+# It runs in 3 cases:
+#
+# - A merge into main. It chooses the version itself: the one in the files when no release has
+#   reached it yet, otherwise the newest release with its last number raised by 1
+#   (scripts/release_version.py). main only takes pull requests, so a raised number isn't
+#   pushed there. It goes in a commit on top of the merge, and that commit is what gets built
+#   and, once every installer is there, tagged v<version>.
+# - A version tag pushed by hand. The tag must match the version in the files.
+# - By hand, with an existing tag, to build that tag again (after fixing this workflow on
+#   main, say). The sources come from the tag, this file from the branch it runs on.
+#
+# The tag a merge makes doesn't start this workflow a second time: GitHub starts no runs for
+# what a workflow does with its own token.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The version tag to build, such as v0.1.0. It must exist already."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The JDK the installers' Java runtime is made from: Eclipse Temurin 25.0.5.1+2, published
+  # on 2026-11-18, the version docs/dev-setup.md uses. The SHA-256 of each archive is in the
+  # build matrix below, from Adoptium's API and checked against the release's .sha256.txt
+  # files on 2026-12-13. Change the version, the file names and the SHA-256 values together.
+  JDK_VERSION: "25.0.5.1+2"
+
+# Action pinning: the same SHAs as ci.yml, which explains the rules. Release builds use no
+# cache, so nothing a pull request's build left behind can end up in an installer.
+
+jobs:
+  version:
+    name: choose the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # To store the commit that raises the version. Only git, gh and Lockwell's own script
+      # run in this job.
+      contents: write
+    outputs:
+      tag: ${{ steps.choose.outputs.tag }}
+      version: ${{ steps.choose.outputs.version }}
+      # The commit every other job builds. On a merge, the tag doesn't exist until the end.
+      commit: ${{ steps.raise.outputs.commit || steps.choose.outputs.commit }}
+      # "true" when there's something to build.
+      release: ${{ steps.choose.outputs.release }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the tag, or the merged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge's own commit, not "main", which may have moved on while this run waited.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref_type == 'tag' && github.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Choose the version
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Empty on a merge into main.
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          # Stops here when the files don't all name the same version.
+          files="$(python3 -B -I scripts/release_version.py check)"
+          commit="$(git rev-parse HEAD)"
+          release=true
+          if [ -n "$TAG" ]; then
+            version="$files"
+            if [ "$TAG" != "v$version" ]; then
+              echo "::error::the tag is $TAG, but the files say $version. Delete the tag, and tag v$version instead (docs/releasing.md)."
+              exit 1
+            fi
+          else
+            tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")')"
+            version="$(python3 -B -I scripts/release_version.py next <<< "$tags")"
+            latest="$(python3 -B -I scripts/release_version.py latest <<< "$tags")"
+            # When this run is started again after it made its release: the newest tag is on
+            # this merge, or on the commit that raised the version on top of it.
+            if [ -n "$latest" ]; then
+              released="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$latest" --jq '.sha, .parents[0].sha')"
+              if grep -qxF "$commit" <<< "$released"; then
+                release=false
+                version="${latest#v}"
+                echo "::notice::This merge is released as $latest already. To build it again, run this workflow by hand with that tag."
+              fi
+            fi
+            TAG="v$version"
+          fi
+          if [ "$release" = true ]; then echo "::notice::Building Lockwell $version"; fi
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "files=$files"
+            echo "commit=$commit"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+
+      # Through GitHub's API, so it needs no branch: the commit stays out of sight until the
+      # release job tags it, and nothing is left behind when a build fails.
+      - name: Raise the version on top of the merge
+        id: raise
+        if: steps.choose.outputs.release == 'true' && steps.choose.outputs.version != steps.choose.outputs.files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.choose.outputs.version }}
+        run: |
+          python3 -B -I scripts/release_version.py set "$VERSION"
+          api="repos/$GITHUB_REPOSITORY/git"
+          git add -u
+          files='[]'
+          for file in $(git diff --cached --name-only); do
+            blob="$(git cat-file blob ":$file" | base64 -w0 | jq -R '{content: ., encoding: "base64"}' | gh api "$api/blobs" --input - --jq .sha)"
+            files="$(jq -c --arg path "$file" --arg sha "$blob" '. + [{path: $path, mode: "100644", type: "blob", sha: $sha}]' <<< "$files")"
+          done
+          tree="$(jq -n --arg base "$(git rev-parse 'HEAD^{tree}')" --argjson tree "$files" '{base_tree: $base, tree: $tree}' | gh api "$api/trees" --input - --jq .sha)"
+          # Git names a tree after its content, so this proves GitHub has exactly these files.
+          if [ "$tree" != "$(git write-tree)" ]; then
+            echo "::error::GitHub stored other files than the ones here"
+            exit 1
+          fi
+          commit="$(jq -n --arg message "Lockwell $VERSION" --arg tree "$tree" --arg parent "$(git rev-parse HEAD)" '{message: $message, tree: $tree, parents: [$parent]}' | gh api "$api/commits" --input - --jq .sha)"
+          echo "Lockwell $VERSION is commit $commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  # npm, Cargo and Maven run third-party code here, and the app's startup cache runs the worker.
+  # So this job never sees a secret. macOS packages are signed in package-macos, below.
+  build:
+    name: installer (${{ matrix.name }})
+    needs: version
+    # The jobs after this one need it, so they're skipped with it.
+    if: needs.version.outputs.release == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            id: windows-x64
+            runner: windows-2025
+            jdk-file: OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip
+            jdk-sha256: 849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b
+          - name: macOS Apple silicon
+            id: macos-arm64
+            runner: macos-15
+            jdk-file: OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz
+            jdk-sha256: 248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b
+          - name: macOS Intel
+            id: macos-x64
+            runner: macos-15-intel
+            jdk-file: OpenJDK25U-jdk_x64_mac_hotspot_25.0.5.1_2.tar.gz
+            jdk-sha256: b4b96fb7b9babd1b4faab1238e1835d0d7dd77b0690d220643c749a9ac00db36
+          # The oldest Ubuntu GitHub still runs, so the programs need the oldest glibc (2.35):
+          # they then run on Ubuntu 22.04, Debian 12, Fedora 36 and later. GitHub stops
+          # running Ubuntu 22.04 on 2027-04-17. Move both entries to 24.04 before then.
+          - name: Linux x64
+            id: linux-x64
+            runner: ubuntu-22.04
+            jdk-file: OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
+            jdk-sha256: 760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0
+          - name: Linux arm64
+            id: linux-arm64
+            runner: ubuntu-22.04-arm
+            jdk-file: OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz
+            jdk-sha256: c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the release's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        run: |
+          channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::no channel found in rust-toolchain.toml"
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.toolchain.outputs.channel }}
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-04
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # Into ~/.jdks, where the build scripts look first, and as JAVA_HOME (for Maven) and PATH.
+      - name: Install JDK ${{ env.JDK_VERSION }} (Temurin)
+        env:
+          JDK_FILE: ${{ matrix.jdk-file }}
+          JDK_SHA256: ${{ matrix.jdk-sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/$JDK_FILE"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-${JDK_VERSION/+/%2B}/$JDK_FILE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+          else
+            actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          fi
+          if [ "$actual" != "$JDK_SHA256" ]; then
+            echo "::error::$JDK_FILE has SHA-256 $actual, not the pinned $JDK_SHA256"
+            exit 1
+          fi
+          mkdir -p "$HOME/.jdks"
+          case "$JDK_FILE" in
+            *.zip) unzip -q "$archive" -d "$HOME/.jdks" ;;
+            *) tar -xzf "$archive" -C "$HOME/.jdks" ;;
+          esac
+          rm -f "$archive"
+          home="$HOME/.jdks/jdk-$JDK_VERSION"
+          if [ -d "$home/Contents/Home" ]; then home="$home/Contents/Home"; fi
+          if [ ! -d "$home/bin" ]; then
+            echo "::error::the JDK isn't where it should be: $home"
+            ls -la "$HOME/.jdks"
+            exit 1
+          fi
+          "$home/bin/java" -version
+          bin="$home/bin"
+          if [ "$RUNNER_OS" = Windows ]; then
+            home="$(cygpath -w "$home")"
+            bin="$(cygpath -w "$bin")"
+          fi
+          echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # Tauri's webview on Linux is WebKitGTK, as in ci.yml.
+      - name: Install the Linux desktop build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev
+
+      - name: Show tool versions
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+          java -version
+          mvn -v
+
+      # GitHub's Windows runners run every program as administrator, which Lockwell's release
+      # build refuses (threat model T9), so "lockwell.exe doctor" can't check the layout here.
+      - name: Build the setup program (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -SkipCheck
+          exit $LASTEXITCODE
+
+      # In a tar file, because an artifact loses links and the programs' execute permission.
+      - name: Build the app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          bash scripts/build-installer.sh --app-only
+          tar -C target/installer/macos -czf target/installer/Lockwell-app.tar.gz Lockwell.app
+
+      - name: Upload the app (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-${{ matrix.id }}
+          path: target/installer/Lockwell-app.tar.gz
+          if-no-files-found: error
+
+      - name: Build the .run file (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/build-installer.sh
+
+      # The Java worker's parts list, resolved by Maven from this commit. It's where the AGPLv3
+      # libraries are, so 1 copy (from Linux x64) goes in the release.
+      - name: Java worker SBOM (CycloneDX)
+        if: matrix.id == 'linux-x64'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          bash scripts/build-worker.sh --sbom
+          mkdir -p target/installer/sbom
+          cp engine/cryptomator-worker/target/bom.json "target/installer/sbom/lockwell-worker-$VERSION.cdx.json"
+
+      # The files SignPath will sign once Lockwell's application is approved (docs/releasing.md).
+      - name: Upload the installer
+        if: runner.os != 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.id }}
+          path: |
+            target/installer/*-setup.exe
+            target/installer/*.run
+            target/installer/sbom/*.json
+          if-no-files-found: error
+
+  # The only job with the signing secrets, on a computer of its own: nothing the build ran, or
+  # left behind, is here. It gets the finished app, and only Apple's tools and Lockwell's own
+  # scripts from the release's commit run. Nothing is installed and nothing in the app is
+  # started. Each Mac type packages its own app, because the package is named after the
+  # processor it runs on.
+  package-macos:
+    name: sign and package (${{ matrix.name }})
+    needs: [version, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # To download this run's artifacts with gh.
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple silicon
+            id: macos-arm64
+            runner: macos-15
+          - name: macOS Intel
+            id: macos-x64
+            runner: macos-15-intel
+    env:
+      # Secrets can't be read in "if:", so the steps test this instead.
+      HAS_MACOS_CERTIFICATES: ${{ secrets.MACOS_CERTIFICATES_P12 != '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the release's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+
+      - name: Get the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: app-${{ matrix.id }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$APP" --dir "$RUNNER_TEMP/app"
+          mkdir -p target/installer/macos
+          tar -C target/installer/macos -xzf "$RUNNER_TEMP/app/Lockwell-app.tar.gz"
+
+      # Only when the MACOS_CERTIFICATES_P12 secret is set (packaging/macos/README.md,
+      # "Signing and notarisation"). A keychain of its own, deleted at the end of the job.
+      - name: Load the Developer ID certificates
+        if: env.HAS_MACOS_CERTIFICATES == 'true'
+        env:
+          CERTIFICATES_P12: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          CERTIFICATES_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/lockwell-signing.keychain-db"
+          password="$(openssl rand -base64 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          p12="$RUNNER_TEMP/lockwell-signing.p12"
+          printf '%s' "$CERTIFICATES_P12" | base64 --decode > "$p12"
+          security import "$p12" -k "$keychain" -P "$CERTIFICATES_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/productsign
+          rm -f "$p12"
+          # Apple's Developer ID intermediate certificate, in case the runner lacks it. It's
+          # checked against Apple's root like any other, so a bad copy can't sign anything.
+          if curl -fsSL --retry 3 -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer; then
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" || true
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          # Add it to the search list, keeping the keychains already there.
+          existing=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            existing+=("${line//\"/}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          identities="$(security find-identity -v "$keychain")"
+          app="$(printf '%s\n' "$identities" | sed -n 's/^.*"\(Developer ID Application: .*\)"$/\1/p' | head -n 1)"
+          installer="$(printf '%s\n' "$identities" | sed -n 's/^.*"\(Developer ID Installer: .*\)"$/\1/p' | head -n 1)"
+          if [ -z "$app" ] || [ -z "$installer" ]; then
+            echo "::error::MACOS_CERTIFICATES_P12 must hold a Developer ID Application and a Developer ID Installer certificate, each with its private key. Found:"
+            printf '%s\n' "$identities"
+            exit 1
+          fi
+          echo "Signing with \"$app\" and \"$installer\""
+          {
+            echo "LOCKWELL_MACOS_KEYCHAIN=$keychain"
+            echo "LOCKWELL_MACOS_APP_IDENTITY=$app"
+            echo "LOCKWELL_MACOS_INSTALLER_IDENTITY=$installer"
+          } >> "$GITHUB_ENV"
+
+      # Notarised when the APPLE_NOTARY_* secrets are set as well.
+      - name: Sign, package and notarise
+        env:
+          LOCKWELL_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          LOCKWELL_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          LOCKWELL_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: bash scripts/build-installer.sh --package-only
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.id }}
+          path: target/installer/*.pkg
+          if-no-files-found: error
+
+      - name: Remove the signing keychain
+        if: always() && env.HAS_MACOS_CERTIFICATES == 'true'
+        run: |
+          if [ -n "${LOCKWELL_MACOS_KEYCHAIN:-}" ]; then
+            security delete-keychain "$LOCKWELL_MACOS_KEYCHAIN" || true
+          fi
+
+  release:
+    name: draft the GitHub release
+    needs: [version, build, package-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      # To create the tag and the draft release, and attach the files.
+      contents: write
+      # To download this run's artifacts with gh.
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      HAS_MACOS_CERTIFICATES: ${{ secrets.MACOS_CERTIFICATES_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_NOTARY_APPLE_ID != '' }}
+    steps:
+      - name: Checkout the release's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+
+      - name: Collect the files
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'installer-*' --dir "$RUNNER_TEMP/artifacts"
+          mkdir dist
+          find "$RUNNER_TEMP/artifacts" -type f -exec cp {} dist/ \;
+          cp LICENSE dist/LICENSE.txt
+          cp NOTICE.md dist/NOTICE.md
+          ls -l dist
+
+      # GitHub's dependency graph covers Cargo.lock, package-lock.json and pom.xml. It's built
+      # from the default branch, so it's best effort: a release still goes out without it.
+      - name: SBOM from the dependency graph (SPDX)
+        run: |
+          sbom="dist/lockwell-$VERSION.spdx.json"
+          if gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq '.sbom' > "$sbom" && [ -s "$sbom" ]; then
+            echo "Wrote $sbom"
+          else
+            rm -f "$sbom"
+            echo "::warning::GitHub's dependency graph didn't return an SBOM, so the release has only the Java worker's. Check that the dependency graph is on in the repository's settings (Security, Code security)."
+          fi
+
+      - name: Write SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Write the release notes
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ "$HAS_MACOS_CERTIFICATES" = true ] && [ "$HAS_NOTARY" = true ]; then
+            macos="The macOS packages are signed with a Developer ID and notarised by Apple."
+          elif [ "$HAS_MACOS_CERTIFICATES" = true ]; then
+            macos="The macOS packages are signed with a Developer ID but not notarised, so macOS blocks them on first open: Control-click the package, then Open."
+          else
+            macos="The macOS packages aren't signed, so macOS blocks them on first open: Control-click the package, then Open, or allow it in System Settings, Privacy & Security."
+          fi
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Lockwell $VERSION.
+
+          ## Downloads
+
+          | File | For |
+          | --- | --- |
+          | \`Lockwell_${VERSION}_x64-setup.exe\` | Windows 10 and 11, 64-bit |
+          | \`Lockwell-$VERSION-macos-arm64.pkg\` | Macs with Apple silicon |
+          | \`Lockwell-$VERSION-macos-x86_64.pkg\` | Macs with an Intel processor |
+          | \`lockwell-$VERSION-linux-x86_64.run\` | Linux on 64-bit PCs (glibc 2.35 or later) |
+          | \`lockwell-$VERSION-linux-aarch64.run\` | Linux on ARM (glibc 2.35 or later) |
+
+          Install steps: [README, Install]($REPO_URL/blob/$TAG/README.md#install). Check a download against \`SHA256SUMS.txt\`.
+
+          The Windows setup program isn't signed yet, so Windows SmartScreen warns before it runs: click More info, then Run anyway. $macos
+
+          ## Source code and licence
+
+          Lockwell is free software under the GNU Affero General Public License, version 3 or later (\`LICENSE.txt\`). The complete source of this release, with the scripts that built these files, is the tag [$TAG]($REPO_URL/tree/$TAG), also in the source code archives below. \`NOTICE.md\` lists the third-party components and where to get their source.
+
+          ## Parts lists (SBOM)
+
+          - \`lockwell-worker-$VERSION.cdx.json\`: the Java worker's packages, resolved by Maven from this tag (CycloneDX).
+          - \`lockwell-$VERSION.spdx.json\`, if present: the Rust, npm and Maven packages from GitHub's dependency graph of the default branch (SPDX).
+          EOF
+          cat "$RUNNER_TEMP/notes.md"
+
+      # Only now, with every installer built: a merge whose build fails leaves no tag, so the
+      # next merge gets the same version. After a pushed tag it only checks the tag.
+      - name: Tag the commit
+        env:
+          COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          tagged="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")"
+          if [ "$tagged" = true ]; then
+            # The commit behind the tag, for an annotated tag too.
+            actual="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)"
+            if [ "$actual" != "$COMMIT" ]; then
+              echo "::error::$TAG is at $actual, but these installers are from $COMMIT"
+              exit 1
+            fi
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$COMMIT" --silent
+            echo "Tagged $COMMIT as $TAG"
+          fi
+
+      # A draft for the tag. Run again, it replaces the files in the draft, but it never
+      # touches a release that's already published.
+      - name: Create or update the draft release
+        run: |
+          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$draft" != true ]; then
+              echo "::error::the release for $TAG is already published. Make a new version instead."
+              exit 1
+            fi
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "Lockwell $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          echo "::notice::Draft release for $TAG ready. Check it, then publish it: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"

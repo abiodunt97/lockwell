@@ -8,7 +8,7 @@ Status: binding contract between `crates/engine-api` (Rust client) and
 
 - The controller starts one worker process per operation or per unlocked item. The
   worker is a child process. Nothing else talks to it.
-- Launch: `java <hardening flags> -jar lockwell-worker.jar`. No other
+- Launch: `java <hardening flags> [-XX:AOTCache=<cache>] -jar lockwell-worker.jar`. No other
   arguments. Paths, passwords and options never go on the command line or in
   environment variables.
 - Environment: only an allow-list of the controller's variables (`WORKER_ENV` in
@@ -25,6 +25,16 @@ Status: binding contract between `crates/engine-api` (Rust client) and
   `-XX:ReplayDataFile=<private per-user dir>/replay_pid%p.log`, `-Xmx512m`, `-Xss2m`,
   `-XX:+UseSerialGC`, `--enable-native-access=ALL-UNNAMED`, `-Dfile.encoding=UTF-8`,
   `-Dstdout.encoding=UTF-8`, and on macOS and Linux `-Xrs`.
+  - The startup cache: when `lockwell-worker.aot` is next to the jar, the client adds
+    `-XX:AOTCache=<that file>` just before `-jar` (`WorkerConfig::aot_cache`). It's a Java
+    ahead-of-time cache that the build makes from a training run of this jar on this runtime
+    (`scripts/worker_aot.py`), so the worker's classes start already loaded and linked. That
+    saves about half a second for each lock and unlock (measured on Windows: the first answer
+    after about 200 ms instead of 450 ms). The cache is as trusted as the jar beside it. Java
+    checks that it was made from this runtime and this jar (size and modification time) with
+    compatible options, and starts without it when it wasn't, with a warning on stderr. So a
+    stale cache only costs speed. The script makes it with the options above, minus the 2
+    crash file paths, and a test in `worker.rs` checks that they match.
   - macOS and Linux: the worker starts with SIGHUP, SIGINT and SIGTERM ignored, in a process
     group of its own, and `-Xrs` keeps the JVM from handling them. Logout and shutdown send
     SIGTERM to every process at once, and the controller still needs its workers to lock
@@ -59,6 +69,10 @@ Status: binding contract between `crates/engine-api` (Rust client) and
   pipes to a crash collector (apport, systemd-coredump) ignores the core limit. Not dumpable
   also keeps other processes of the user from attaching to the worker or reading its memory.
   A step that fails is logged and the worker goes on.
+- On Windows the worker asks at the same point to be ended late at shutdown and sign-out
+  (`SetProcessShutdownParameters` with level 0x180). Windows ends higher levels first: programs
+  (0x280), then the controller (0x200), then the worker. The unlocked drive ends with the worker,
+  so programs can still save to it and the controller can still lock it.
 - stdin carries requests. stdout carries responses and events. stderr carries
   diagnostic log lines only. The worker never writes anything else to stdout.
   - The JVM itself writes to stdout by default: unified logging starts as
@@ -113,14 +127,14 @@ Error response:
 
 An error about 1 entry of a tree walk names it in `path`, apart from the message: the entry's
 relative path in the grammar of section 3, or the folder that holds it when the entry's own
-name can't be written in that grammar. `importTree` and `exportTree` add it to every error
-that stops the walk at an entry, whatever its code, except `CANCELLED`: a name that isn't
+name can't be written in that grammar. `importTree`, `listTree` and `exportTree` add it to every
+error that stops the walk at an entry, whatever its code, except `CANCELLED`: a name that isn't
 portable, the second of 2 names that differ only in letter case or Unicode form, a link or
 special file, a name collision in `destRoot` (all `PATH_UNSAFE`), and a file or folder that
 can't be read, written or listed (`PERMISSION_DENIED` for an encrypted file whose permissions
-don't let the worker read it, `VERIFICATION_FAILED`, a storage error). So the user knows which
-item to rename, move, delete or look at. It's left out everywhere else, and for an error at
-the root of the walk. The path may hold decrypted names: a client may show it to the user, but
+don't let the worker read it, `VERIFICATION_FAILED` for a damaged one, a storage error). So the
+user knows which item to rename, move, delete or look at. It's left out everywhere else, and for
+an error at the root of the walk. The path may hold decrypted names: a client may show it to the user, but
 never logs it or puts it in an error message. Clients that don't know the field ignore it.
 
 ```json
@@ -135,6 +149,17 @@ Event line:
 ```
 
 `filesTotal` and `bytesTotal` are 0 when unknown.
+
+A `progress` event is written at most every 250 ms, and only when `filesDone` or `bytesDone`
+changed since the last one. The client counts every line as a sign of life, so a line that
+repeats the last one would hide storage that has stopped answering.
+
+An `entry` event with `"damaged":true` names an item that can't be read (`skipDamaged`, sections
+4.5 and 4.6). It has no `sha256`, and `size` is 0 for a file. Other entries don't have the field.
+
+```json
+{"v":1,"id":7,"event":"entry","path":"Finance/2024/scan.pdf","kind":"file","size":0,"mtimeMs":1733300000000,"damaged":true}
+```
 
 ## 3. Common rules
 
@@ -198,11 +223,11 @@ Event line:
 Request: `{}`. Result:
 
 ```json
-{"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.8.0","javaVersion":"25.0.5",
+{"protocolVersion":1,"engine":"cryptomator-v8","engineVersion":"cryptofs 2.12.1","javaVersion":"25.0.5",
  "capabilities":{"initialize":true,"authenticate":true,"importTree":true,"listTree":true,"exportTree":true,
                  "rewrap":true,"importFile":true,"exportFile":true,"metadata":true,"mountRoot":true,
-                 "auditVault":true,"mountActivity":true,"failedWrites":true,"readOnlySwitch":true,"mount":true,
-                 "mountProviders":["WinFsp"]}}
+                 "auditVault":true,"mountActivity":true,"failedWrites":true,"readOnlySwitch":true,
+                 "skipDamaged":true,"mount":true,"mountProviders":["WinFsp"]}}
 ```
 
 `mount` is true only when at least one supported, local-only mount provider reports
@@ -213,7 +238,8 @@ itself available on this machine. `mountProviders` lists the available ones.
 they're new operations and a new optional field. `auditVault` (4.18) and `mountActivity`
 (4.17) were added the same way. `failedWrites` was added the same way too: it says that the
 `unmount` result carries `failedWrites` and `mounted`, and the `mountActivity` result
-`failedWrites` (section 4.11). `readOnlySwitch` (`setReadOnly`, 4.19) was added the same way.
+`failedWrites` (section 4.11). `readOnlySwitch` (`setReadOnly`, 4.19) and `skipDamaged` (the
+optional field of `listTree` and `exportTree`, 4.5 and 4.6) were added the same way.
 A worker that doesn't report a flag doesn't
 have the feature, and the Rust client refuses it locally (section 6). A worker without
 `failedWrites` answers `unmount` with `status` alone, which the Rust client reads as no failed
@@ -232,17 +258,19 @@ Request: `{"vaultDir": "...", "password": "..."}`.
   parameters, empty pepper) and initialises a standard vault format 8 with
   `CryptoFileSystemProvider.initialize`: cipher combo `SIV_GCM`, shortening threshold 220,
   key ID `masterkeyfile:masterkey.cryptomator`.
-  - Checked against cryptolib 2.2.0: the defaults are scrypt cost 2^15 (32768), block size 8,
+  - Checked against cryptolib 2.4.0: the defaults are scrypt cost 2^15 (32768), block size 8,
     an 8 byte salt and file version 999. `MasterkeyFileAccess.persist(Masterkey, Path, ...)`
     writes a `.tmp` sibling and moves it over the target with `REPLACE_EXISTING`, without
     forcing it. So the worker serialises with
     `persist(Masterkey, OutputStream, CharSequence, 999)` and writes the bytes itself with
     `CREATE_NEW` and `force(true)`. It then reads the file back and checks that the password
     unlocks the same raw key.
-  - Checked against cryptofs 2.8.0: `initialize` needs `vaultDir` to exist already, writes
+  - Checked against cryptofs 2.12.1: `initialize` needs `vaultDir` to exist already, writes
     `vault.cryptomator` with `CREATE_NEW` but doesn't force it, and creates
     `d/<2 chars>/<30 chars>/` with the root `dirid.c9r` backup.
 - Forces both files to storage (`FileChannel.force(true)`) where possible.
+- Writes the spare copy of the key file last, once the password has opened the key file and its
+  key has verified the vault config (below, 4.3).
 - Result: `{"engineVaultId": "<canonical uuid from the vault config jti>"}`.
 
 ### 4.3 `authenticate`
@@ -253,10 +281,10 @@ Request: `{"vaultDir": "...", "password": "..."}`.
   before running scrypt: `scryptCostParam` must be a power of 2 between 2^14 and 2^17,
   `scryptBlockSize` between 1 and 8 (at most 128 MiB of scrypt memory), `version` 999 (Cryptomator's masterkey file
   version marker for format 8). Out of range: `UNSUPPORTED_FORMAT`.
-  - Why the worker checks this itself (cryptolib 2.2.0): `MasterkeyFileAccess.load` checks
-    neither `version` nor `versionMac`, and its scrypt only rejects a cost that isn't a power
-    of 2 or that overflows an `int` buffer, so a crafted file could ask for up to 2 GiB and
-    a long CPU run. cryptolib parses the file with Gson, which is lenient and keeps the last
+  - Why the worker checks this itself (cryptolib 2.4.0): `MasterkeyFileAccess.load` checks
+    neither `version` nor `versionMac`, and its own limits allow a cost of 2^20, a block size of
+    64 and 1 GiB of memory, so a crafted file could still ask for a long CPU run and more memory
+    than the worker has. cryptolib parses the file with Gson, which is lenient and keeps the last
     of duplicate keys. The worker's check is strict JSON with duplicate keys and trailing
     data refused, and the exact bytes that passed are handed to cryptolib.
   - A key file that isn't well formed JSON with the expected fields is reported as a damaged
@@ -275,14 +303,45 @@ Request: `{"vaultDir": "...", "password": "..."}`.
   `UNSUPPORTED_FORMAT`. A config signed with a different key is
   `AUTH_FAILED_OR_KEY_METADATA_INVALID`.
 - Opens the CryptoFS filesystem (not mounted) and keeps it under a new handle.
-  - Checked against cryptofs 2.8.0: `newFileSystem` reads and verifies `vault.cryptomator`
+  - Checked against cryptofs 2.12.1: `newFileSystem` reads and verifies `vault.cryptomator`
     again, and on every open writes a backup copy named
     `vault.cryptomator.<8 hex digits>.bkup` next to it (`CREATE_NEW`, an existing backup is
     compared instead). So the vault directory gains that file the first time a vault is
     opened. It contains no secret and must be kept with the vault. A missing encrypted root
     directory under `d/` is `PAYLOAD_MISSING`. One process can open a vault path only once,
     so a second `authenticate` for an open vault is `ITEM_BUSY`.
-- Result: `{"handle": "<32 hex>", "engineVaultId": "<uuid>"}`.
+- Result: `{"handle": "<32 hex>", "engineVaultId": "<uuid>"}`, with `"keyFileRestored": true` when
+  the key file was put back from its spare copy (below). Left out otherwise.
+
+The spare copy of the key file. Without a key file the right password opens nothing, so the vault
+folder holds a second copy, `masterkey.cryptomator.lockwell-spare`. The name is Lockwell's own:
+Cryptomator writes `.bkup` files of its own, which can hold an old password. 2 rules keep the
+spare from doing harm:
+
+- It's only written as a copy of the live key file, right after a password opened that file and its
+  key verified the vault config: at the end of `initialize` and `rewrapFinish`, and by a
+  read-write `mount` when it's missing or differs (4.11). Written as every key file is (4.8) and
+  read back.
+- It's deleted before the live key file is replaced by one with another password (4.9), so it never
+  opens the vault with a password that was changed.
+
+When the live key file is missing, empty, larger than 64 KiB or can't be parsed, `authenticate`
+tries the spare. If it opens with the password and its key verifies the vault config:
+
+- A damaged live key file is kept as `masterkey.cryptomator.lockwell-damaged`, replacing an older
+  one. An empty one is deleted.
+- A copy of the spare is written as the live key file, and the request goes on. The spare stays,
+  so a stop at any point leaves it for the next try.
+
+If the spare refuses the password, the answer is `AUTH_FAILED_OR_KEY_METADATA_INVALID` and nothing
+changes. Without a spare, or with one that can't be parsed or belongs to another vault, the answers
+are those above.
+
+A live key file that can be parsed is never replaced. When it refuses the password and the spare
+accepts it, nothing changes and the answer is `AUTH_FAILED_OR_KEY_METADATA_INVALID` with a message
+that says so: either another program changed the password, or the file is damaged, and the worker
+can't tell which. A key file with another version or with KDF parameters out of range isn't
+replaced either: a newer program may have written it. It stays `UNSUPPORTED_FORMAT`.
 
 ### 4.4 `importTree`
 
@@ -295,11 +354,24 @@ Request: `{"handle": "...", "sourceRoot": "..."}`.
   that isn't a directory gives `INVALID_SELECTION`, then the empty vault check.
 - Every name in a folder is checked (section 3) before anything in that folder is copied.
 - Walks without following links. Directories first, files streamed with a 1 MiB buffer.
+  The walk itself runs on 1 thread, in sorted order: names are checked, links refused and
+  folders created before anything in a folder is copied. Up to 4 files are copied at once
+  (`TreeOps.THREADS`), each with its own buffer, and their `entry` events still come in walk
+  order. When something fails, files after it in the walk stop, files before it finish, and the
+  error is the first one in walk order, the same as when files were copied 1 at a time. On
+  failure the worker answers only after every file it started has stopped, apart from a cancelled
+  walk whose storage doesn't answer (below).
   Never overwrites (`CREATE_NEW`). Forces every written file to storage
-  (`FileChannel.force(true)`). Applies last-modified time to files and directories
+  (`FileChannel.force(true)`), and a big one every 256 MiB on the way: nothing is reported during
+  a flush, so a single one of many GB to a slow disk would look like stalled storage.
+  Applies last-modified time to files and directories
   (directories after their contents), so `mtimeMs` from a later `listTree` equals the
   source's, to the millisecond.
-- Carries only the bytes and the last-modified time. The read-only attribute, other DOS
+- Keeps creation times too, on the encrypted file or folder, where the platform and the file
+  system can set one (Linux can't). That's best effort: it's never an error, no event reports it
+  and nothing verifies it. On macOS, closing a vault file that was only read can move its creation
+  time, so `exportTree`, `exportFile` and a `listTree` with hashes set it again afterwards.
+- Carries only the bytes and these 2 times. The read-only attribute, other DOS
   attributes and Unix permission bits aren't carried, and no request or event field holds
   them (`docs/limitations.md` section 10 says why).
 - Refuses symbolic links, junctions, reparse points and special files: stops with
@@ -307,41 +379,70 @@ Request: `{"handle": "...", "sourceRoot": "..."}`.
   names the entry (`path`, section 2).
 - Emits one `entry` event per copied item. For files, `size` and `sha256` describe the
   bytes the worker actually read from the source during the copy.
-- Emits `progress` events at most every 250 ms.
-- Checks for cancellation between files and every 64 MiB inside a file.
+- Emits `progress` events (section 2).
+- Checks for cancellation between files and before every read inside a file (1 MiB), and while it
+  waits for a file that storage doesn't answer. A cancelled walk waits up to 20 seconds for the
+  files it started, then answers `CANCELLED` without them, so a stalled disk or share can't hold
+  up the answer. Such a file job ends once storage answers it, and creates nothing after that. The
+  handle can't be closed any more then: `close` gives `NETWORK_UNAVAILABLE`, and the client ends
+  the worker. Without a cancel, a walk always waits for its files.
 - Result: `{"files": N, "dirs": N, "bytes": N}`.
 
 ### 4.5 `listTree`
 
-Request: `{"handle": "...", "hashes": true}`. `hashes` is optional and defaults to false.
+Request: `{"handle": "...", "hashes": true, "skipDamaged": false}`. `hashes` and `skipDamaged` are
+optional and default to false.
 
 - Walks the vault's cleartext view. Emits one `entry` event per item. With
-  `hashes: true`, reads every file fully and includes `sha256`.
+  `hashes: true`, reads every file fully and includes `sha256`. Files are read up to 4 at once
+  and reported in walk order, as for `importTree`.
 - A symbolic link inside the vault (possible in vaults made by other clients) is reported
   with `kind: "symlink"` and no hash. Lockwell treats that as unsupported.
 - A name that the path grammar of section 3 can't carry (possible in vaults made by other
   clients, for example a newline from Linux) stops the walk with `PATH_UNSAFE` before anything
   in that folder is reported. The full portable name rule isn't applied here. `exportTree`
   applies it.
-- Result: `{"files": N, "dirs": N, "bytes": N}`.
+- With `hashes: true`, a file that fails its integrity check stops the walk with
+  `VERIFICATION_FAILED`, and the error names it (`path`, section 2). That includes a file cut short
+  at a size that can't exist (4.18), which cryptofs reads as an empty file.
+- With `skipDamaged: true` the walk goes on instead, and reports a damaged item as an `entry` with
+  `"damaged": true` (section 2):
+  - a file whose header or content fails its integrity check, or that was cut short as above. Only
+    `hashes: true` reads the content, so only then is it found,
+  - a folder whose record (`dir.c9r`) is empty, too large or missing, or points to no content
+    folder. cryptofs leaves most of these out of its listings, so the worker compares each folder
+    with its storage and names what's missing. Nothing inside such a folder is listed, and it has
+    no `mtimeMs`,
+  - a long-named item that lost the file with its content. It's reported as a file.
+
+  An item whose own name can't be read has no path to report. `auditVault` (4.18) counts those.
+  Every other error still stops the walk: storage that went away, a disk error, access denied.
+- Result: `{"files": N, "dirs": N, "bytes": N}`, plus `"damagedEntries": N` when there are any.
+  `files` and `dirs` count the damaged entries too, and `bytes` is the sum of every `size`.
 
 ### 4.6 `exportTree`
 
-Request: `{"handle": "...", "destRoot": "..."}`.
+Request: `{"handle": "...", "destRoot": "...", "skipDamaged": false}`. `skipDamaged` is optional and
+defaults to false.
 
 - `destRoot` must not exist (else `DESTINATION_EXISTS`). Its parent must exist (else
   `INVALID_SELECTION`). Created with `createDirectory`.
 - Copies the whole vault cleartext tree to `destRoot` with `CREATE_NEW`, forcing every file to
-  storage and restoring last-modified times. New files get the default attributes and
+  storage and restoring last-modified times, and creation times as in 4.4. New files get the
+  default attributes and
   permissions of `destRoot`'s file system, so a file that was read-only comes back writable.
   Names are written in NFC. A symbolic link in the
   vault stops the export with `PATH_UNSAFE`, and so does a name collision inside `destRoot`
   or a name section 3 refuses. Each of these errors names the entry (`path`, section 2).
+- A damaged file stops the export with `VERIFICATION_FAILED` and is named, as in 4.5. With
+  `skipDamaged: true` it's reported with `"damaged": true` as there, and the export goes on.
+  Nothing of a damaged entry is left in `destRoot`: what was written of a file before the damage
+  was found is deleted again, and a damaged folder isn't created.
 - Emits `entry` events with the hash of the bytes written. Progress and cancellation as
   for `importTree`.
 - On failure the worker leaves `destRoot` in place for the controller to inspect and
   clean up. It never deletes anything outside `destRoot`.
-- Result: `{"files": N, "dirs": N, "bytes": N}`.
+- Result: as for `listTree`, with `damagedEntries` when there are any.
 
 ### 4.7 `close`
 
@@ -358,7 +459,7 @@ Request: `{"vaultDir": "...", "operationId": "<uuid>", "oldPassword": "...", "ne
 - Validates KDF bounds as in 4.3, loads the current `masterkey.cryptomator` with
   `oldPassword` (`AUTH_FAILED_OR_KEY_METADATA_INVALID` on failure).
 - Produces new masterkey file bytes with `MasterkeyFileAccess.changePassphrase`.
-  (cryptolib 2.2.0 keeps the original file version and scrypt cost, writes a fresh salt and
+  (cryptolib 2.4.0 keeps the original file version and scrypt cost, writes a fresh salt and
   always uses block size 8. The worker also checks that the old key verifies the vault
   config, so a key file from another vault can't be staged.)
 - Writes them to `masterkey.cryptomator.lockwell-new-<operationId>` and forces them to
@@ -383,6 +484,10 @@ Request: `{"vaultDir": "...", "operationId": "...", "newPassword": "..."}`.
   (written as in 4.8: temporary file, forced, renamed without replacing). A backup that
   already exists is reused if it's byte-identical to the live file. One that differs gives
   `RECOVERY_REQUIRED`.
+- Deletes the spare copy of the key file (4.3), which has the old password, and only then goes on.
+  If it can't be deleted, nothing is replaced and the answer is the mapped I/O error. Until
+  `rewrapFinish` there's no spare: the backup and the staged file are the copies a stop is
+  recovered from.
 - Moves the staged file over the live one with `ATOMIC_MOVE` and `REPLACE_EXISTING`.
   If the atomic move isn't supported: `UNSUPPORTED_FS`, nothing replaced.
   (Java correction: when `ATOMIC_MOVE` is given, `Files.move` ignores every other option, and
@@ -403,8 +508,10 @@ or a staged file equal to it (a replace that left the name behind), means it was
 
 `rewrapFinish {"vaultDir","operationId","newPassword","oldPassword"}`: refuses with
 `RECOVERY_REQUIRED`, changing nothing, when the files show the commit didn't happen. With
-no live key file, a staged file without a backup is the only key file: a copy of it is
-written to the live name first (as every key file is written, see 4.8). A backup means the
+no live key file, a staged file without a backup is the committed one: once it has opened the
+vault with `newPassword` (`AUTH_FAILED_OR_KEY_METADATA_INVALID` otherwise, and nothing changes), a
+spare that's still there is deleted and a copy of the staged file is written to the live name (as
+every key file is written, see 4.8). A backup means the
 replace never finished: `RECOVERY_REQUIRED`. Then it checks that the
 live file accepts `newPassword` (`AUTH_FAILED_OR_KEY_METADATA_INVALID` otherwise) and
 rejects `oldPassword` (`VERIFICATION_FAILED` otherwise), then deletes the `lockwell-old-`
@@ -412,15 +519,20 @@ backup and any leftover `lockwell-new-` file for this operation. It also deletes
 other `masterkey.cryptomator.lockwell-old-<uuid>` and `-new-<uuid>` file (and their
 `.lockwell-tmp` files) that earlier, interrupted password changes left: each holds the same
 key wrapped with an older password, so it's never needed to read the vault, and it would
-still open it with that password. Only regular files with exactly those names are deleted.
-Result: `{"oldPasswordRejected": true}`. The value is always true: a live file that still
+still open it with that password. `masterkey.cryptomator.lockwell-damaged` (4.3) goes for the
+same reason. Only regular files with exactly those names are deleted.
+Last, it writes the spare copy for the new password. A finish that stops before that, or can't
+write it, can be run again. Result: `{"oldPasswordRejected": true}`. The value is always true: a live file that still
 accepts the old password is an error, never `false`.
 
 `rewrapAbort {"vaultDir","operationId"}`: if a `lockwell-old-` backup exists and differs
 from the live file, or the `lockwell-new-` file is byte-identical to it (the commit
 happened), it changes nothing and gives `RECOVERY_REQUIRED`. Otherwise it deletes the
 `lockwell-new-` file, the backup (byte-identical to the live file, so nothing is lost) and
-their temporary files, whichever exist. It never changes an existing live file. A replace
+their temporary files, whichever exist, and a spare copy that differs from the live file. No step
+of a change leaves such a spare. Another program must have changed the live file, and the
+client has opened the vault with it just before. A live file that can't be parsed opens nothing,
+so then every other key file is kept: `RECOVERY_REQUIRED`. It never changes an existing live file. A replace
 that isn't crash-safe (FAT, exFAT, some SMB servers) can leave no live file: then a copy
 of the backup, the live file as it was before the change, is written to the live name
 first. Without a backup the staged file may be the only key file left, so nothing is
@@ -431,7 +543,8 @@ was kept, which left a second key file that opened with the same password for go
 anything, which key files of this operation exist and how each compares with the live file
 byte for byte. Result:
 `{"live": true, "staged": "missing" | "sameAsLive" | "differs", "backup": ...}`, where
-`differs` is also the answer when there's no live file. No key is unwrapped. Part of the
+`differs` is also the answer when there's no live file. The spare copy isn't part of it. No key is
+unwrapped. Part of the
 `rewrap` capability from 2026-12-08: an older worker answers `PROTOCOL` (unknown op), and
 recovery then stops without changing anything.
 
@@ -461,6 +574,9 @@ recovery then stops without changing anything.
   available `DEPENDENCY_MISSING`, the mount point rules below, and a mount failure
   `MOUNT_FAILED`. So a refused `root` never mounts anything, also where no provider is
   installed.
+- A read-write mount writes the spare copy of the key file (4.3) when it's missing or differs, for
+  vaults made before there was one. Only when the live key file still is byte for byte the one
+  that this handle's password opened. Best effort: a failure is logged and the mount goes on.
 - Result: `{"mountPoint": "...", "provider": "WinFsp"}` after the mount is ready.
 
 The mount is private to the current user (plan section 4.4, threat model T6):
@@ -497,7 +613,7 @@ to the root folder (`CountingFileSystem` with a root):
   inside it doesn't exist (`ENOENT` to the program). fuse-nio-adapter 7.1.0 builds its paths with
   `root.resolve(path)` and doesn't normalise them itself.
 - No link is ever followed. Opens, attribute reads and writes, access checks, copies and
-  `toRealPath` act on a link itself. cryptofs 2.8.0 resolves a link's target inside the vault
+  `toRealPath` act on a link itself. cryptofs 2.12.1 resolves a link's target inside the vault
   when it follows one (`../.lockwell/item.json` from `content/` reaches the metadata), and the
   adapter opens files without `NOFOLLOW_LINKS`. cryptofs never follows a link in the middle of a
   path, so a link as a folder on the way fails as a missing folder.
@@ -552,8 +668,9 @@ nothing was written through it: cryptofs writes a new file's header, and a trunc
 open, only at close. So a file a program saved and closed is on storage, not only in a cache,
 by the time the mount reports nothing open and a lock can go ahead.
 
-Failed writes. cryptofs 2.8.0 holds back the error of a chunk it couldn't write (a full disk, a
-share that went away) until the next flush, force or close of that file. fuse-nio-adapter 7.1.0
+Failed writes. cryptofs 2.12.1 holds back the error of a chunk it couldn't write (a full disk, a
+share that went away, storage that took only part of it) until the next flush, force or close of
+that file. fuse-nio-adapter 7.1.0
 forces a file only in its FUSE `release`, where it logs the error, and every kernel ignores what
 `release` answers. So the worker counts them itself:
 
@@ -624,8 +741,8 @@ the mount silently does nothing, measured with Temurin 25.0.5.1 and WinFsp 2.2. 
 calls `MoveFileEx` directly and works, as does every native rename (`MoveFileExW`, `ReplaceFileW`,
 Rust's `fs::rename`, editors). This affects whole-vault mounts the same way. jfuse 0.8.1, which
 fuse-nio-adapter is built on, has no way to report a file's inode number, so the worker can't
-fix it. The controller tells the user once, on the first unlock on a computer, and how to
-avoid it in JetBrains IDEs (turn off "safe write").
+fix it. The README tells users about it, and how to avoid it in JetBrains IDEs (turn off
+"safe write").
 
 `unmount {"handle"}`: graceful unmount only. Result:
 `{"status": "clean" | "openHandles" | "storageUnavailable" | "uncertain", "mounted": false, "failedWrites": 0}`.
@@ -636,7 +753,9 @@ avoid it in JetBrains IDEs (turn off "safe write").
 - `uncertain` leaves the mount in place when the provider's unmount failed (`mounted: true`).
   When the mount is gone but the worker can't confirm the write state, it says
   `mounted: false`: releasing the mount failed, a writable volume was detached with open handles
-  or failed writes, the FUSE loop didn't stop within 10 seconds, or the vault flush failed.
+  or failed writes, the FUSE loop didn't stop within 10 seconds, or the vault flush failed. On
+  Windows the provider's unmount itself stops the loop, and jfuse 0.8.1 lets go of the drive even
+  when that takes too long, so that counts as gone too.
 - An externally ejected read-only volume can report `clean` once its resources have closed.
   A writable volume also needs zero open handles, zero failed writes and a successful flush.
   Open handles count at the moment the volume went away, not when the worker's unmount runs:
@@ -647,7 +766,9 @@ avoid it in JetBrains IDEs (turn off "safe write").
 - That uncertainty sticks to the handle. Every later `unmount` answers `uncertain` with
   `mounted: false`, and `shutdown` answers `WRITE_OUTCOME_UNKNOWN` (section 4.13), never clean:
   a retry would otherwise find nothing to do and look clean. If the handle is mounted again,
-  the unmount of that mount answers `uncertain` too, never `clean`.
+  the unmount of that mount answers `uncertain` too, never `clean`. So does every unmount after the
+  provider failed with an exception it doesn't announce, which leaves the mount in place: how far it
+  got isn't known.
 - A handle that isn't mounted, and never ended uncertain, gives `clean`.
 - `mounted` is whether the mount is still there after this call. `failedWrites` is the handle's
   count of failed writes (above).
@@ -742,16 +863,16 @@ was, and 0 while anything is open: a program reading or writing through an open 
 activity too. `failedWrites` is the handle's count of files whose changes failed to reach
 storage so far (section 4.11). A handle that isn't mounted gives `INVALID_SELECTION`.
 
-The controller's inactivity lock counts this as use of the item (plan section 6.4, "observed
-filesystem activity"). A program that keeps unsaved changes in memory and doesn't touch the
-drive isn't seen, so the controller warns before it locks.
+The controller doesn't send this request: Lockwell has no lock for inactivity, so an
+unlocked item stays unlocked until it's locked. Older builds counted `idleMillis` as use of
+the item for that lock.
 
 ### 4.18 `auditVault`
 
 `auditVault {"handle"}`: checks that a listing of the vault shows every item its storage
 holds. Result: `{"listedItems": 9, "storedItems": 9, "hiddenItems": 0}`.
 
-cryptofs 2.8.0 leaves out of a listing, with only a log warning, every item it can't read: a
+cryptofs 2.12.1 leaves out of a listing, with only a log warning, every item it can't read: a
 name that doesn't decrypt, a folder whose `dir.c9r` is empty or damaged, a folder whose
 content folder is missing, a long name whose `name.c9s` is missing, and a content folder no
 item points to. Every check built on a listing (`listTree`, `exportTree`, the hashes) then
@@ -764,14 +885,24 @@ delete them for good. So the worker counts the storage itself:
 - Every content folder belongs to 1 listed folder, and 1 to the vault root, so there are
   listed folders plus 1 of them.
 - A link in the storage counts as hidden too: cryptofs never makes one.
+- A file whose stored size can't exist counts as hidden too. cryptofs writes a header (68 bytes with
+  `SIV_GCM`, 88 with `SIV_CTRMAC`), then full chunks of 32 KiB plus an overhead (28 or 48 bytes),
+  and a last chunk that holds at least 1 byte. An empty file is the header alone. So a file
+  shorter than its header, or with 1 to 28 (1 to 48) bytes after its last full chunk, was cut
+  short. cryptofs shows the second kind as an empty file, whatever its full chunks hold. A cut at
+  any other size is for the hashes to find.
 
-`hiddenItems` is the sum of the differences. Only 0 means every item can be read and copied.
+`hiddenItems` is the sum of all that. Only 0 means every item can be read and copied.
 Names without either suffix (`desktop.ini`, `.DS_Store`) aren't vault items and are ignored,
 and so are names that start with a dot. cryptofs never lists those (`C9rConflictResolver` skips
 them), and macOS writes an AppleDouble file `._<name>.c9r` next to every item it touches on
 exFAT, FAT and SMB shares without stream support.
 Nothing is changed and no file content is read. A mounted handle gives `ITEM_BUSY`, a missing
 `d/` folder `PAYLOAD_MISSING`. The walk can be cancelled.
+
+It emits `progress` events like the other walks (section 2), so a long audit on slow storage is
+never silent: `filesDone` counts every item and folder that the 2 walks (the listing, then the
+storage) have looked at so far, and `bytesDone` is 0.
 
 The Rust workflows require `hiddenItems: 0` before they delete an original after a lock
 (every verifying listing) and before they delete a package after a restore (right before the
@@ -805,7 +936,9 @@ handle closes. Result: `{}`. A handle that isn't mounted gives `INVALID_SELECTIO
 
 `{"v":1,"id":<new id>,"op":"cancel","target":<id of running request>}`. Sets the
 running request's cancellation flag and immediately answers `{}` for the cancel id.
-The target request then ends with error `CANCELLED` at its next safe point.
+The target request then ends with error `CANCELLED` at its next safe point, for a copy or a listing
+with hashes within about 20 seconds, also when storage doesn't answer a file (4.4). The walk
+itself, which lists folders and reads attributes, still has to wait for storage.
 
 ### 4.13 `shutdown`
 
@@ -830,8 +963,8 @@ Request: `{"handle": "...", "sourceFile": "...", "destPath": "content/Passport.p
   folders on the vault path: a link `PATH_UNSAFE`, a file `INVALID_SELECTION`. An item that
   already exists at `destPath` (file or folder) is `DESTINATION_EXISTS`.
 - Copies like `importTree`: the source opened without following links, a 1 MiB buffer, the copy
-  forced to storage, its last-modified time set to the source's, cancellation checked every
-  64 MiB, `progress` events at most every 250 ms.
+  forced to storage, its last-modified and creation time set to the source's, cancellation checked
+  before every read, `progress` events as in section 2.
 - Emits exactly one `entry` event: `path` is `destPath`, `kind` `file`, and `size`, `mtimeMs`
   and `sha256` describe the bytes the worker actually read. Folders it created aren't reported.
 - On a failure after the copy started, the partial file stays in the vault, as with `importTree`.
@@ -850,8 +983,9 @@ Request: `{"handle": "...", "srcPath": "content/Passport.pdf", "destFile": "..."
   `PATH_UNSAFE`, a file as a folder on the way `INVALID_SELECTION`, missing `PAYLOAD_MISSING`, a
   folder `INVALID_SELECTION`. Then `destFile` is created with `CREATE_NEW`: an existing item is
   `DESTINATION_EXISTS` and stays untouched.
-- Copies like `exportTree`: forced to storage, the vault file's last-modified time restored, new
-  default attributes and permissions.
+- Copies like `exportTree`: forced to storage, the vault file's last-modified and creation time
+  restored, new default attributes and permissions. A damaged file is `VERIFICATION_FAILED`, also
+  one that was cut short (4.18).
 - Emits exactly one `entry` event for `srcPath` with the hash of the bytes written.
 - On a failure after `destFile` was created, the worker leaves it in place for the controller
   to inspect and clean up, as with `exportTree`.
@@ -995,7 +1129,7 @@ acts on it:
   computer, where the item isn't open any more.
 - A `lockAll` result lists sessions that ended that way under `ended`, not under
   `stillUnlocked`, so they don't keep a shutdown waiting.
-- A lock nobody asked for (inactivity, a lost claim, a maintenance step that locks the item
+- A lock nobody asked for (after sleep, a lost claim, a maintenance step that locks the item
   first, the lock-all of a shutdown) keeps what the user must hear (lost changes, or the message
   of a session that ended) as a lock notice in the catalogue, and starts
   `lockwell-desktop lock-warning <launcher>`, which shows it. A `lockwell://` URL can't ask for
@@ -1035,6 +1169,13 @@ Its `file_conformance` scenario does the same for `importFile`, `exportFile`, th
 operations and the mount root refusals, on a vault laid out like a protected file. The worker's
 own tests of these rules are `FileOpsTest`, `MetadataTest` and `ConfinedViewTest` (in-process,
 on a real vault) and `WorkerEndToEndIT.fileOpsMetadataAndMountRootOverTheProtocol`.
+
+More of the worker's own tests, in-process on real vaults: `SpareKeyFileTest` stops a password
+change before every change it makes to the storage and checks the rules of 4.3. `TreeOpsDamageTest`
+damages a vault in 10 ways and checks `skipDamaged`. `TreeOpsParallelTest` covers stalled storage and
+cancelling. `CryptofsDataSafetyTest` holds the cryptofs 2.8.0 bugs that lost a saved file or froze
+the drive, each of which fails there, and `MountIT.aFileSavedWhileTheOldOneIsStillOpenStaysReadable`
+repeats the worst of them on a real drive.
 
 With `LOCKWELL_EXPECT_MOUNT=1`, real mounts are tested too: the worker's `MountIT` (run by
 `mvn verify`, skipped where no provider is installed, with

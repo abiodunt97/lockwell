@@ -18,7 +18,7 @@ use lockwell_core::{
     PackageLayout, ProgressSink, Secret,
 };
 use lockwell_descriptor::{Descriptor, ResolvedPackage};
-use lockwell_engine_api::{MASTERKEY_FILE, VAULT_CONFIG_FILE, VaultEngine, VaultHandle};
+use lockwell_engine_api::{MASTERKEY_FILE, TreeEntry, TreeEntryKind, VAULT_CONFIG_FILE, VaultEngine, VaultHandle};
 use lockwell_storage::{
     fsx, names::check_portable_name, remove::remove_app_owned_tree, scan::scan_tree, space::available_bytes,
 };
@@ -26,7 +26,7 @@ use lockwell_storage::{
 use crate::context::OpContext;
 use crate::journal::JournalRecord;
 use crate::maintenance;
-use crate::protect::{authenticate, list_vault, read_vault, rename, snapshot, tree_digest};
+use crate::protect::{authenticate, read_vault, rename, snapshot, tree_digest};
 use crate::recovery::{RecoveryDecision, RecoveryOutcome};
 use crate::selection::{check_directory_chain, exists, holds_no_data, require_absent, write_error};
 use crate::session::resolve_item;
@@ -45,6 +45,10 @@ pub struct RemoveProtectionRequest {
     pub delete_package: bool,
     /// The user confirmed that this creates plaintext. Required.
     pub acknowledged_plaintext: bool,
+    /// Restore what can be read, and leave out files and folders that are damaged inside the
+    /// package ([`RemoveProtectionOutcome::damaged`]). Keeps the package: refused together
+    /// with `delete_package`. Without it 1 damaged file stops the restore.
+    pub skip_damaged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,77 @@ pub struct RemoveProtectionOutcome {
     /// A protected file whose vault held other files next to it: the new folder they were
     /// restored into (`<restored name>.lockwell-extra-files`). `None` otherwise.
     pub extra_files: Option<PathBuf>,
+    /// What was left out because it's damaged (`skip_damaged`), as sorted paths inside the
+    /// item. Decrypted names: for the user only, never for a log.
+    pub damaged: Vec<String>,
+}
+
+/// Start of the name a package gets in the data folder while a remove protection deletes it:
+/// `.deleting-<operationId>`.
+pub(crate) const DELETING_PREFIX: &str = ".deleting-";
+
+/// What a listing of the vault in `handle` found, with hashes: every entry that can be read,
+/// and with `skip` the sorted paths of the ones that are damaged. Without `skip` the first
+/// damaged one is the error, which names it ([`damaged_item`]).
+pub(super) fn list_source(
+    engine: &mut dyn VaultEngine,
+    handle: &VaultHandle,
+    skip: bool,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<(Vec<TreeEntry>, Vec<String>)> {
+    let (mut entries, mut damaged) = (Vec::new(), Vec::new());
+    if skip {
+        engine.list_readable(
+            handle,
+            &mut |entry| entries.push(entry),
+            &mut |path| damaged.push(path),
+            progress,
+            cancel,
+        )?;
+        damaged.sort();
+    } else {
+        engine.list_tree(handle, true, &mut |entry| entries.push(entry), progress, cancel).map_err(damaged_item)?;
+    }
+    Ok((entries, damaged))
+}
+
+/// [`list_source`] through a fresh handle.
+pub(super) fn list_source_again(
+    engine: &mut dyn VaultEngine,
+    dir: &Path,
+    password: &Secret,
+    id: EngineVaultId,
+    skip: bool,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> LwResult<(Vec<TreeEntry>, Vec<String>)> {
+    let handle = authenticate(engine, dir, password, id)?;
+    let listed = list_source(engine, &handle, skip, progress, cancel);
+    let closed = engine.close(handle);
+    let listed = listed?;
+    closed?;
+    Ok(listed)
+}
+
+/// Say what an integrity error about 1 entry of the vault means for the restore.
+pub(super) fn damaged_item(mut error: LwError) -> LwError {
+    if error.code == ErrorCode::VerificationFailed && error.entry().is_some() {
+        error.message = format!("{}, so {}", error.message, lockwell_core::error::DAMAGED_ITEM);
+    }
+    error
+}
+
+/// `VERIFICATION_FAILED` unless the same entries were damaged each time the vault was read.
+pub(super) fn same_damage(before: &[String], now: &[String]) -> LwResult<()> {
+    if before == now {
+        Ok(())
+    } else {
+        Err(LwError::new(
+            ErrorCode::VerificationFailed,
+            "what's damaged in the encrypted copy changed while it was read",
+        ))
+    }
 }
 
 /// Remove protection: load, maintenance claim, marker, journal, authenticate and compare
@@ -96,6 +171,7 @@ pub fn remove_protection(
     record.source_name = Some(target.into());
     record.staging_name = Some(restoring_name(target, record.operation_id));
     record.delete_package = Some(request.delete_package);
+    record.skip_damaged = request.skip_damaged.then_some(true);
     let paths = RestorePaths::new(&record)?;
     require_absent(&paths.destination)?;
     require_absent(&paths.stage)?;
@@ -103,23 +179,25 @@ pub fn remove_protection(
     let record = maintenance::begin(ctx, &item, record)?;
     let op = record.operation_id;
     let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
+    let skip = request.skip_damaged;
+    let mut left_out = Vec::new();
     let result = (|| {
         let mut engine = ctx.engines.spawn()?;
         let id = item.descriptor.engine_vault_id;
         let dir = &item.layout.vault_dir;
         let handle = authenticate(engine.as_mut(), dir, &request.password, id)?;
-        let mut source = Vec::new();
-        let summary = engine.list_tree(&handle, true, &mut |entry| source.push(entry), progress, cancel)?;
+        let (source, damaged) = list_source(engine.as_mut(), &handle, skip, progress, cancel)?;
         if request.delete_package {
             require_whole_package(engine.as_mut(), &handle, cancel)?;
         }
         // The volume's own allocation unit, with folders counted (a little more than plaintext
         // folders take, which errs on the safe side).
+        let files = source.iter().filter(|entry| entry.kind == TreeEntryKind::File);
         let required = lockwell_storage::space::required_bytes_for_tree(
             &item.launcher.parent,
-            summary.bytes,
-            summary.files,
-            summary.dirs,
+            files.clone().map(|entry| entry.size).sum(),
+            files.count() as u64,
+            source.iter().filter(|entry| entry.kind == TreeEntryKind::Dir).count() as u64,
         );
         let available = available_bytes(&item.launcher.parent)
             .map_err(|error| fsx::map_io_error(ErrorCode::UnsupportedFs, "checking restore space", &error))?;
@@ -140,11 +218,21 @@ pub fn remove_protection(
             &TxnMarker::new(op, tx.record().kind, "staging", tx.record().package_id)?,
         )?;
         let mut exported = Vec::new();
-        engine.export_tree(&handle, &paths.stage_content, &mut |entry| exported.push(entry), progress, cancel)?;
+        let mut on_entry = |entry| exported.push(entry);
+        if skip {
+            let mut not_exported = Vec::new();
+            let mut on_damaged = |path| not_exported.push(path);
+            engine.export_readable(&handle, &paths.stage_content, &mut on_entry, &mut on_damaged, progress, cancel)?;
+            not_exported.sort();
+            same_damage(&damaged, &not_exported)?;
+        } else {
+            engine.export_tree(&handle, &paths.stage_content, &mut on_entry, progress, cancel).map_err(damaged_item)?;
+        }
         engine.close(handle)?;
         compare(&expected, &expected_from_entries(&exported)?)?;
-        let fresh = list_vault(engine.as_mut(), dir, &request.password, id, progress, cancel)?;
+        let (fresh, still) = list_source_again(engine.as_mut(), dir, &request.password, id, skip, progress, cancel)?;
         engine.shutdown()?;
+        same_damage(&damaged, &still)?;
         compare(&expected, &expected_from_entries(&fresh)?)?;
         let staged = scan_tree(&paths.stage_content, &ctx.scan_policy, cancel)?.into_inventory()?;
         compare(&expected, &snapshot(&staged, progress, cancel)?)?;
@@ -153,6 +241,7 @@ pub fn remove_protection(
         tx.phase("publishing")?;
         rename(&paths.stage_content, &paths.destination)?;
         tx.phase("published")?;
+        left_out = damaged;
         let commit = CancelToken::new();
         verify_restored(ctx, &paths, tx.record(), progress, &commit)?;
         clean_stage(&paths, tx.record())?;
@@ -176,7 +265,13 @@ pub fn remove_protection(
         }
         Err(error) => return Err(maintenance::failure(&mut tx, error)),
     };
-    Ok(RemoveProtectionOutcome { operation_id: op, restored: paths.destination, package, extra_files: None })
+    Ok(RemoveProtectionOutcome {
+        operation_id: op,
+        restored: paths.destination,
+        package,
+        extra_files: None,
+        damaged: left_out,
+    })
 }
 
 /// True when this restore stopped with its plaintext still in the restoring folder: at
@@ -232,6 +327,12 @@ fn abort_staged(
 pub fn check_request(request: &RemoveProtectionRequest) -> LwResult<()> {
     if !request.acknowledged_plaintext {
         return Err(LwError::new(ErrorCode::InvalidSelection, "confirm that restoring the folder creates plaintext"));
+    }
+    if request.skip_damaged && request.delete_package {
+        return Err(LwError::new(
+            ErrorCode::InvalidSelection,
+            "leaving out what's damaged keeps the encrypted copy, so it can't be deleted at the same time",
+        ));
     }
     if let Some(name) = &request.destination_name {
         validate_name(name)?;
@@ -365,6 +466,16 @@ pub(crate) fn recover(
         PackageDisposition::Deleted
     } else {
         let item = maintenance::resolve_record(&record)?;
+        if maintenance::cleared_elsewhere(&item, &record)? {
+            ctx.journal.complete(op)?;
+            let mut message = maintenance::CLEARED_ELSEWHERE.to_string();
+            for left in [&paths.destination, &paths.stage] {
+                if exists(left)? {
+                    message.push_str(&format!(". What was restored is at {}, unencrypted", left.display()));
+                }
+            }
+            return Ok(RecoveryOutcome { operation_id: op, state: ItemState::Locked, message });
+        }
         let held = maintenance::check_claim(&item, &record)?;
         let mut tx = Tx::resume(ctx, record, Some(item.layout.coordination_dir.clone()));
         // The destination is this restore's only if the publish rename happened: the phase
@@ -430,12 +541,15 @@ pub(crate) fn recover(
                 let password = password.ok_or_else(|| {
                     maintenance::recovery("enter the vault password to verify the encrypted original")
                 })?;
+                // A restore that left out what's damaged has a package that never reads whole.
+                let skip = tx.record().skip_damaged == Some(true);
                 let mut engine = ctx.engines.spawn()?;
-                list_vault(
+                list_source_again(
                     engine.as_mut(),
                     &item.layout.vault_dir,
                     password,
                     item.descriptor.engine_vault_id,
+                    skip,
                     progress,
                     cancel,
                 )?;
@@ -549,7 +663,7 @@ impl RestorePaths {
         }
         let stage = record.in_parent(&stage)?;
         let layout = PackageLayout::new(&record.parent, record.package_id.ok_or_else(missing)?);
-        let tombstone = layout.data_root.join(format!(".deleting-{}", record.operation_id));
+        let tombstone = layout.data_root.join(format!("{DELETING_PREFIX}{}", record.operation_id));
         Ok(Self {
             kind,
             destination: record.in_parent(target)?,
@@ -1195,6 +1309,7 @@ mod tests {
                     destination_name: Some(destination.into()),
                     delete_package,
                     acknowledged_plaintext: true,
+                    skip_damaged: false,
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -1257,6 +1372,54 @@ mod tests {
             assert_eq!(fs::read(moved.join("nested").join("content.txt")).unwrap(), b"synthetic sample bytes");
             assert!(!fx.share.join("Restored folder").exists(), "{label}");
         }
+    }
+
+    /// Audit 2026-12-15, finding 7: 1 damaged file used to stop the whole restore without
+    /// saying which one it was.
+    #[test]
+    fn a_damaged_file_is_named_and_the_rest_can_be_restored() {
+        let fx = Fixture::new();
+        let source = fx.share.join("Papers");
+        fs::create_dir_all(source.join("broken")).unwrap();
+        fs::write(source.join("broken").join("inside.txt"), b"in a damaged folder").unwrap();
+        fs::write(source.join("bad.txt"), b"will be damaged").unwrap();
+        let launcher = fx.protect("Papers");
+        let vault = lockwell_descriptor::load(&launcher).unwrap().layout.vault_dir;
+        MockEngine::damage_item(&vault, "bad.txt");
+        MockEngine::damage_item(&vault, "broken");
+
+        let error = fx.restore(&launcher, "Restored", false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::VerificationFailed, "{error}");
+        assert_eq!(error.entry().unwrap().as_str(), "bad.txt");
+        assert!(!error.message.contains("bad.txt"), "inner names never go into a message: {error}");
+        assert!(error.user_action().contains("--skip-damaged"), "{}", error.user_action());
+        assert!(crate::list_pending(&fx.ctx).unwrap().operations.is_empty(), "undone");
+
+        let request = |destination: &str, delete_package| RemoveProtectionRequest {
+            launcher: launcher.clone(),
+            password: password(),
+            destination_name: Some(destination.into()),
+            delete_package,
+            acknowledged_plaintext: true,
+            skip_damaged: true,
+        };
+        let run = |request| remove_protection(&fx.ctx, request, &mut NoProgress, &CancelToken::new());
+        // Never together with deleting the only copy of what's damaged.
+        assert_eq!(run(request("Restored", true)).unwrap_err().code, ErrorCode::InvalidSelection);
+
+        // Cut off while it's still staging: recovery doesn't ask for a whole package either.
+        fx.faults.inject("removeProtection:before-publishing", Fault::Crash);
+        assert!(crate::context::is_injected_crash(&run(request("Restored", false)).unwrap_err()));
+        let outcome = fx.recover(RecoveryDecision::Automatic).unwrap();
+        assert!(outcome.message.contains("rolled back"), "{}", outcome.message);
+
+        let outcome = run(request("Restored", false)).unwrap();
+        assert_eq!(outcome.damaged, ["bad.txt", "broken"]);
+        assert!(matches!(outcome.package, PackageDisposition::Retained { .. }));
+        let restored = fx.share.join("Restored");
+        assert_eq!(fs::read(restored.join("nested").join("content.txt")).unwrap(), b"synthetic sample bytes");
+        assert!(!restored.join("bad.txt").exists() && !restored.join("broken").exists());
+        assert!(launcher.exists() && vault.exists());
     }
 
     #[test]
@@ -1557,6 +1720,7 @@ mod tests {
                     destination_name: Some("Restored folder".into()),
                     delete_package: true,
                     acknowledged_plaintext: true,
+                    skip_damaged: false,
                 },
                 &mut NoProgress,
                 &cancel,

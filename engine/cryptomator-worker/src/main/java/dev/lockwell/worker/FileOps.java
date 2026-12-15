@@ -42,7 +42,7 @@ final class FileOps {
         } else {
             VaultPaths.createFolders(s.fs, dest, firstMissing, s.vaultDir);
         }
-        return new TreeOps(ctx).copyOneFile(source, target, rawDest, attrs.lastModifiedTime(), TreeOps.Direction.IMPORT,
+        return new TreeOps(ctx).copyOneFile(source, target, rawDest, TreeOps.Times.of(attrs), TreeOps.Direction.IMPORT,
                 source.getParent(), s.vaultDir);
     }
 
@@ -70,8 +70,8 @@ final class FileOps {
             throw new WorkerException(ErrorCode.PATH_UNSAFE, "srcPath isn't a regular file");
         }
         Path source = VaultPaths.resolve(s.fs, src);
-        return new TreeOps(ctx).copyOneFile(source, dest, rawSrc, attrs.lastModifiedTime(), TreeOps.Direction.EXPORT,
-                s.vaultDir, dest.getParent());
+        return new TreeOps(ctx, s.sizes, false).copyOneFile(source, dest, rawSrc, TreeOps.Times.of(attrs),
+                TreeOps.Direction.EXPORT, s.vaultDir, dest.getParent());
     }
 
     /**

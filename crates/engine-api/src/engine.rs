@@ -147,6 +147,8 @@ pub struct EngineCapabilities {
     pub mount_root: bool,
     /// `audit_vault` (protocol section 4.18).
     pub audit_vault: bool,
+    /// `list_readable` and `export_readable` (protocol sections 4.5 and 4.6, `skipDamaged`).
+    pub skip_damaged: bool,
     /// `mount_activity` (protocol section 4.17).
     pub mount_activity: bool,
     /// Unmounts and mount activity count the files whose changes failed to reach storage, and
@@ -302,11 +304,23 @@ pub struct VaultHandle {
     wire: String,
     vault_id: EngineVaultId,
     instance: u64,
+    key_file_restored: bool,
 }
 
 impl VaultHandle {
     pub(crate) fn new(wire: String, vault_id: EngineVaultId, instance: u64) -> Self {
-        Self { wire, vault_id, instance }
+        Self { wire, vault_id, instance, key_file_restored: false }
+    }
+
+    pub(crate) fn with_key_file_restored(mut self, restored: bool) -> Self {
+        self.key_file_restored = restored;
+        self
+    }
+
+    /// The item's key file was missing or damaged when it was opened, and the engine put its
+    /// spare copy back. The user should know that something happened to the item's files.
+    pub fn key_file_restored(&self) -> bool {
+        self.key_file_restored
     }
 
     /// The authenticated engine vault ID. Compare it with the descriptor's `engineVaultId`.
@@ -395,6 +409,41 @@ pub trait VaultEngine: Send {
         progress: &mut dyn ProgressSink,
         cancel: &CancelToken,
     ) -> LwResult<TreeSummary>;
+
+    /// [`VaultEngine::list_tree`] with hashes that goes on past damage: the path of each file
+    /// whose content doesn't decrypt, and of each folder whose record can't be read, goes to
+    /// `on_damaged` instead of ending the listing. What a damaged folder holds isn't listed,
+    /// and the summary counts only what can be read. An error of the storage still ends it.
+    ///
+    /// The default implementation refuses with `INTERNAL`. Wrappers must forward this method.
+    fn list_readable(
+        &mut self,
+        vault: &VaultHandle,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        let _ = (vault, on_entry, on_damaged, progress, cancel);
+        Err(not_implemented("listing past damaged items"))
+    }
+
+    /// [`VaultEngine::export_tree`] that leaves damaged items out and reports them as
+    /// [`VaultEngine::list_readable`] does. Nothing of a damaged item is left in `dest_root`.
+    ///
+    /// The default implementation refuses with `INTERNAL`. Wrappers must forward this method.
+    fn export_readable(
+        &mut self,
+        vault: &VaultHandle,
+        dest_root: &Path,
+        on_entry: &mut dyn FnMut(TreeEntry),
+        on_damaged: &mut dyn FnMut(String),
+        progress: &mut dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> LwResult<TreeSummary> {
+        let _ = (vault, dest_root, on_entry, on_damaged, progress, cancel);
+        Err(not_implemented("exporting past damaged items"))
+    }
 
     /// Close the vault and destroy the engine's key copy. Unmount first: closing a mounted
     /// handle fails with `ITEM_BUSY`, and the vault then stays open inside the engine until

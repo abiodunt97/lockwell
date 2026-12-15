@@ -3,6 +3,7 @@ package dev.lockwell.worker;
 import org.cryptomator.cryptofs.ContentRootMissingException;
 import org.cryptomator.cryptofs.FileNameTooLongException;
 import org.cryptomator.cryptofs.FileSystemNeedsMigrationException;
+import org.cryptomator.cryptofs.InvalidFileNodeException;
 import org.cryptomator.cryptofs.VaultConfigLoadException;
 import org.cryptomator.cryptofs.VaultKeyInvalidException;
 import org.cryptomator.cryptofs.VaultVersionMismatchException;
@@ -59,8 +60,13 @@ final class Errors {
      * treated as unavailable. May be null.
      */
     static WorkerException io(IOException e, Step step, Path probe, String what) {
-        if (hasCause(e, AuthenticationFailedException.class)) {
+        // A file header that is cut short is an IllegalArgumentException inside cryptofs's IOException.
+        if (hasCause(e, AuthenticationFailedException.class)
+                || (step == Step.READ_VAULT && hasCause(e, IllegalArgumentException.class))) {
             return new WorkerException(ErrorCode.VERIFICATION_FAILED, what + ": encrypted data failed its integrity check");
+        }
+        if (e instanceof InvalidFileNodeException) {
+            return new WorkerException(ErrorCode.VERIFICATION_FAILED, what + ": the record that says what an item is is missing");
         }
         if (e instanceof ContentRootMissingException) {
             return new WorkerException(ErrorCode.PAYLOAD_MISSING, "vault content root is missing");

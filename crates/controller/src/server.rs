@@ -3,17 +3,16 @@
 //! Every connection carries 1 request. Commands run under a shared gate, `shutdown` takes
 //! it exclusively, so the controller never exits while a command runs.
 //!
-//! Supervision: every [`IDLE_CHECK_INTERVAL`] each unlocked session gets 1 step of its own
-//! ([`Backend::maintain_claim`], then [`Backend::auto_lock`] when it's idle), on a task of its
-//! own under the shared gate, so a stalled share or worker holds back only its own item, and
+//! Supervision: every [`CHECK_INTERVAL`] each unlocked session gets 1 step of its own
+//! ([`Backend::maintain_claim`]), on a task of its own under the shared gate, so a stalled share or worker holds back only its own item, and
 //! a long operation on one item never holds back another. A step that runs longer than
 //! [`STEP_TIME_LIMIT`] is reported ([`Backend::supervision_stalled`]) and that session is skipped
 //! until it ends. Past that limit it no longer holds the shared gate, so a shutdown doesn't
 //! wait for it. Every [`WAKE_PROBE_INTERVAL`] a clock that stops while the computer sleeps is
 //! compared with one that doesn't ([`crate::clocks`]). A gap means the computer slept: every
-//! session is checked at once, idle times count the sleep, and with the lock after sleep
-//! setting every item is locked. Setting the wall clock is never taken for sleep. Supervision
-//! only ever asks for a graceful lock.
+//! session is checked at once, and with the lock after sleep setting every item is locked. Setting the wall clock is never taken for sleep. Supervision
+//! only ever asks for a graceful lock. There's no lock for inactivity: an unlocked item stays
+//! unlocked until the user locks it, apart from the lock after sleep.
 //!
 //! When the OS asks the controller to stop (logout, shutdown, a termination signal, see
 //! [`crate::termination`]) it stops taking requests, cancels running operations, waits for
@@ -24,6 +23,11 @@
 //! At most [`MAX_CONNECTIONS`] requests run at a time. A connection beyond that gets
 //! `ITEM_BUSY` for its request, which then never ran, so the client can simply retry.
 //!
+//! The file manager's right-click entries are told which items are unlocked
+//! ([`lockwell_platform::menus`]), so a locked item offers Unlock and an unlocked one Lock: as
+//! the controller starts, after every request, every [`WAKE_PROBE_INTERVAL`], and as it stops,
+//! when every item counts as locked.
+//!
 //! Plan 1.1: the controller lives only while it's needed. After [`IDLE_EXIT_AFTER`] with no
 //! unlocked session, no running operation and no connected client it exits by itself. It
 //! never exits while a session is unlocked, even one that a lock attempt left unlocked.
@@ -31,15 +35,17 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lockwell_core::{APP_VERSION, ErrorCode, LwError, LwResult, OperationId, Progress, ProgressSink, SessionId};
+use lockwell_platform::menus::ShowUnlocked;
 use tokio::sync::{Notify, RwLock, Semaphore, watch};
 use tokio::time::Instant;
 
-use crate::backend::{Backend, RunningOperation, SessionActivity};
+use crate::backend::{Backend, RunningOperation};
 use crate::catalogue::Catalogue;
 use crate::clocks::ClockReading;
 use crate::framing::{FRAME_TIMEOUT, FrameError, read_frame, write_frame};
@@ -50,16 +56,16 @@ use crate::protocol::{
 };
 use crate::transport::{Connection, Endpoint, Listener};
 
-/// How often the controller looks for idle sessions.
-pub const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// Most connections (and idle checks) handled at the same time.
+/// How often the controller checks every unlocked session (its claim and its drive).
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Most connections (and session checks) handled at the same time.
 pub const MAX_CONNECTIONS: usize = 32;
 /// The controller exits after this long without sessions, operations or clients. It's
-/// checked with the idle lock, so the exit comes up to [`IDLE_CHECK_INTERVAL`] later.
+/// checked with the sessions, so the exit comes up to [`CHECK_INTERVAL`] later.
 pub const IDLE_EXIT_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Pause after a failed accept before the next one.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
-/// How long `shutdown` waits for short requests and an idle check to end.
+/// How long `shutdown` waits for short requests and a session check to end.
 const SHUTDOWN_GATE_WAIT: Duration = Duration::from_secs(5);
 /// Time limit for reading a refused request and for writing its `ITEM_BUSY` answer.
 const REFUSAL_WAIT: Duration = Duration::from_secs(1);
@@ -80,23 +86,29 @@ pub const TERMINATION_LOCK_WAIT: Duration = Duration::from_secs(9);
 const LAST_ROUND_WAIT: Duration = Duration::from_secs(2);
 /// The longest wait for the notices of what's still unlocked, before the controller stops.
 const NOTICE_WAIT: Duration = Duration::from_secs(1);
-/// Windows: closing the console window of a foreground controller leaves it about 5 seconds
-/// before Windows ends it, so its locks get only this long, its last round
-/// [`CONSOLE_CLOSE_LAST_ROUND_WAIT`], and running operations aren't waited for.
-const CONSOLE_CLOSE_LOCK_WAIT: Duration = Duration::from_millis(2500);
-const CONSOLE_CLOSE_LAST_ROUND_WAIT: Duration = Duration::from_millis(1000);
+/// Windows gives a program without a visible window about 5 seconds at a logoff or a shutdown,
+/// and the same when its console window closes ([`crate::termination::is_hurried`]). Then it
+/// ends it, whatever it's doing. So the locks get only this long, their last round
+/// [`HURRIED_LAST_ROUND_WAIT`], and running operations are cancelled but not waited for: the
+/// journal recovers them. An item that isn't locked in time still gets its notice, from what
+/// was noted when it was unlocked ([`Catalogue::tell_left_open`]).
+const HURRIED_LOCK_WAIT: Duration = Duration::from_millis(2500);
+const HURRIED_LAST_ROUND_WAIT: Duration = Duration::from_millis(1000);
 /// How long running operations get to stop at a safe point when the OS asks the controller to
 /// stop. The journal recovers any that don't.
 const OPERATION_STOP_WAIT: Duration = Duration::from_secs(3);
 /// The pause between 2 rounds of locks while files are still open or an unlock still runs.
 const ROUND_PAUSE: Duration = Duration::from_millis(500);
+/// How long the controller waits, as it stops, for the right-click entries to count every
+/// item as locked.
+const MENUS_STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Time limits of the request loop. Tests shorten them.
 #[derive(Debug, Clone, Copy)]
 struct Timing {
     /// Wait for a request on a new connection, and for each frame once it started.
     frame: Duration,
-    idle_check: Duration,
+    check: Duration,
     accept_retry: Duration,
     idle_exit: Duration,
     wake_probe: Duration,
@@ -110,7 +122,7 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             frame: FRAME_TIMEOUT,
-            idle_check: IDLE_CHECK_INTERVAL,
+            check: CHECK_INTERVAL,
             accept_retry: ACCEPT_RETRY_DELAY,
             idle_exit: IDLE_EXIT_AFTER,
             wake_probe: WAKE_PROBE_INTERVAL,
@@ -121,25 +133,12 @@ impl Default for Timing {
     }
 }
 
-/// The sleep clocks ([`crate::clocks`]) and the monotonic clock that idle times are measured
-/// on, at 1 look.
-#[derive(Debug, Clone, Copy)]
-struct Look {
-    clocks: ClockReading,
-    monotonic: Instant,
-}
-
-/// Whether the computer slept between 2 looks, judged by the sleep clocks alone, so setting the
-/// wall clock is never sleep. `None` when it was awake all along, or slept less than
-/// [`WAKE_SLACK`]. Otherwise the sleep the monotonic clock didn't count, to add to idle times:
-/// all of it on macOS and Linux, where that clock stops in sleep, none on Windows, where it
-/// doesn't.
-fn asleep_between(before: Look, after: Look) -> Option<Duration> {
-    if after.clocks.asleep_since(&before.clocks) <= WAKE_SLACK {
-        return None;
-    }
-    let total = after.clocks.total.saturating_sub(before.clocks.total);
-    Some(total.saturating_sub(after.monotonic.saturating_duration_since(before.monotonic)))
+/// How long the computer slept between 2 readings of the sleep clocks ([`crate::clocks`]),
+/// judged by those clocks alone, so setting the wall clock is never sleep. `None` when it was
+/// awake all along, or slept less than [`WAKE_SLACK`].
+fn slept_between(before: &ClockReading, after: &ClockReading) -> Option<Duration> {
+    let asleep = after.asleep_since(before);
+    (asleep > WAKE_SLACK).then_some(asleep)
 }
 
 /// Where connections come from. The real one is the identity-checked [`Listener`].
@@ -158,10 +157,21 @@ impl Accept for Listener {
 /// Fails at once when the endpoint is taken (`ITEM_BUSY`). A failed accept is logged and
 /// retried, because unlocked sessions need the controller.
 pub async fn serve(endpoint: &Endpoint, backend: Arc<dyn Backend>, catalogue: Arc<Catalogue>) -> LwResult<()> {
+    serve_showing_unlocked(endpoint, backend, catalogue, None).await
+}
+
+/// [`serve`], telling the file manager's right-click entries which items are unlocked through
+/// `menus` ([`lockwell_platform::menus::for_profile`]). `None` tells nobody.
+pub async fn serve_showing_unlocked(
+    endpoint: &Endpoint,
+    backend: Arc<dyn Backend>,
+    catalogue: Arc<Catalogue>,
+    menus: Option<ShowUnlocked>,
+) -> LwResult<()> {
     // Watched before anyone can reach the controller, so no request finds it unprotected.
     let stop = crate::termination::requested();
     let listener = Listener::bind(endpoint)?;
-    serve_with(listener, backend, catalogue, Timing::default(), stop).await
+    serve_with(listener, backend, catalogue, Timing::default(), stop, menus).await
 }
 
 async fn serve_with(
@@ -170,6 +180,7 @@ async fn serve_with(
     catalogue: Arc<Catalogue>,
     timing: Timing,
     stop: impl Future<Output = &'static str> + Send,
+    menus: Option<ShowUnlocked>,
 ) -> LwResult<()> {
     let state = Arc::new(State {
         backend,
@@ -180,40 +191,52 @@ async fn serve_with(
         clients: AtomicUsize::new(0),
         stopped: Notify::new(),
         timing,
+        menus,
+        menus_state: Mutex::default(),
     });
+    // Right after a controller that stopped without saying so, nothing is unlocked.
+    show_menus(&state);
+    state.backend.started();
     let slots = Slots {
         connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         // Refusals run on their own tasks too, up to this many. Past that they're answered
         // in the loop, which waits at most twice REFUSAL_WAIT for each.
         refusals: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
     };
-    let mut tick = tokio::time::interval(timing.idle_check);
+    let mut tick = tokio::time::interval(timing.check);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut probe = tokio::time::interval(timing.wake_probe);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let look = || (timing.clocks)().map(|clocks| Look { clocks, monotonic: Instant::now() });
-    let mut last_look = look();
+    let mut last_look = (timing.clocks)();
     let mut idle_since = Instant::now();
     tokio::pin!(stop);
     loop {
         tokio::select! {
             _ = state.stopped.notified() => {
                 tracing::info!("the controller stops after a shutdown request");
+                menus_stopped(&state).await;
                 return Ok(());
             }
             why = &mut stop => {
                 tracing::info!(why, "the controller was asked to stop, so it locks every item it can and exits");
-                terminate(&state, why == crate::termination::CONSOLE_CLOSE).await;
+                let hurried = crate::termination::is_hurried(why);
+                terminate(&state, hurried).await;
+                // The right-click entries correct themselves at the next start.
+                if !hurried {
+                    menus_stopped(&state).await;
+                }
                 crate::termination::finished();
                 return Ok(());
             }
             _ = probe.tick() => {
-                let now = look();
-                let asleep = last_look.zip(now).and_then(|(before, after)| asleep_between(before, after));
+                // Catches what changed without a request: a lock after sleep, a lost drive.
+                show_menus(&state);
+                let now = (timing.clocks)();
+                let asleep = last_look.as_ref().zip(now.as_ref()).and_then(|(before, after)| slept_between(before, after));
                 last_look = now.or(last_look);
                 if let Some(asleep) = asleep {
                     tracing::info!(asleep_secs = asleep.as_secs(), "the computer woke up, so every unlocked item is checked now");
-                    woke_up(&state, asleep);
+                    woke_up(&state);
                     tick.reset();
                 }
             }
@@ -234,6 +257,7 @@ async fn serve_with(
                                 idle_secs = idle_since.elapsed().as_secs(),
                                 "no unlocked item, operation or client for a while, so the controller exits"
                             );
+                            menus_stopped(&state).await;
                             return Ok(());
                         }
                         Ok(result) => {
@@ -274,7 +298,9 @@ async fn dispatch(result: LwResult<Connection>, state: &Arc<State>, slots: &Slot
         tokio::spawn(async move {
             let _permit = permit;
             let _client = client;
-            handle(connection, state).await;
+            handle(connection, Arc::clone(&state)).await;
+            // An unlock or a lock may have changed which entries an item gets.
+            show_menus(&state);
         });
     } else if let Ok(permit) = slots.refusals.clone().try_acquire_owned() {
         tokio::spawn(async move {
@@ -323,21 +349,21 @@ async fn refuse_busy(mut stream: Connection) {
     let _ = write_frame(&mut stream, &ServerFrame::new(id, final_message(Err(error))), REFUSAL_WAIT).await;
 }
 
-/// Start 1 supervision step for every session that has none running: its claim and drive,
-/// then the inactivity lock when it's idle. Never during a shutdown.
+/// Start 1 supervision step for every session that has none running: its claim and drive.
+/// Never during a shutdown.
 fn supervise_all(state: &Arc<State>) {
     if state.shutting_down.load(Ordering::Acquire) {
         return;
     }
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        let (backend, catalogue) = (Arc::clone(&state.backend), Arc::clone(&state.catalogue));
-        // Reads the local catalogue, which is quick, but still not on the loop.
-        let Ok(plan) = tokio::task::spawn_blocking(move || idle_plan(backend.as_ref(), &catalogue)).await else {
+        let backend = Arc::clone(&state.backend);
+        // Takes the backend's registry lock, which is quick, but still not on the loop.
+        let Ok(sessions) = tokio::task::spawn_blocking(move || sessions_to_check(backend.as_ref())).await else {
             return;
         };
-        for (session_id, auto_lock) in plan {
-            start_step(&state, session_id, auto_lock);
+        for session_id in sessions {
+            start_step(&state, session_id);
         }
     });
 }
@@ -345,7 +371,7 @@ fn supervise_all(state: &Arc<State>) {
 /// 1 supervision step of `session_id` on a task of its own, unless one is still running:
 /// a session whose storage or worker stalled holds back nobody else. A step that takes longer
 /// than [`STEP_TIME_LIMIT`] is reported once, and the session gets no new step until it ends.
-fn start_step(state: &Arc<State>, session_id: SessionId, auto_lock: Option<Duration>) {
+fn start_step(state: &Arc<State>, session_id: SessionId) {
     if !state.supervising.lock().unwrap_or_else(PoisonError::into_inner).insert(session_id) {
         return;
     }
@@ -360,14 +386,7 @@ fn start_step(state: &Arc<State>, session_id: SessionId, auto_lock: Option<Durat
             return;
         }
         let backend = Arc::clone(&state.backend);
-        let mut step = tokio::task::spawn_blocking(move || {
-            backend.maintain_claim(session_id);
-            if let Some(limit) = auto_lock
-                && let Err(error) = backend.auto_lock(session_id, limit)
-            {
-                tracing::info!(code = %error.code, "an idle item stays unlocked for now");
-            }
-        });
+        let mut step = tokio::task::spawn_blocking(move || backend.maintain_claim(session_id));
         if tokio::time::timeout(state.timing.step_limit, &mut step).await.is_err() {
             tracing::warn!("the check of an unlocked item is taking long, the other items are checked meanwhile");
             // A shutdown mustn't wait for storage that doesn't answer. Its session stays taken
@@ -390,9 +409,9 @@ impl Drop for Supervising {
     }
 }
 
-/// The computer woke up: idle times count the sleep from now on, every item is locked when
-/// the user wants that after sleep, and every session is checked at once.
-fn woke_up(state: &Arc<State>, asleep: Duration) {
+/// The computer woke up: every item is locked when the user wants that after sleep, and every
+/// session is checked at once.
+fn woke_up(state: &Arc<State>) {
     if state.shutting_down.load(Ordering::Acquire) {
         return;
     }
@@ -401,7 +420,7 @@ fn woke_up(state: &Arc<State>, asleep: Duration) {
         let (backend, catalogue) = (Arc::clone(&state.backend), Arc::clone(&state.catalogue));
         let woke = tokio::task::spawn_blocking(move || {
             let lock = catalogue.settings().lock_on_session_lock;
-            backend.woke_up(asleep, lock);
+            backend.woke_up(lock);
         });
         if woke.await.is_ok() {
             supervise_all(&state);
@@ -414,11 +433,11 @@ fn woke_up(state: &Arc<State>, asleep: Duration) {
 /// still open (programs are being closed too) or an unlock is still running, until
 /// [`TERMINATION_LOCK_WAIT`] is up. A round never starts while another runs: the last one gets
 /// [`LAST_ROUND_WAIT`] to end. Then every item that stays unlocked gets a notice. With `quick`
-/// (a console window closing on Windows) everything gets less time.
+/// (Windows is about to end the controller) everything gets less time.
 async fn terminate(state: &Arc<State>, quick: bool) {
     state.shutting_down.store(true, Ordering::Release);
     let (wait, last_round_wait) = if quick {
-        (CONSOLE_CLOSE_LOCK_WAIT.min(state.timing.termination_wait), CONSOLE_CLOSE_LAST_ROUND_WAIT)
+        (HURRIED_LOCK_WAIT.min(state.timing.termination_wait), HURRIED_LAST_ROUND_WAIT)
     } else {
         (state.timing.termination_wait, LAST_ROUND_WAIT)
     };
@@ -474,6 +493,64 @@ struct State {
     clients: AtomicUsize,
     stopped: Notify,
     timing: Timing,
+    /// Tells the right-click entries which items are unlocked. `None` tells nobody.
+    menus: Option<ShowUnlocked>,
+    /// Held while they're told, so 1 telling never overtakes another.
+    menus_state: Mutex<MenusState>,
+}
+
+#[derive(Default)]
+struct MenusState {
+    /// The controller stops: every item counts as locked from now on.
+    stopped: bool,
+    /// The last telling failed and was logged, so the next failures aren't.
+    failed: bool,
+}
+
+/// Tell the right-click entries which items are unlocked now, on a blocking task that nothing
+/// waits for: the registry or a file mustn't hold up a request.
+fn show_menus(state: &Arc<State>) {
+    if state.menus.is_some() {
+        let state = Arc::clone(state);
+        drop(tokio::task::spawn_blocking(move || tell_menus(&state, false)));
+    }
+}
+
+/// As the controller stops: every item counts as locked, because each unlocked view ends with
+/// the controller (its engine worker stops once the controller is gone). Waits at most
+/// [`MENUS_STOP_WAIT`].
+async fn menus_stopped(state: &Arc<State>) {
+    if state.menus.is_some() {
+        let state = Arc::clone(state);
+        let told = tokio::task::spawn_blocking(move || tell_menus(&state, true));
+        if tokio::time::timeout(MENUS_STOP_WAIT, told).await.is_err() {
+            tracing::warn!("the right-click entries weren't told in time that every item is locked");
+        }
+    }
+}
+
+fn tell_menus(state: &State, stopping: bool) {
+    let Some(show) = &state.menus else { return };
+    let mut menus = state.menus_state.lock().unwrap_or_else(PoisonError::into_inner);
+    if menus.stopped {
+        return;
+    }
+    menus.stopped = stopping;
+    let mut items: Vec<PathBuf> = if stopping {
+        Vec::new()
+    } else {
+        state.backend.list_sessions().into_iter().map(|session| session.launcher).collect()
+    };
+    items.sort();
+    items.dedup();
+    match show(&items) {
+        Ok(()) => menus.failed = false,
+        Err(error) if !menus.failed => {
+            menus.failed = true;
+            tracing::warn!(code = %error.code, "the right-click entries couldn't be told which items are unlocked");
+        }
+        Err(_) => {}
+    }
 }
 
 impl State {
@@ -544,7 +621,7 @@ async fn handle(mut stream: Connection, state: Arc<State>) {
     }
 }
 
-/// The exclusive gate for shutdown. Short requests and idle checks are waited for, up to
+/// The exclusive gate for shutdown. Short requests and session checks are waited for, up to
 /// [`SHUTDOWN_GATE_WAIT`]. Running long operations refuse it at once.
 async fn shutdown_gate(state: &State) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, ErrorReply> {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_GATE_WAIT;
@@ -608,6 +685,7 @@ async fn run_long(
     let (tx, mut rx) = watch::channel(None);
     let cancel = operation.cancel.clone();
     let task = tokio::task::spawn_blocking(move || {
+        let _awake = crate::awake::KeepAwake::new();
         let _ = catalogue.record_operation_started(op, kind, None);
         let result = long_command(backend.as_ref(), &operation, command, &mut ChannelProgress(tx));
         let (package_id, journal_operation_id) = match &result {
@@ -669,9 +747,6 @@ fn immediate(backend: &dyn Backend, catalogue: &Catalogue, command: Command) -> 
                 claim_taken_over: report.claim_taken_over,
             })
         }
-        Command::KeepUnlocked(args) => {
-            backend.keep_unlocked(args.session_id).map(|session| Reply::KeptUnlocked { session })
-        }
         Command::ShowReminder(args) => backend.show_reminder(&args.path).map(|reminder| Reply::Reminder { reminder }),
         Command::SetReminder(args) => backend.set_reminder(args).map(|reminder| Reply::ReminderSet { reminder }),
         Command::LockAll {} => Ok(Reply::LockAll(backend.lock_all())),
@@ -727,7 +802,6 @@ fn immediate(backend: &dyn Backend, catalogue: &Catalogue, command: Command) -> 
 
 fn settings(value: crate::catalogue::Settings) -> Reply {
     Reply::Settings(SettingsView {
-        idle_timeout_secs: value.idle_timeout_secs,
         lock_on_session_lock: value.lock_on_session_lock,
         keep_original: value.keep_original,
         sync_folders: value.sync_folders,
@@ -735,24 +809,14 @@ fn settings(value: crate::catalogue::Settings) -> Reply {
         // The controller notices a wake from sleep on every platform (see the module docs).
         session_events_supported: true,
         settings_notice: value.problem.map(|problem| problem.message().to_owned()),
-        ..SettingsView::default()
     })
 }
 
-/// What each session's next supervision step does: every session's claim and drive are
-/// checked, and one idle past its limit gets a step of the inactivity lock too
-/// ([`Backend::auto_lock`]: count file activity, warn, then ask for a graceful lock). A busy
-/// session stays unlocked and is tried again at the next check. Nothing is ever forced. A
-/// session being locked gets no step. A limit of 0 turns the inactivity lock off.
-fn idle_plan(backend: &dyn Backend, catalogue: &Catalogue) -> Vec<(SessionId, Option<Duration>)> {
-    let global = catalogue.settings().idle_timeout_secs;
-    let overrides = catalogue.idle_overrides().unwrap_or_default();
-    let plan = |active: SessionActivity| {
-        let limit = overrides.get(&active.package_id).copied().unwrap_or(global);
-        let idle = limit != crate::catalogue::IDLE_TIMEOUT_OFF && active.idle.as_secs() >= limit;
-        (active.session_id, idle.then(|| Duration::from_secs(limit)))
-    };
-    backend.session_activity().into_iter().filter(|active| !active.locking).map(plan).collect()
+/// The sessions that get a supervision step: every one but those being locked. A step checks
+/// the claim and the drive ([`Backend::maintain_claim`]), and never locks an item for being
+/// unused.
+fn sessions_to_check(backend: &dyn Backend) -> Vec<SessionId> {
+    backend.session_activity().into_iter().filter(|active| !active.locking).map(|active| active.session_id).collect()
 }
 
 fn long_kind(command: &Command) -> Option<LongOperation> {
@@ -1083,6 +1147,7 @@ mod tests {
                 path: protected.launcher.clone(),
                 observed: view.claim.clone(),
                 confirmed,
+                interrupted_operation: None,
             })
         };
         assert_eq!(client.call(clear(false), &mut |_| {}).await.unwrap_err().code, ErrorCode::InvalidSelection);
@@ -1110,6 +1175,7 @@ mod tests {
                 path: path.clone(),
                 observed: view.claim.clone(),
                 confirmed,
+                interrupted_operation: None,
             })
         };
         assert_eq!(client.call(clear(false), &mut |_| {}).await.unwrap_err().code, ErrorCode::InvalidSelection);
@@ -1143,7 +1209,7 @@ mod tests {
 
     const FAST: Timing = Timing {
         frame: Duration::from_millis(300),
-        idle_check: Duration::from_millis(50),
+        check: Duration::from_millis(50),
         accept_retry: Duration::from_millis(10),
         idle_exit: Duration::from_secs(3600),
         wake_probe: Duration::from_secs(3600),
@@ -1155,36 +1221,33 @@ mod tests {
     /// [`FAST`], with an idle exit after a fraction of a second.
     const QUICK_EXIT: Timing = Timing { idle_exit: Duration::from_millis(300), ..FAST };
 
-    /// Long operations run until cancelled. 1 session is past its idle limit and every
-    /// lock attempt finds open files.
+    /// Long operations run until cancelled. With `unlocked`, 1 session nobody uses is unlocked,
+    /// and every lock attempt finds open files.
     struct FakeBackend {
         operations: OperationRegistry,
-        idle_session: Option<(SessionId, PackageId, Instant)>,
-        /// Lock attempts take a while and then succeed (the session stays listed).
-        slow_lock: bool,
-        in_lock: AtomicBool,
+        session: Option<(SessionId, PackageId)>,
+        /// Session checks take a while, and lock attempts work (the session stays listed).
+        slow_check: bool,
+        in_check: AtomicBool,
+        checks: AtomicUsize,
         lock_calls: AtomicUsize,
         cancelled: AtomicBool,
-        /// More sessions to list, beside the idle one.
+        /// More sessions to list, beside the unlocked one.
         listed: Mutex<Vec<SessionView>>,
     }
 
     impl FakeBackend {
-        fn new(idle: bool) -> Arc<Self> {
-            Self::with(idle, false)
+        fn new(unlocked: bool) -> Arc<Self> {
+            Self::with(unlocked, false)
         }
 
-        fn with(idle: bool, slow_lock: bool) -> Arc<Self> {
-            let idle_session = idle.then(|| {
-                let past =
-                    Instant::now().checked_sub(Duration::from_secs(600)).expect("the machine has run 10 minutes");
-                (SessionId::new_random(), PackageId::new_random(), past)
-            });
+        fn with(unlocked: bool, slow_check: bool) -> Arc<Self> {
             Arc::new(Self {
                 operations: OperationRegistry::new(),
-                idle_session,
-                slow_lock,
-                in_lock: AtomicBool::new(false),
+                session: unlocked.then(|| (SessionId::new_random(), PackageId::new_random())),
+                slow_check,
+                in_check: AtomicBool::new(false),
+                checks: AtomicUsize::new(0),
                 lock_calls: AtomicUsize::new(0),
                 cancelled: AtomicBool::new(false),
                 listed: Mutex::new(Vec::new()),
@@ -1238,21 +1301,28 @@ mod tests {
         }
 
         fn lock(&self, session_id: SessionId) -> LwResult<()> {
-            assert_eq!(Some(session_id), self.idle_session.map(|(id, _, _)| id));
+            assert_eq!(Some(session_id), self.session.map(|(id, _)| id));
             self.lock_calls.fetch_add(1, Ordering::SeqCst);
-            if self.slow_lock {
-                self.in_lock.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(300));
-                self.in_lock.store(false, Ordering::SeqCst);
+            if self.slow_check {
                 return Ok(());
             }
             Err(LwError::new(ErrorCode::OpenHandles, "files are open"))
         }
 
+        fn maintain_claim(&self, session_id: SessionId) {
+            assert_eq!(Some(session_id), self.session.map(|(id, _)| id));
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            if self.slow_check {
+                self.in_check.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                self.in_check.store(false, Ordering::SeqCst);
+            }
+        }
+
         fn list_sessions(&self) -> Vec<SessionView> {
-            self.idle_session
+            self.session
                 .iter()
-                .map(|(session_id, package_id, _)| SessionView {
+                .map(|(session_id, package_id)| SessionView {
                     session_id: *session_id,
                     package_id: *package_id,
                     kind: lockwell_core::ItemKind::Directory,
@@ -1263,8 +1333,6 @@ mod tests {
                     notice: None,
                     read_only: false,
                     unlocked_at_unix: 0,
-                    idle_secs: 600,
-                    auto_lock_at_unix: None,
                     locking: false,
                     needs_attention: None,
                     needs_attention_message: None,
@@ -1274,12 +1342,11 @@ mod tests {
         }
 
         fn session_activity(&self) -> Vec<SessionActivity> {
-            self.idle_session
+            self.session
                 .iter()
-                .map(|(session_id, package_id, last_activity)| SessionActivity {
+                .map(|(session_id, package_id)| SessionActivity {
                     session_id: *session_id,
                     package_id: *package_id,
-                    idle: last_activity.elapsed(),
                     locking: false,
                 })
                 .collect()
@@ -1351,12 +1418,23 @@ mod tests {
         accept_failures: usize,
         stop: impl Future<Output = &'static str> + Send + 'static,
     ) -> Running {
+        start_showing(backend, timing, accept_failures, stop, None).await
+    }
+
+    /// [`start_stoppable`], telling `menus` which items are unlocked.
+    async fn start_showing(
+        backend: Arc<dyn Backend>,
+        timing: Timing,
+        accept_failures: usize,
+        stop: impl Future<Output = &'static str> + Send + 'static,
+        menus: Option<ShowUnlocked>,
+    ) -> Running {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::under_base(tmp.path()).unwrap();
         let endpoint = Endpoint::for_user_with_suffix(&dirs, &identity_hash(&tmp.path().to_string_lossy())).unwrap();
         let listener = FlakyListener { inner: Listener::bind(&endpoint).unwrap(), failures: accept_failures };
         let catalogue = Arc::new(Catalogue::open_in_memory());
-        let server = tokio::spawn(serve_with(listener, backend, catalogue, timing, stop));
+        let server = tokio::spawn(serve_with(listener, backend, catalogue, timing, stop, menus));
         let client = Client::new(endpoint.clone());
         client.wait_ready(|| Ok(())).await.unwrap();
         Running { _tmp: tmp, endpoint, client, server }
@@ -1487,7 +1565,7 @@ mod tests {
         let running = start(FakeBackend::new(false), FAST, 0).await;
         let mut silent = running.raw(&[]).await;
         assert_closed_by_server(&mut silent, Duration::from_secs(5)).await;
-        let mut stalled = running.raw(&[&100u32.to_le_bytes()[..], b"{\"v\":1"].concat()).await;
+        let mut stalled = running.raw(&[&100u32.to_le_bytes()[..], b"{\"v\":2"].concat()).await;
         assert_closed_by_server(&mut stalled, Duration::from_secs(5)).await;
         assert!(matches!(running.ping().await.unwrap(), Reply::Pong { .. }));
         running.stop().await;
@@ -1497,10 +1575,10 @@ mod tests {
     async fn unknown_commands_versions_and_arguments_get_typed_rejections() {
         let running = start(FakeBackend::new(false), FAST, 0).await;
         let cases: [(&[u8], u64, crate::protocol::Rejection); 3] = [
-            (br#"{"v":2,"id":11,"command":{"ping":{}}}"#, 11, crate::protocol::Rejection::UnsupportedVersion),
-            (br#"{"v":1,"id":12,"command":{"runShell":{"cmd":"x"}}}"#, 12, crate::protocol::Rejection::UnknownCommand),
+            (br#"{"v":1,"id":11,"command":{"ping":{}}}"#, 11, crate::protocol::Rejection::UnsupportedVersion),
+            (br#"{"v":2,"id":12,"command":{"runShell":{"cmd":"x"}}}"#, 12, crate::protocol::Rejection::UnknownCommand),
             (
-                br#"{"v":1,"id":13,"command":{"openProtectedItem":{"path":"x","readOnly":"hunter2-secret"}}}"#,
+                br#"{"v":2,"id":13,"command":{"openProtectedItem":{"path":"x","readOnly":"hunter2-secret"}}}"#,
                 13,
                 crate::protocol::Rejection::InvalidArguments,
             ),
@@ -1573,7 +1651,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_idle_lock_keeps_asking_during_long_operations_and_never_forces() {
+    async fn sessions_are_checked_during_long_operations_and_never_locked_for_being_unused() {
         let backend = FakeBackend::new(true);
         let running = Arc::new(start(backend.clone(), FAST, 0).await);
         let worker = {
@@ -1581,11 +1659,12 @@ mod tests {
             tokio::spawn(async move { running.client.call(protect_request(), &mut |_| {}).await })
         };
         wait_until("an operation runs", || !backend.operations().running().is_empty()).await;
-        let before = backend.lock_calls.load(Ordering::SeqCst);
-        wait_until("the idle lock asked twice during the operation", || {
-            backend.lock_calls.load(Ordering::SeqCst) >= before + 2
+        let before = backend.checks.load(Ordering::SeqCst);
+        wait_until("the session was checked twice during the operation", || {
+            backend.checks.load(Ordering::SeqCst) >= before + 2
         })
         .await;
+        assert_eq!(backend.lock_calls.load(Ordering::SeqCst), 0, "nobody asked to lock it");
         // The busy item stays unlocked: shutdown is refused and names it.
         let (op, _) = backend.operations().running()[0];
         running.client.call(Command::Cancel(CancelArgs { operation_id: op }), &mut |_| {}).await.unwrap();
@@ -1607,18 +1686,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn shutdown_waits_for_a_running_idle_check() {
+    async fn shutdown_waits_for_a_running_session_check() {
         let backend = FakeBackend::with(true, true);
         let running = start(backend.clone(), FAST, 0).await;
-        wait_until("an idle check is locking", || backend.in_lock.load(Ordering::SeqCst)).await;
+        wait_until("a session check runs", || backend.in_check.load(Ordering::SeqCst)).await;
         running.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_full_house_answers_item_busy_and_runs_nothing() {
         let backend = FakeBackend::new(false);
-        // No idle check takes a slot while the test fills them.
-        let timing = Timing { idle_check: Duration::from_secs(3600), ..FAST };
+        // No session check takes a slot while the test fills them.
+        let timing = Timing { check: Duration::from_secs(3600), ..FAST };
         let running = Arc::new(start(backend.clone(), timing, 0).await);
         let mut workers = Vec::new();
         for filled in 1..=MAX_CONNECTIONS {
@@ -1664,12 +1743,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_unlocked_session_keeps_the_controller_running() {
-        // The session is idle, and every lock attempt finds open files: it stays unlocked.
+        // Nobody uses the session, and it stays unlocked: only checked, never locked.
         let backend = FakeBackend::new(true);
         let running = start(backend.clone(), QUICK_EXIT, 0).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!running.server.is_finished(), "the controller exited with an item unlocked");
-        assert!(backend.lock_calls.load(Ordering::SeqCst) > 0);
+        assert!(backend.checks.load(Ordering::SeqCst) > 0);
+        assert_eq!(backend.lock_calls.load(Ordering::SeqCst), 0);
         assert!(matches!(running.ping().await.unwrap(), Reply::Pong { .. }));
         running.server.abort();
     }
@@ -1705,7 +1785,7 @@ mod tests {
                 let catalogue = Arc::new(Catalogue::open_in_memory());
                 let backend: Arc<dyn Backend> = FakeBackend::new(false);
                 *restarted.lock().unwrap() =
-                    Some(tokio::spawn(serve_with(listener, backend, catalogue, FAST, std::future::pending())));
+                    Some(tokio::spawn(serve_with(listener, backend, catalogue, FAST, std::future::pending(), None)));
                 Ok(())
             })
         };
@@ -1752,8 +1832,6 @@ mod tests {
                 notice: None,
                 read_only: false,
                 unlocked_at_unix: 0,
-                idle_secs: 0,
-                auto_lock_at_unix: None,
                 locking: false,
                 needs_attention: None,
                 needs_attention_message: None,
@@ -1814,12 +1892,14 @@ mod tests {
                 destination_name: None,
                 delete_package: false,
                 acknowledged_plaintext: true,
+                skip_damaged: false,
             }),
             Command::InspectClaim(PathArgs { path: path() }),
             Command::ClearStaleClaim(ClearStaleClaimArgs {
                 path: path(),
                 observed: ObservedClaim::Free {},
                 confirmed: true,
+                interrupted_operation: None,
             }),
         ];
         for command in named {
@@ -1871,7 +1951,7 @@ mod tests {
     }
 
     /// Asking for the list forgets items whose launcher is surely gone. Nothing else does:
-    /// the idle check never reads those folders.
+    /// the session check never reads those folders.
     #[test]
     fn the_list_of_known_items_forgets_launchers_that_are_gone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1895,8 +1975,8 @@ mod tests {
         note(&folder.join("Renamed away.lwfolder"));
         note(&tmp.path().join("Offline share").join("Elsewhere.lwfolder"));
         let backend = FakeBackend::new(false);
-        idle_plan(backend.as_ref(), &catalogue);
-        assert_eq!(catalogue.list_items().unwrap().len(), 3, "the idle check reads no folders");
+        sessions_to_check(backend.as_ref());
+        assert_eq!(catalogue.list_items().unwrap().len(), 3, "the session check reads no folders");
         let Reply::KnownItems { items, truncated } =
             immediate(backend.as_ref(), &catalogue, Command::ListKnownItems {}).unwrap()
         else {
@@ -1910,34 +1990,20 @@ mod tests {
     }
 
     #[test]
-    fn idle_lock_uses_the_item_policy_and_skips_items_being_locked() {
+    fn every_session_but_one_being_locked_is_checked() {
         struct Recorder(Mutex<Vec<SessionId>>, Vec<SessionActivity>);
         impl Recorder {
             fn calls(&self) -> Vec<SessionId> {
                 self.0.lock().unwrap().clone()
             }
         }
-        let entry = |secs, locking| SessionActivity {
+        let entry = |locking| SessionActivity {
             session_id: SessionId::new_random(),
             package_id: PackageId::new_random(),
-            idle: Duration::from_secs(secs),
             locking,
         };
-        // Global limit 300 s. Idle for 400 s: locked. 100 s: kept. Being locked: skipped.
-        // 200 s with a 120 s item policy: locked.
-        let (old, fresh, locking, policy) = (entry(400, false), entry(100, false), entry(900, true), entry(200, false));
-        let catalogue = Catalogue::open_in_memory();
-        catalogue
-            .note_item(&crate::catalogue::ItemRecord {
-                package_id: policy.package_id,
-                engine_vault_id: None,
-                kind: lockwell_core::ItemKind::Directory,
-                launcher: std::path::Path::new("/p.lwfolder"),
-                display_name: "P",
-            })
-            .unwrap();
-        catalogue.set_item_idle_timeout(policy.package_id, Some(120)).unwrap();
-        let recorder = Arc::new(Recorder(Mutex::new(Vec::new()), vec![old, fresh, locking, policy]));
+        let (first, second, locking) = (entry(false), entry(false), entry(true));
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new()), vec![first, second, locking]));
 
         /// A backend that only reports the activity above and records lock calls.
         struct Only(Arc<Recorder>, OperationRegistry);
@@ -2001,33 +2067,17 @@ mod tests {
             }
         }
         let backend = Only(Arc::clone(&recorder), OperationRegistry::new());
-        let mut plan = idle_plan(&backend, &catalogue);
-        plan.sort();
-        let mut expected = vec![
-            (old.session_id, Some(Duration::from_secs(300))),
-            (fresh.session_id, None),
-            (policy.session_id, Some(Duration::from_secs(120))),
-        ];
+        let mut checked = sessions_to_check(&backend);
+        checked.sort();
+        let mut expected = vec![first.session_id, second.session_id];
         expected.sort();
-        // Every session but the one being locked gets a step, and only the idle ones lock.
-        assert_eq!(plan, expected);
-        assert!(recorder.calls().is_empty(), "planning locks nothing");
-
-        // A timeout of 0 turns the automatic lock off: every session is still checked.
-        let off = crate::protocol::SettingsUpdate { idle_timeout_secs: Some(0), ..Default::default() };
-        catalogue.update_settings(&off).unwrap();
-        catalogue.set_item_idle_timeout(policy.package_id, Some(0)).unwrap();
-        assert!(idle_plan(&backend, &catalogue).iter().all(|(_, auto_lock)| auto_lock.is_none()));
-        assert_eq!(idle_plan(&backend, &catalogue).len(), 3);
+        assert_eq!(checked, expected);
+        assert!(recorder.calls().is_empty(), "choosing locks nothing");
     }
 
-    /// A look `awake` seconds awake and `total` seconds in all after a fixed start, when the
-    /// monotonic clock had counted `monotonic` seconds.
-    fn look_at(start: tokio::time::Instant, awake: u64, total: u64, monotonic: u64) -> Look {
-        Look {
-            clocks: ClockReading { awake: Duration::from_secs(awake), total: Duration::from_secs(total) },
-            monotonic: start + Duration::from_secs(monotonic),
-        }
+    /// A reading `awake` seconds awake and `total` seconds in all after a fixed start.
+    fn at(awake: u64, total: u64) -> ClockReading {
+        ClockReading { awake: Duration::from_secs(awake), total: Duration::from_secs(total) }
     }
 
     /// Audit 2026-12-08 finding 10: sleep is the time the clock that counts it ran ahead of the
@@ -2035,16 +2085,11 @@ mod tests {
     /// step forward or back is never sleep, and a late look awake isn't either.
     #[test]
     fn sleep_is_told_from_the_clocks() {
-        let start = tokio::time::Instant::now();
-        let at = |awake, total, monotonic| look_at(start, awake, total, monotonic);
-        assert_eq!(asleep_between(at(0, 0, 0), at(5, 5, 5)), None);
-        assert_eq!(asleep_between(at(0, 0, 0), at(3605, 3605, 3605)), None, "a look that came late, awake");
-        assert_eq!(asleep_between(at(0, 0, 0), at(6, 12, 6)), None, "a short sleep isn't counted");
-        // macOS and Linux: the monotonic clock missed the sleep, so idle times get it.
-        assert_eq!(asleep_between(at(0, 0, 0), at(5, 3605, 5)), Some(Duration::from_secs(3600)));
-        // Windows: it counted the sleep already. Still a wake, with nothing to add.
-        assert_eq!(asleep_between(at(0, 0, 0), at(5, 3605, 3605)), Some(Duration::ZERO));
-        assert_eq!(asleep_between(at(100, 100, 0), at(0, 5, 5)), None, "readings out of order");
+        assert_eq!(slept_between(&at(0, 0), &at(5, 5)), None);
+        assert_eq!(slept_between(&at(0, 0), &at(3605, 3605)), None, "a look that came late, awake");
+        assert_eq!(slept_between(&at(0, 0), &at(6, 12)), None, "a short sleep isn't counted");
+        assert_eq!(slept_between(&at(0, 0), &at(5, 3605)), Some(Duration::from_secs(3600)));
+        assert_eq!(slept_between(&at(100, 100), &at(0, 5)), None, "readings out of order");
     }
 
     /// A backend that records the supervision it gets. `maintain_claim` of `stalled` waits
@@ -2056,7 +2101,7 @@ mod tests {
         released: Arc<(Mutex<bool>, std::sync::Condvar)>,
         checks: Mutex<Vec<SessionId>>,
         reported: Mutex<Vec<SessionId>>,
-        woke: Mutex<Vec<(Duration, bool)>>,
+        woke: Mutex<Vec<bool>>,
         stopping_notices: AtomicUsize,
         /// What the last round reported, as `tell_stopping` was given it.
         stopping_last: Mutex<Option<Option<crate::protocol::LockAllView>>>,
@@ -2162,7 +2207,6 @@ mod tests {
                 .map(|session_id| SessionActivity {
                     session_id: *session_id,
                     package_id: PackageId::new_random(),
-                    idle: Duration::ZERO,
                     locking: false,
                 })
                 .collect()
@@ -2178,8 +2222,8 @@ mod tests {
         fn supervision_stalled(&self, session_id: SessionId) {
             self.reported.lock().unwrap().push(session_id);
         }
-        fn woke_up(&self, asleep: Duration, lock: bool) {
-            self.woke.lock().unwrap().push((asleep, lock));
+        fn woke_up(&self, lock: bool) {
+            self.woke.lock().unwrap().push(lock);
         }
         fn change_password(
             &self,
@@ -2235,14 +2279,14 @@ mod tests {
         Some(ClockReading { awake, total: awake + Duration::from_secs(SLEPT.load(Ordering::SeqCst) as u64) })
     }
 
-    /// Audit 2026-12-08 findings 10 and 11: a wake from sleep is noticed within a probe, idle
-    /// times are told about it with the lock setting, and every item is checked at once, long
-    /// before the next tick.
+    /// Audit 2026-12-08 findings 10 and 11: a wake from sleep is noticed within a probe, the
+    /// backend is told with the lock setting, and every item is checked at once, long before
+    /// the next tick.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wake_checks_every_item_at_once() {
         let backend = Supervised::new(2, false);
         let timing = Timing {
-            idle_check: Duration::from_secs(3600),
+            check: Duration::from_secs(3600),
             wake_probe: Duration::from_millis(50),
             clocks: clocks_with_sleep,
             ..FAST
@@ -2254,9 +2298,7 @@ mod tests {
         assert!(backend.woke.lock().unwrap().is_empty(), "awake all along");
         SLEPT.store(3600, Ordering::SeqCst);
         wait_until("the wake was noticed", || !backend.woke.lock().unwrap().is_empty()).await;
-        let (asleep, lock) = backend.woke.lock().unwrap()[0];
-        assert!(asleep >= Duration::from_secs(3590), "{asleep:?}");
-        assert!(lock, "the default setting locks after sleep");
+        assert!(backend.woke.lock().unwrap()[0], "the default setting locks after sleep");
         wait_until("every item checked again", || {
             backend.sessions.iter().all(|session| backend.checks_of(*session) == 2)
         })
@@ -2345,5 +2387,45 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), running.server).await.expect("it stops").unwrap().unwrap();
         assert!(backend.unattended_locks.load(Ordering::SeqCst) > rounds, "a round after the unlock ended");
         assert_eq!(backend.stopping_notices.load(Ordering::SeqCst), 0, "nothing left to tell");
+    }
+
+    /// The right-click entries learn which items are unlocked as the controller starts and
+    /// after each request. Once it stops every item counts as locked, even one it couldn't
+    /// lock: its unlocked view ends with the controller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_right_click_entries_follow_the_unlocked_items() {
+        let backend = FakeBackend::new(true);
+        let shown: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::default();
+        let menus: ShowUnlocked = {
+            let shown = Arc::clone(&shown);
+            Box::new(move |items| {
+                shown.lock().unwrap().push(items.to_vec());
+                Ok(())
+            })
+        };
+        let last = || shown.lock().unwrap().last().cloned();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let timing = Timing { termination_wait: Duration::from_millis(300), ..FAST };
+        let stop_future = async move { stopped.await.map_or("test", |()| "test") };
+        let running = start_showing(backend.clone(), timing, 0, stop_future, Some(menus)).await;
+        let personal = PathBuf::from("Personal.lwfolder");
+        wait_until("the unlocked item is shown", || last() == Some(vec![personal.clone()])).await;
+
+        let mut other = backend.list_sessions().remove(0);
+        other.session_id = SessionId::new_random();
+        other.launcher = PathBuf::from("Other.lwfolder");
+        backend.listed.lock().unwrap().push(other);
+        running.ping().await.unwrap();
+        let both = vec![PathBuf::from("Other.lwfolder"), personal.clone()];
+        wait_until("a request shows the new one", || last() == Some(both.clone())).await;
+        backend.listed.lock().unwrap().clear();
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), running.server).await.expect("it stops").unwrap().unwrap();
+        assert!(backend.lock_calls.load(Ordering::SeqCst) > 0, "it tried to lock the item, which stays unlocked");
+        assert_eq!(last(), Some(Vec::new()), "every item counts as locked once it stops");
+        let count = shown.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(shown.lock().unwrap().len(), count, "nothing is shown after that");
     }
 }

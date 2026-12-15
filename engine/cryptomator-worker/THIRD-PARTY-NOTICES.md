@@ -14,9 +14,9 @@ libraries ship no license file at all, so the jar alone isn't enough.
 
 | Group:artifact | Version | License | Pulled in by |
 | --- | --- | --- | --- |
-| org.cryptomator:cryptofs | 2.8.0 | GNU AGPL v3.0 | direct |
-| org.cryptomator:cryptolib | 2.2.0 | GNU AGPL v3.0 | direct, cryptofs |
-| org.cryptomator:siv-mode | 1.5.2 | MIT | cryptolib |
+| org.cryptomator:cryptofs | 2.12.1 | GNU AGPL v3.0 | direct |
+| org.cryptomator:cryptolib | 2.4.0 | GNU AGPL v3.0 | direct, cryptofs |
+| org.cryptomator:siv-mode | 1.6.1 | MIT | cryptolib |
 | org.cryptomator:integrations-api | 1.10.1 | GNU AGPL v3.0 | direct, fuse-nio-adapter |
 | org.cryptomator:fuse-nio-adapter | 7.1.0 | GNU AGPL v3.0 | direct |
 | org.cryptomator:jfuse | 0.8.1 | LGPL-3.0-or-later | fuse-nio-adapter |
@@ -28,19 +28,18 @@ libraries ship no license file at all, so the jar alone isn't enough.
 | com.fasterxml.jackson.core:jackson-core | 2.23.0 | Apache License 2.0 | direct (streaming parser) |
 | com.fasterxml.jackson.core:jackson-databind | 2.23.0 | Apache License 2.0 | java-jwt, integrations-api |
 | com.fasterxml.jackson.core:jackson-annotations | 2.23 | Apache License 2.0 | jackson-databind |
-| com.auth0:java-jwt | 4.4.0 | MIT | cryptofs |
-| com.google.dagger:dagger | 2.51.1 | Apache License 2.0 | cryptofs |
+| com.auth0:java-jwt | 4.6.2 | MIT | cryptofs |
+| com.google.dagger:dagger | 2.55 | Apache License 2.0 | cryptofs |
+| jakarta.inject:jakarta.inject-api | 2.0.1.MR | Apache License 2.0 | cryptofs |
 | javax.inject:javax.inject | 1 | Apache License 2.0 | dagger |
-| com.google.guava:guava | 33.2.1-jre | Apache License 2.0 | cryptofs |
-| com.google.guava:failureaccess | 1.0.2 | Apache License 2.0 | guava |
+| com.google.guava:guava | 33.7.2-jre | Apache License 2.0 | cryptolib |
+| com.google.guava:failureaccess | 1.0.3 | Apache License 2.0 | guava |
 | com.google.guava:listenablefuture | 9999.0-empty-to-avoid-conflict-with-guava | Apache License 2.0 | guava |
-| com.google.code.findbugs:jsr305 | 3.0.2 | Apache License 2.0 | guava |
-| org.checkerframework:checker-qual | 3.42.0 | MIT | guava |
-| com.google.errorprone:error_prone_annotations | 2.26.1 | Apache License 2.0 | guava |
-| com.google.j2objc:j2objc-annotations | 3.0.0 | Apache License 2.0 | guava |
+| com.google.errorprone:error_prone_annotations | 2.48.0 | Apache License 2.0 | gson |
+| com.google.j2objc:j2objc-annotations | 3.1 | Apache License 2.0 | guava |
 | com.github.ben-manes.caffeine:caffeine | 3.3.1 | Apache License 2.0 | cryptofs, fuse-nio-adapter |
-| org.jspecify:jspecify | 1.0.1 | Apache License 2.0 | caffeine |
-| com.google.code.gson:gson | 2.10.1 | Apache License 2.0 | cryptolib |
+| org.jspecify:jspecify | 1.0.0 | Apache License 2.0 | dagger |
+| com.google.code.gson:gson | 2.14.0 | Apache License 2.0 | cryptolib |
 | org.slf4j:slf4j-api | 2.0.20 | MIT | direct |
 | org.slf4j:slf4j-simple | 2.0.20 | MIT | direct (logs WARN and above to stderr) |
 

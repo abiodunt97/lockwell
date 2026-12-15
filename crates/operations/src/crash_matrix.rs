@@ -456,6 +456,7 @@ impl Fixture {
                     destination_name: Some(self.restored_names()[0].into()),
                     delete_package: workflow.deletes_package(),
                     acknowledged_plaintext: true,
+                    skip_damaged: false,
                 },
                 &mut NoProgress,
                 &CancelToken::new(),
@@ -579,7 +580,7 @@ impl Fixture {
             let vault: Vec<_> = fs::read_dir(path.join("vault"))
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
-                .filter(|n| n.contains("lockwell-"))
+                .filter(|n| n.contains("lockwell-") && n != lockwell_descriptor::MASTERKEY_SPARE_FILE)
                 .collect();
             assert!(vault.is_empty(), "{label}: password change leftovers {vault:?}");
             packages.push(path);
@@ -1156,18 +1157,19 @@ fn a_change_to_the_retired_original_never_leaves_a_stuck_protect() {
         }
         .unwrap_or_else(|e| panic!("{label}: {e}"));
         let retired = fx.retired_dirs().pop().unwrap_or_else(|| panic!("{label}: the changed original is kept"));
-        assert_eq!(
-            outcome.original,
-            crate::protect::OriginalDisposition::Retained { path: retired.clone() },
-            "{label}"
-        );
-        assert!(outcome.warnings.iter().any(|w| w.contains("changed after Lockwell copied it")), "{label}");
+        let crate::protect::OriginalDisposition::Retained { path, changed: Some(changed) } = &outcome.original else {
+            panic!("{label}: {:?}", outcome.original);
+        };
+        assert_eq!(*path, retired, "{label}");
+        assert!(changed.contains("changed after Lockwell copied it"), "{label}: {changed}");
+        // Audit 2026-12-15, finding 4: never advice to delete the newest version.
+        assert!(changed.contains("only copy of your newest changes"), "{label}: {changed}");
         assert!(fx.ctx.journal.list().unwrap().is_empty(), "{label}");
         assert_eq!(fx.vault_content(&fx.package_vault().unwrap(), &old_password()), fx.original(workflow), "{label}");
         if fx.kind == ItemKind::Directory {
             // Finder's .DS_Store alone is kept. Everything that still matched was deleted.
             assert_eq!(names_in(&retired), [".DS_Store"], "{label}");
-            assert!(outcome.warnings.iter().any(|w| w.contains("'.DS_Store'")), "{label}: {:?}", outcome.warnings);
+            assert!(changed.contains("'.DS_Store'"), "{label}: {changed}");
         } else {
             assert_eq!(fs::read(&retired).unwrap(), b"written through a handle that was still open", "{label}");
         }
@@ -1970,6 +1972,7 @@ fn wrong_password_is_never_reported_as_damage() {
             destination_name: Some(RESTORED.into()),
             delete_package: true,
             acknowledged_plaintext: true,
+            skip_damaged: false,
         },
         &mut NoProgress,
         &CancelToken::new(),
@@ -2050,8 +2053,12 @@ fn a_half_written_maintenance_claim_doesnt_block_recovery() {
     backdate(&coordination.join("claim"));
     let local = crate::stale_claim::LocalUse::default();
     let report = crate::stale_claim::inspect_stale_claim(&fx.ctx, &fx.launcher(), &local).unwrap();
-    let request =
-        crate::stale_claim::ClearClaimRequest { launcher: fx.launcher(), observed: report.claim, confirmed: true };
+    let request = crate::stale_claim::ClearClaimRequest {
+        launcher: fx.launcher(),
+        observed: report.claim,
+        confirmed: true,
+        abandoned: None,
+    };
     assert!(crate::stale_claim::clear_stale_claim(&fx.ctx, request, &local).unwrap().cleared);
     assert!(lockwell_coordinator::inspect(&coordination).unwrap().is_free());
 }

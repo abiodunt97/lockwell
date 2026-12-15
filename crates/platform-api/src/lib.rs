@@ -12,6 +12,7 @@
 //! * `registry` (Windows only): per-user registration of that data in `HKCU`.
 //! * `xdg` (Linux only): per-user registration of that data in the XDG data folder.
 //! * [`finder`]: registration of the macOS app bundle and its Finder extension.
+//! * [`menus`]: which items are unlocked, for the right-click entries: Unlock or Lock.
 //! * [`session`]: OS session events. A stub that never fires until WP3.
 //!
 //! Windows, macOS and Linux are implemented, and the test suite runs on all 3, real mounts
@@ -22,6 +23,7 @@ pub mod assoc;
 pub mod finder;
 pub mod identity;
 pub mod locations;
+pub mod menus;
 pub mod mount;
 pub mod open;
 #[cfg(windows)]
@@ -46,7 +48,7 @@ pub use locations::{
     check_selectable, is_drive_root, is_system_location, is_system_location_with, long_selection_path,
 };
 pub use mount::{MountTargetSpec, allocate_mount_target, detach_dead_mount, release_mount_target};
-pub use open::{check_openable_file, check_openable_folder, open_folder, open_with_default_app};
+pub use open::{check_openable_file, check_openable_folder, open_folder, open_web_page, open_with_default_app};
 pub use session::{NoSessionEvents, SessionEvent, SessionEventHandler, SessionEvents, platform_session_events};
 pub use storage::{StorageKind, storage_kind};
 pub use sync::{sync_note, sync_read_only_note, sync_service};

@@ -26,24 +26,31 @@ use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
     STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_EAS,
 };
+use windows_sys::Win32::Security::{
+    ACE_HEADER, CreatePrivateObjectSecurityEx, DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity,
+    GENERIC_MAPPING, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    INHERITED_ACE, SE_DACL_PROTECTED, SEF_DACL_AUTO_INHERIT, TOKEN_QUERY,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
-    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW,
-    FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW, GetVolumePathNameW,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE,
-    SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DEVICE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW, GetVolumeInformationW,
+    GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
+    SYNCHRONIZE, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::{DeleteBlocker, ExtraData, FileCheck, Observed, Persistent, RemoveFail, ScanFacts};
+use super::{DeleteBlocker, ExtraData, FileCheck, Observed, Others, Persistent, RemoveFail, ScanFacts};
 use crate::fsx::{EntryInfo, EntryType, changed_error, unsafe_path_error};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -62,6 +69,7 @@ const CLOUD_ATTRIBUTES: u32 =
 const DRIVE_REMOTE: u32 = 4;
 
 const ERROR_INVALID_FUNCTION: i32 = 1;
+const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 
@@ -269,13 +277,19 @@ fn handle_info(h: &OwnedHandle) -> io::Result<(u32, EntryInfo)> {
         return Err(io::Error::last_os_error());
     }
     let attrs = bh.dwFileAttributes;
-    let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let has_reparse_point = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     // A failed tag query leaves 0, which classifies as a generic reparse point (fails closed).
-    let tag = if is_reparse {
+    let tag = if has_reparse_point {
         reparse_tag(h).unwrap_or(0)
     } else {
         0
     };
+    // Every file and folder in a OneDrive folder carries a cloud reparse point, downloaded ones
+    // too. Windows hides it from most programs (RtlSetProcessPlaceholderCompatibilityMode), so
+    // those look ordinary here. They're ordinary where it's shown as well: the tag isn't a
+    // link. Only one whose content isn't on this computer is a placeholder, and the recall
+    // attributes say so either way.
+    let is_reparse = has_reparse_point && !(is_cloud_tag(tag) && attrs & CLOUD_ATTRIBUTES == 0);
     // SAFETY: `h` is an open handle.
     let file_type = unsafe { GetFileType(raw(h)) };
 
@@ -312,7 +326,7 @@ fn handle_info(h: &OwnedHandle) -> io::Result<(u32, EntryInfo)> {
         hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
         nlink: Some(u64::from(bh.nNumberOfLinks)),
         file_id: Some(file_id_128(h).unwrap_or(fallback_id)),
-        cloud_placeholder: attrs & CLOUD_ATTRIBUTES != 0 || (is_reparse && is_cloud_tag(tag)),
+        cloud_placeholder: attrs & CLOUD_ATTRIBUTES != 0,
     };
     Ok((attrs, info))
 }
@@ -346,9 +360,10 @@ const DELETE_OPEN_ACCESS: u32 = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRI
 /// Nested files use a plain attribute open so scanning them doesn't ask other programs to
 /// share deletion. Their delete permissions are checked by the actual cleanup open.
 pub(crate) fn lstat_for_scan(path: &Path, selection_root: bool) -> io::Result<(EntryInfo, ScanFacts)> {
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    let h = open_handle(path, FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS)?;
-    let (_, info) = handle_info(&h)?;
+    // With the right to read the permissions too, where this account has it.
+    let h = open_handle(path, FILE_READ_ATTRIBUTES | READ_CONTROL, SHARE_ALL, NOFOLLOW_FLAGS)
+        .or_else(|_| open_handle(path, FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS))?;
+    let (attrs, info) = handle_info(&h)?;
     let denied = if info.entry_type == EntryType::Dir || selection_root && info.entry_type == EntryType::File {
         match open_handle(path, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS) {
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => Some(DeleteBlocker::DeleteDenied),
@@ -359,7 +374,210 @@ pub(crate) fn lstat_for_scan(path: &Path, selection_root: bool) -> io::Result<(E
         None
     };
     let device = volume_serial(&info);
-    Ok((info, ScanFacts { device, denied, has_eas: ea_size(&h) > 0, ..ScanFacts::PLAIN }))
+    let hidden_or_system = attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0;
+    let own_permissions = has_own_permissions(path, info.entry_type == EntryType::Dir, &h);
+    let has_eas = ea_size(&h) > 0;
+    Ok((info, ScanFacts { device, denied, has_eas, hidden_or_system, own_permissions, ..ScanFacts::PLAIN }))
+}
+
+/// Whether the entry has permissions that were set on it: a list cut off from its folder's, or
+/// one with an entry it didn't inherit, unless a new item in the same folder gets the same list
+/// ([`is_what_a_new_item_gets`]). The others come back by themselves, because a restored item
+/// gets its permissions from the folder it's put in. `false` when the list can't be read, and on
+/// a volume that keeps none (FAT, exFAT).
+fn has_own_permissions(path: &Path, is_dir: bool, h: &OwnedHandle) -> bool {
+    let Some(mut descriptor) = permissions_of(h) else { return false };
+    // SAFETY: `descriptor` was just filled in by Windows and outlives `list`.
+    let Some(list) = (unsafe { AccessList::of(descriptor.as_mut_ptr().cast()) }) else { return false };
+    let own = list.cut_off || list.any_not_inherited() && !is_what_a_new_item_gets(path, is_dir, &list);
+    own && keeps_permissions(h)
+}
+
+/// The security descriptor of an open file or folder, with only its access list. `None` when it
+/// can't be read.
+fn permissions_of(h: &OwnedHandle) -> Option<Vec<u64>> {
+    let mut needed = 0;
+    // u64 for the alignment a security descriptor needs. 2 KiB hold almost every one.
+    let mut buffer = vec![0u64; 256];
+    loop {
+        let size = (buffer.len() * size_of::<u64>()) as u32;
+        // SAFETY: `h` is open, `buffer` is writable for `size` bytes, and `needed` is a valid
+        // place for the size it would take.
+        let ok = unsafe {
+            GetKernelObjectSecurity(raw(h), DACL_SECURITY_INFORMATION, buffer.as_mut_ptr().cast(), size, &mut needed)
+        };
+        if ok != 0 {
+            return Some(buffer);
+        }
+        if needed <= size || needed > 1024 * 1024 {
+            return None;
+        }
+        buffer.resize((needed as usize).div_ceil(size_of::<u64>()), 0);
+    }
+}
+
+/// The access list in a security descriptor that outlives it.
+struct AccessList<'a> {
+    /// The list takes nothing from the folder above ("inheritance disabled").
+    cut_off: bool,
+    /// Every entry: its header, then the rest of its bytes.
+    entries: Vec<&'a [u8]>,
+}
+
+impl AccessList<'_> {
+    /// `None` without a list, which grants everyone everything.
+    ///
+    /// # Safety
+    ///
+    /// `descriptor` points to a valid security descriptor that nothing changes or frees while
+    /// the result is in use.
+    unsafe fn of(descriptor: *mut c_void) -> Option<Self> {
+        let (mut control, mut revision) = (0, 0);
+        let (mut present, mut defaulted, mut list) = (0, 0, std::ptr::null_mut());
+        // SAFETY: the caller vouches for `descriptor`, and every output is a valid local.
+        let read = unsafe {
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                && GetSecurityDescriptorDacl(descriptor, &mut present, &mut list, &mut defaulted) != 0
+        };
+        if !read || present == 0 || list.is_null() {
+            return None;
+        }
+        // SAFETY: `list` points to the access list inside the descriptor.
+        let count = unsafe { (*list).AceCount };
+        let entries = (0..u32::from(count))
+            .filter_map(|index| {
+                let mut entry = std::ptr::null_mut();
+                // SAFETY: `index` is below the list's own count. An access list entry starts with
+                // its header, which holds the size of the whole entry.
+                unsafe {
+                    (GetAce(list, index, &mut entry) != 0).then(|| {
+                        let size = (*entry.cast::<ACE_HEADER>()).AceSize;
+                        std::slice::from_raw_parts(entry.cast::<u8>(), usize::from(size))
+                    })
+                }
+            })
+            .collect();
+        Some(Self { cut_off: control & SE_DACL_PROTECTED != 0, entries })
+    }
+
+    fn any_not_inherited(&self) -> bool {
+        self.entries.iter().any(|entry| u32::from(entry[ACE_FLAGS]) & INHERITED_ACE == 0)
+    }
+
+    /// The entries in a form that is the same for 2 items with the same permissions: without the
+    /// inherited mark, and without the number of the sign-in. Windows lets the programs of the
+    /// sign-in that made an item read it, and that number is another one after the next sign-in.
+    fn comparable(&self) -> Vec<Vec<u8>> {
+        /// Where the SID of an allow or deny entry starts: after the header and the rights.
+        const SID: usize = size_of::<ACE_HEADER>() + size_of::<u32>();
+        /// `S-1-5-5-`, which 2 more numbers follow.
+        const SIGN_IN: [u8; 12] = [1, 3, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0];
+        self.entries
+            .iter()
+            .map(|entry| {
+                let mut entry = entry.to_vec();
+                entry[ACE_FLAGS] &= !(INHERITED_ACE as u8);
+                if entry.get(SID..).is_some_and(|sid| sid.starts_with(&SIGN_IN)) {
+                    entry.truncate(SID + SIGN_IN.len());
+                }
+                entry
+            })
+            .collect()
+    }
+}
+
+/// Where the flags are in an access list entry ([`ACE_HEADER`]).
+const ACE_FLAGS: usize = 1;
+
+/// Whether `list` is what Windows gives a new item in the folder of `path`. In a folder that has
+/// nothing for its items to inherit, a new item gets the default list of the account that makes
+/// it. None of those entries is marked as inherited, though nobody set them, and a restored item
+/// gets them again. `false` when the folder's permissions can't be read.
+fn is_what_a_new_item_gets(path: &Path, is_dir: bool, list: &AccessList) -> bool {
+    let Some(folder) = path.parent() else { return false };
+    let Ok(folder) = open_handle(folder, READ_CONTROL, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS) else { return false };
+    let Some(mut folder) = permissions_of(&folder) else { return false };
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process handle is always valid, and `token` is a valid place for the result.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    // SAFETY: `token` was just opened and isn't owned by anything else.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let rights = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    let mut made = std::ptr::null_mut();
+    // SAFETY: `folder` holds a valid descriptor, `token` is open, and `rights` and `made` are
+    // valid locals. No permissions of the maker's choice and no object type are documented as
+    // null. Nothing is created but the descriptor.
+    let ok = unsafe {
+        CreatePrivateObjectSecurityEx(
+            folder.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
+            &mut made,
+            std::ptr::null(),
+            i32::from(is_dir),
+            SEF_DACL_AUTO_INHERIT,
+            raw(&token),
+            &rights,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    // SAFETY: `made` was just filled in by Windows and is freed below, after its last use.
+    let same = unsafe { AccessList::of(made) }.is_some_and(|new| new.comparable() == list.comparable());
+    // SAFETY: allocated by CreatePrivateObjectSecurityEx and freed once.
+    unsafe { DestroyPrivateObjectSecurity(&made) };
+    same
+}
+
+/// Whether the volume of `h` keeps access lists at all.
+fn keeps_permissions(h: &OwnedHandle) -> bool {
+    const FILE_PERSISTENT_ACLS: u32 = 0x8;
+    let mut flags = 0;
+    // SAFETY: `h` is open. Every output that isn't wanted is null, with a length of 0.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            raw(h),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    ok != 0 && flags & FILE_PERSISTENT_ACLS != 0
+}
+
+/// Whether a program has the folder `path` open in a way that stops the selection it belongs
+/// to from being renamed (measured on NTFS):
+///
+/// * The selection itself (`selection_root`) can be renamed while others share its deletion, as
+///   File Explorer does with the folder it shows. A command prompt in it doesn't share that.
+/// * A folder inside it stops the rename while anyone has it open, File Explorer included.
+///
+/// A handle held for a moment (an indexer) is waited for. A folder that can't be opened for
+/// another reason counts as free: the rename then says what's wrong.
+pub(crate) fn folder_in_use(path: &Path, selection_root: bool) -> io::Result<bool> {
+    let (access, share) = if selection_root {
+        (DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
+    } else {
+        // The share mode only counts for a handle that could read or change something.
+        (FILE_LIST_DIRECTORY | SYNCHRONIZE, 0)
+    };
+    match retry_sharing_violation(|| open_handle(path, access, share, NOFOLLOW_FLAGS)) {
+        Ok(_) => Ok(false),
+        Err(e) if is_sharing_violation(&e) => Ok(true),
+        Err(e) if lockwell_core::error::is_network_error(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The volume serial number in an entry's file ID: what tells volumes apart on Windows.
@@ -422,12 +640,38 @@ fn check_kind(info: &EntryInfo, want: EntryType) -> io::Result<()> {
 
 pub(crate) fn open_read_nofollow(path: &Path) -> io::Result<File> {
     // No FILE_SHARE_DELETE: the file can't be renamed or deleted while it is being read.
-    let h = open_handle(
-        path,
-        FILE_GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        NOFOLLOW_FLAGS | FILE_FLAG_SEQUENTIAL_SCAN,
-    )?;
+    open_read_sharing(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+}
+
+/// [`open_read_nofollow`] that also refuses a file another program can write to: one it has
+/// open for writing, or mapped into its memory for writing, even with its handle closed. With
+/// [`Others::Nobody`] it refuses a file another program has open at all. While the file is
+/// open here, nobody else can open it that way either.
+pub(crate) fn open_read_alone(path: &Path, others: Others) -> io::Result<File> {
+    let share = match others {
+        Others::Readers => FILE_SHARE_READ,
+        Others::Nobody => 0,
+    };
+    retry_sharing_violation(|| open_read_sharing(path, share))
+}
+
+/// Virus scanners and indexers hold a file for a moment after it changed. So a sharing
+/// violation is tried again for about a second before it counts.
+fn retry_sharing_violation<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match open() {
+            Err(e) if is_sharing_violation(&e) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            opened => return opened,
+        }
+    }
+}
+
+fn open_read_sharing(path: &Path, share: u32) -> io::Result<File> {
+    let h = open_handle(path, FILE_GENERIC_READ, share, NOFOLLOW_FLAGS | FILE_FLAG_SEQUENTIAL_SCAN)?;
     let (_, info) = handle_info(&h)?;
     match info.entry_type {
         EntryType::File => Ok(File::from(h)),
@@ -463,11 +707,23 @@ pub(crate) fn create_new_file(path: &Path) -> io::Result<File> {
 fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     let wfrom = wide_verbatim(from)?;
     let wto = wide_verbatim(to)?;
-    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
-    if unsafe { MoveFileExW(wfrom.as_ptr(), wto.as_ptr(), flags) } == 0 {
-        return Err(io::Error::last_os_error());
+    // A virus scanner or an indexer can hold a file for a moment after it was written, and
+    // Windows then refuses to rename it, or the folder it's in, with a sharing violation or
+    // access denied. A journal or marker update that failed for that would turn a good
+    // operation into one that needs recovery, so it's tried again for half a second.
+    let mut tries = 0;
+    loop {
+        // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
+        if unsafe { MoveFileExW(wfrom.as_ptr(), wto.as_ptr(), flags) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if tries == 5 || !(is_sharing_violation(&error) || error.raw_os_error() == Some(ERROR_ACCESS_DENIED)) {
+            return Err(error);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
@@ -492,18 +748,10 @@ pub(crate) fn sync_file(file: &File) -> io::Result<()> {
 /// needs write access, so the file is opened for writing, but nothing is written. A link,
 /// reparse point, folder or special file at `path` is refused.
 pub(crate) fn sync_file_nofollow(path: &Path) -> io::Result<()> {
-    // A virus scanner may hold a file it was just told about without sharing writes. That
-    // passes quickly, so a sharing violation is tried again for about a second.
-    let mut tries = 0;
-    let h = loop {
-        match open_handle(path, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS) {
-            Err(e) if is_sharing_violation(&e) && tries < 10 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            other => break other?,
-        }
-    };
+    // A virus scanner may hold a file it was just told about without sharing writes.
+    let h = retry_sharing_violation(|| {
+        open_handle(path, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, SHARE_ALL, NOFOLLOW_FLAGS)
+    })?;
     let (_, info) = handle_info(&h)?;
     check_kind(&info, EntryType::File)?;
     File::from(h).sync_all()
@@ -1036,16 +1284,25 @@ fn delete_request_failed(err: io::Error) -> RemoveFail {
     }
 }
 
-fn open_for_delete(path: &Path) -> Result<(OwnedHandle, u32, EntryInfo), RemoveFail> {
-    let h = open_handle(path, DELETE_OPEN_ACCESS, SHARE_ALL, NOFOLLOW_FLAGS).map_err(RemoveFail::before)?;
+fn open_for_delete(path: &Path, share: u32) -> Result<(OwnedHandle, u32, EntryInfo), RemoveFail> {
+    let h = retry_sharing_violation(|| open_handle(path, DELETE_OPEN_ACCESS, share, NOFOLLOW_FLAGS))
+        .map_err(RemoveFail::before)?;
     let (attrs, info) = handle_info(&h).map_err(RemoveFail::before)?;
     Ok((h, attrs, info))
 }
 
 /// Delete one regular file without following links. The checks and the deletion use the
-/// same handle, so nothing can be swapped in between.
+/// same handle, so nothing can be swapped in between. With a `check`, the file is a user's
+/// verified original: one that another program can still write to (open for writing, or mapped
+/// into its memory) is refused with a sharing violation. A write through a mapping changes no
+/// time, and a program that keeps a deleted file open would go on saving into nothing.
 pub(crate) fn remove_file_nofollow(path: &Path, check: Option<&FileCheck>) -> Result<(), RemoveFail> {
-    let (h, attrs, info) = open_for_delete(path)?;
+    let share = if check.is_some() {
+        FILE_SHARE_READ | FILE_SHARE_DELETE
+    } else {
+        SHARE_ALL
+    };
+    let (h, attrs, info) = open_for_delete(path, share)?;
     check_kind(&info, EntryType::File).map_err(RemoveFail::before)?;
     if info.cloud_placeholder {
         return Err(RemoveFail::before(unsafe_path_error("is a cloud placeholder")));
@@ -1069,7 +1326,7 @@ pub(crate) fn remove_file_nofollow(path: &Path, check: Option<&FileCheck>) -> Re
 /// Delete one empty, real directory without following links. With `expected_id`, the
 /// directory must still be the one that was emptied.
 pub(crate) fn remove_dir_nofollow(path: &Path, expected_id: Option<(u64, u128)>) -> Result<(), RemoveFail> {
-    let (h, attrs, info) = open_for_delete(path)?;
+    let (h, attrs, info) = open_for_delete(path, SHARE_ALL)?;
     check_kind(&info, EntryType::Dir).map_err(RemoveFail::before)?;
     if let (Some(want), Some(got)) = (expected_id, info.file_id)
         && want != got

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- For the programs in the bundled Java runtime (Contents/Resources/runtime), signed with
+	     the hardened runtime by scripts/bundle-macos.sh. The JVM compiles code as it runs, which
+	     needs the first 2. The worker loads macFUSE's libfuse, signed by another team, and that
+	     needs the third. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

@@ -78,9 +78,10 @@ for the `lockwell` command-line tool. The user guide is the [README](../README.m
   - 2 controllers (2 Windows users, or 2 `LOCKWELL_HOME` values) can pick the same free
     drive letter at the same moment. The second unlock then fails and keeps its claim,
     so the item needs `recover-claim` before it opens again.
-- Licence: open source under AGPL-3.0-or-later (decided 2026-12-04). Releases wait for the
-  remaining checklist in [docs/licensing-gate.md](licensing-gate.md): an SBOM, complete
-  notices and a published source for every release. See [NOTICE.md](../NOTICE.md).
+- Licence: open source under AGPL-3.0-or-later (decided 2026-12-04). Free distribution is
+  open since 2026-12-13, when the checklist in [docs/licensing-gate.md](licensing-gate.md)
+  was done. See [NOTICE.md](../NOTICE.md). [releasing.md](releasing.md) has the release
+  steps.
 - No independent security review has taken place. The audits above are internal.
 
 Lockwell was built from a private implementation plan that isn't published. References
@@ -98,7 +99,7 @@ criteria and release gates still need platform and hardware evidence.
 | Repo structure, test fixtures, CI per OS | Repository, fixture generator and 3-OS CI configuration exist |
 | Descriptor validation, storage capabilities, engine protocol, coordination, state machine | Implemented for the folder and file workflows. Platform and storage matrix open |
 | Journaled conversion with verification and cleanup, fault-tested | Local conversion of folders and files and the crash matrix (every fault point) pass on all 3 OSes. 21 killed-process recoveries pass on Windows. SMB open |
-| Unlock, lock, auto-lock, remove protection, password change | Controller, CLI and desktop app implemented for folders and files. Real unlock, edit and lock pass on Windows (2026-12-05), macOS and Linux. Lock after sleep, at logoff and at shutdown implemented. Screen-lock events open |
+| Unlock, lock, remove protection, password change | Controller, CLI and desktop app implemented for folders and files. There's no lock for inactivity: an item stays unlocked until it's locked. Real unlock, edit and lock pass on Windows (2026-12-05), macOS and Linux. Lock after sleep, at logoff and at shutdown implemented. Screen-lock events open |
 | Native menus, file association, prompt, management settings | Windows legacy Explorer verbs, the macOS Finder Sync extension, Linux Nautilus scripts and Dolphin and Nemo entries, desktop dialogs and settings implemented. Real file-manager activation and a signed Windows 11 modern menu are open |
 | Managed move, export, restore, orphan recovery | Open |
 | File protection slice | Implemented on local disks on all 3 OSes: protect, open, lock, password change, restore with extra files and recovery. AC-21 to AC-24 pass in the Windows CLI suite. The file-manager and default-app steps aren't run in tests. SMB open |
@@ -148,7 +149,7 @@ Layout from plan section 12.
 | `native/macos-touchid/` | Touch ID unlock helper: Secure Enclave sealing and the Touch ID prompt | Built by `scripts/bundle-macos.sh`. Opt-in (ADR-005). The prompt is tested by hand |
 | `native/macos-finder/` | Finder Sync extension: Finder's right-click entries | Built by `scripts/bundle-macos.sh`, turned on by `lockwell register-shell`. Accepted by macOS 26 with an ad-hoc signature. No badges yet |
 | Windows and Linux file manager entries | Explorer verbs in the registry, Nautilus scripts, Dolphin service menus and Nemo actions, written by `crates/platform-api` (`lockwell register-shell`) | Done. A Windows 11 modern-menu command (`native/windows-shell/`) is planned |
-| `packaging/windows/`, `packaging/macos/`, `packaging/linux/` | Installers and signing | Notes for each OS. Linux desktop entry and MIME file, per-user registration (`lockwell register-shell`), and a macOS app bundle script (`scripts/bundle-macos.sh`, ad-hoc signed) exist. Installers and release signing planned |
+| `packaging/windows/`, `packaging/macos/`, `packaging/linux/` | Installers and signing | Notes for each OS. Linux desktop entry and MIME file, per-user registration (`lockwell register-shell`), a macOS app bundle script (`scripts/bundle-macos.sh`, ad-hoc signed), and the installers (`scripts/build-installer.ps1` for Windows, `scripts/build-installer.sh` for macOS and Linux). `.github/workflows/release.yml` builds them all from a version tag into a draft release. macOS Developer ID signing and notarisation when the secrets are set, Windows signing planned (SignPath) |
 | `tests/fixtures/`, `tests/smb/`, `tests/fault-injection/`, `tests/e2e/`, and the planned `tests/integration/` and `tests/interoperability/` | Cross-crate and system tests | The end-to-end CLI suite (Windows) and its coverage map, the fixture generator and its tests, a disposable Samba share that the storage tests can use (`LOCKWELL_SMB_DIR`), and fault-injection notes. See [tests/README.md](../tests/README.md) |
 | `scripts/` | Developer tools: build and test scripts, the macOS bundle script, the synthetic fixture generator, the dependency-age check | Done |
 | `.github/workflows/` | CI | Windows, macOS and Linux configuration |
@@ -222,7 +223,7 @@ before it changes anything. The policy that applies is printed before the passwo
 prompt, for example `The original will be deleted after verification. Backups and
 snapshots may still contain plaintext.` Deleting doesn't securely wipe the data.
 
-`settings` shows the settings. `--keep-original on|off`, `--idle-timeout <seconds>`,
+`settings` shows the settings. `--keep-original on|off`,
 `--lock-after-sleep on|off` (`--lock-on-session-lock` is the older name, still accepted) and
 `--sync-folders read-only|ask|allow` change them. While keep-original is on, `settings` also
 prints the warning that the desktop app shows under that setting:
@@ -254,13 +255,20 @@ say so and point to `recover-claim`. When the lock finds that another device had
 item over before, it still locks, then warns that changes saved after that may conflict and
 exits with `4`.
 
+`restore --skip-damaged` restores everything that can be read, names what can't, and keeps the
+encrypted copy. `shutdown --unattended` is for setup programs: what the locks have to say is kept
+as notices for the desktop app instead of printed.
+
 `recover-claim <launcher>` is the guided recovery for a claim that a crash, a killed
 controller or a reboot left behind, after which every `open` says `ITEM_BUSY`. It shows the
 claim (purpose, creation time, device label if any), then asks for a confirmation that no
 other device has the item open (`--yes` answers it). It refuses while this controller has
-the item unlocked, while an operation on the item is pending (run `pending` and `recover`
-instead), while a Lockwell drive it can't account for is still mounted on this computer,
-and when the claim changed since it was shown. Nothing ever clears a claim by itself. See
+the item unlocked, while an operation on the item is pending on this computer (run `pending` and
+`recover` instead), while a Lockwell drive it can't account for is still mounted on this computer,
+and when the claim changed since it was shown. An operation that this computer's journal doesn't
+know (it ran on another computer, or the item came from a backup) is shown with what it left, and
+cleared with the claim. The desktop app offers the same steps when an item that still counts as
+in use is unlocked. Nothing ever clears a claim by itself. See
 the [recovery runbook](recovery-runbook.md) section 8.
 
 `change-password` and `restore` first lock the item if this controller has it unlocked. If
@@ -388,6 +396,7 @@ process itself and honours the variable there.
 | [docs/adr/](adr/README.md) | 10 decisions: ADR-009 and ADR-010 accepted, ADR-002 accepted for the licence route, the others waiting for product owner approval |
 | [docs/dev-setup.md](dev-setup.md) | Toolchain, building, testing, environment variables |
 | [docs/licensing-gate.md](licensing-gate.md) | The licence decision and what each release needs |
+| [docs/releasing.md](releasing.md) | How to cut a release with the release workflow, and the planned Windows signing |
 
 User guides (first use, NAS setup, moving items, backups, uninstall) are planned for the
 release work package.

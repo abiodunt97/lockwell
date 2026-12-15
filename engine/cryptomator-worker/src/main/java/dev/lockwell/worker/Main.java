@@ -32,6 +32,7 @@ public final class Main {
                 log.warn("Uncaught {} in thread {}", error.getClass().getSimpleName(), thread.getName()));
         // Before the first request: from then on this process holds passwords and keys.
         Hardening.keepSecretsOutOfDumps(log);
+        Hardening.endAfterTheController(log);
 
         Protocol protocol = new Protocol(stdout);
         if (args.length != 0) {

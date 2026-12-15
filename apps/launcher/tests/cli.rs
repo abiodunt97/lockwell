@@ -53,11 +53,12 @@ impl Run {
         self
     }
 
-    /// Check the documented error output, with the code's general user action, and return
-    /// the code.
+    /// Check the documented error output, with the user action for its code and details, and
+    /// return the code.
     fn error(&self) -> ErrorCode {
         let (code, action) = self.error_and_action();
-        assert_eq!(action, code.user_action(), "{self:?}");
+        let details = self.stderr.lines().find_map(|line| line.strip_prefix("Details: ")).unwrap_or_default();
+        assert_eq!(action, lockwell_core::error::user_action_for(code, details), "{self:?}");
         code
     }
 
@@ -380,9 +381,10 @@ fn help_documents_the_automation_flags_and_exit_codes() {
     );
     assert!(run.stdout.contains("Originals:") && run.stdout.contains("exit code 2"), "{}", run.stdout);
     let settings = home.run(&["settings", "--help"]);
-    for text in ["--keep-original", "--idle-timeout", "--lock-after-sleep", "on|off"] {
+    for text in ["--keep-original", "--lock-after-sleep", "on|off"] {
         assert!(settings.ok().stdout.contains(text), "settings --help doesn't mention {text}\n{settings:?}");
     }
+    assert!(!settings.stdout.contains("--idle-timeout"), "there's no idle timer\n{settings:?}");
     let open = home.run(&["open", "--help"]);
     open.ok();
     assert!(open.stdout.contains("--no-launch") && open.stdout.contains("file"), "{open:?}");
@@ -403,7 +405,7 @@ fn usage_errors_exit_with_2() {
         &["protect", "x", "--keep-original", "--delete-original"],
         &["protect-file", "x", "--delete-original", "--keep-original"],
         &["settings", "--keep-original", "maybe"],
-        &["settings", "--idle-timeout", "59"],
+        &["settings", "--idle-timeout", "600"],
         &["settings", "--lock-on-session-lock"],
         &["settings", "--lock-after-sleep"],
         // Audit 2026-12-09: what clap can't check is a usage error too, before anything starts.
@@ -434,10 +436,10 @@ fn settings_show_and_change_the_keep_original_default() {
     let _controller = Controller::start(&home, None);
     let run = home.run(&["settings"]);
     assert!(run.ok().stdout.starts_with("Keep the original after locking: off\n"), "{run:?}");
-    let run = home.run(&["settings", "--keep-original", "on", "--idle-timeout", "600", "--lock-after-sleep", "off"]);
+    let run = home.run(&["settings", "--keep-original", "on", "--lock-after-sleep", "off"]);
+    assert!(!run.stdout.contains("Idle"), "there's no idle timer\n{run:?}");
     for line in [
         "Keep the original after locking: on",
-        "Idle timeout: 600 seconds",
         "Lock items after the computer sleeps: off",
         // The warning the desktop app shows under the same setting, word for word.
         "Lockwell won't delete the original. It stays unprotected next to the locked copy. Anyone who can open it can \
@@ -447,10 +449,13 @@ fn settings_show_and_change_the_keep_original_default() {
     }
     let run = home.run(&["settings"]);
     assert!(run.ok().stdout.contains("Keep the original after locking: on"), "the setting is stored\n{run:?}");
-    assert!(run.stdout.contains("Idle timeout: 600 seconds"), "{run:?}");
+    assert!(run.stdout.contains("Lock items after the computer sleeps: off"), "{run:?}");
     let run = home.run(&["settings", "--keep-original", "off"]);
     assert!(run.ok().stdout.contains("Keep the original after locking: off"), "{run:?}");
-    assert!(run.stdout.contains("Idle timeout: 600 seconds"), "the other settings keep their value\n{run:?}");
+    assert!(
+        run.stdout.contains("Lock items after the computer sleeps: off"),
+        "the other settings keep their value\n{run:?}"
+    );
     // The setting's older flag still works.
     let run = home.run(&["settings", "--lock-on-session-lock", "on"]);
     assert!(run.ok().stdout.contains("Lock items after the computer sleeps: on"), "{run:?}");
@@ -563,6 +568,32 @@ fn shutdown_without_a_controller_succeeds_and_starts_nothing() {
     run.ok();
     assert!(run.stdout.contains("isn't running"), "{run:?}");
     assert!(!home.listening());
+}
+
+/// Audit 2026-12-15, finding 12: the setup programs use this, and fall back to `shutdown`
+/// with an older lockwell.exe, which answers an unknown option with exit code 2.
+#[test]
+fn an_unattended_shutdown_stops_the_controller() {
+    let home = Home::new();
+    let run = home.run(&["shutdown", "--unattended"]);
+    run.ok();
+    assert!(run.stdout.contains("isn't running"), "{run:?}");
+    let _controller = Controller::start(&home, None);
+    home.run(&["shutdown", "--unattended"]).ok();
+    let deadline = std::time::Instant::now() + QUICK;
+    while home.listening() {
+        assert!(std::time::Instant::now() < deadline, "the controller still runs");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn leaving_out_damaged_files_never_goes_with_deleting_the_package() {
+    let home = Home::new();
+    let both = ["restore", "--acknowledge-plaintext", "--skip-damaged", "--delete-package", "x.lwfolder"];
+    let run = home.run(&both);
+    assert_eq!(run.code, Some(2), "{run:?}");
+    assert!(run.stderr.contains("--delete-package"), "{run:?}");
 }
 
 #[test]

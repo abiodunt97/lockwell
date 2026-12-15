@@ -16,6 +16,8 @@ const COMMANDS: &[&str] = &[
     "macfuse_status",
     "install_macfuse",
     "open_macfuse_settings",
+    "about",
+    "open_web_page",
 ];
 
 fn main() {

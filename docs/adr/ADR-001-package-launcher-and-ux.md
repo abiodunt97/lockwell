@@ -76,5 +76,6 @@ data directory, opened through a temporary decrypted mount.**
       password again (a separate reauthentication policy).
 - [ ] Decide whether `.lockwell-data` is hidden by default on Windows SMB shares, where
       the hidden attribute depends on the server.
-- [ ] Decide the default lock policy: inactivity timeout (proposed 5 minutes) and lock on
-      session lock.
+- [x] Decide the default lock policy: inactivity timeout (proposed 5 minutes) and lock on
+      session lock. Done 2026-12-12: no inactivity timeout. An unlocked item stays
+      unlocked until the user locks it. The lock after sleep stays, on by default.

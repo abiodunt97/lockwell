@@ -85,12 +85,12 @@ class WorkerEndToEndIT {
             assertTrue(r.ok());
             assertEquals(1L, r.result().get("protocolVersion"));
             assertEquals("cryptomator-v8", r.result().get("engine"));
-            assertEquals("cryptofs 2.8.0", r.result().get("engineVersion"));
+            assertEquals("cryptofs 2.12.1", r.result().get("engineVersion"));
             assertTrue(((String) r.result().get("javaVersion")).startsWith("25"));
             @SuppressWarnings("unchecked")
             Map<String, Object> caps = (Map<String, Object>) r.result().get("capabilities");
             for (String cap : List.of("initialize", "authenticate", "importTree", "listTree", "exportTree", "rewrap", "auditVault",
-                    "mountActivity", "failedWrites", "readOnlySwitch")) {
+                    "mountActivity", "failedWrites", "readOnlySwitch", "skipDamaged")) {
                 assertEquals(true, caps.get(cap), cap);
             }
             List<?> providers = (List<?>) caps.get("mountProviders");
@@ -432,6 +432,74 @@ class WorkerEndToEndIT {
         }
     }
 
+    /** Protocol section 4.3: a key file that is gone is put back from its spare copy, and the answer says so once. */
+    @Test
+    void aKeyFileThatIsGoneIsPutBack() throws Exception {
+        Path vault = tmp.resolve("vault");
+        Path live = vault.resolve("masterkey.cryptomator");
+        try (WorkerProcess w = start()) {
+            String id = initialize(w, vault, PASSWORD);
+            byte[] before = Files.readAllBytes(live);
+            Files.delete(live);
+            assertError(w.call("authenticate", f("vaultDir", vault.toString(), "password", "not the password")),
+                    "AUTH_FAILED_OR_KEY_METADATA_INVALID");
+            for (boolean restored : new boolean[] {true, false}) {
+                WorkerProcess.Response r = w.call("authenticate", f("vaultDir", vault.toString(), "password", PASSWORD));
+                assertTrue(r.ok(), () -> r.code() + " " + r.message());
+                assertEquals(id, r.result().get("engineVaultId"));
+                assertEquals(restored ? true : null, r.result().get("keyFileRestored"));
+                assertArrayEquals(before, Files.readAllBytes(live));
+                assertTrue(w.call("close", f("handle", r.result().get("handle"))).ok());
+            }
+        }
+    }
+
+    /** Protocol sections 4.5 and 4.6: a damaged file is named in the error, or reported and left out with {@code skipDamaged}. */
+    @Test
+    void aDamagedFileIsNamedOrSkipped() throws Exception {
+        Path source = tmp.resolve("source");
+        Files.createDirectories(source.resolve("docs"));
+        Files.writeString(source.resolve("docs").resolve("fine.txt"), "fine");
+        Files.write(source.resolve("docs").resolve("broken.bin"), randomBytes(50_000, 3));
+        Path vault = tmp.resolve("vault");
+        try (WorkerProcess w = start()) {
+            initialize(w, vault, PASSWORD);
+            String handle = authenticate(w, vault, PASSWORD);
+            assertTrue(w.call("importTree", f("handle", handle, "sourceRoot", source.toString())).ok());
+            assertTrue(w.call("close", f("handle", handle)).ok());
+            try (var stored = Files.walk(vault.resolve("d"))) {
+                Path largest = stored.filter(Files::isRegularFile)
+                        .max(java.util.Comparator.comparingLong(p -> p.toFile().length())).orElseThrow();
+                byte[] bytes = Files.readAllBytes(largest);
+                bytes[bytes.length - 1] ^= 1;
+                Files.write(largest, bytes);
+            }
+            String again = authenticate(w, vault, PASSWORD);
+            WorkerProcess.Response listed = w.call("listTree", f("handle", again, "hashes", true));
+            assertError(listed, "VERIFICATION_FAILED");
+            assertEquals("docs/broken.bin", listed.path());
+            WorkerProcess.Response exported = w.call("exportTree", f("handle", again, "destRoot", tmp.resolve("out").toString()));
+            assertError(exported, "VERIFICATION_FAILED");
+            assertEquals("docs/broken.bin", exported.path());
+
+            Path dest = tmp.resolve("restored");
+            for (WorkerProcess.Response r : List.of(w.call("listTree", f("handle", again, "hashes", true, "skipDamaged", true)),
+                    w.call("exportTree", f("handle", again, "destRoot", dest.toString(), "skipDamaged", true)))) {
+                assertTrue(r.ok(), () -> r.code() + " " + r.message());
+                assertEquals(Map.of("files", 2L, "dirs", 1L, "bytes", 4L, "damagedEntries", 1L), r.result());
+                Map<String, Object> broken = r.events("entry").stream().filter(e -> "docs/broken.bin".equals(e.get("path"))).findFirst().orElseThrow();
+                assertEquals("file", broken.get("kind"));
+                assertEquals(true, broken.get("damaged"));
+                assertFalse(broken.containsKey("sha256"));
+                assertTrue(r.events("entry").stream().filter(e -> e != broken).noneMatch(e -> e.containsKey("damaged")));
+            }
+            assertEquals("fine", Files.readString(dest.resolve("docs").resolve("fine.txt")));
+            assertFalse(Files.exists(dest.resolve("docs").resolve("broken.bin")));
+            // The size of a cut file can exist or not. This one only has a wrong byte.
+            assertEquals(0L, w.call("auditVault", f("handle", again)).result().get("hiddenItems"));
+        }
+    }
+
     @Test
     void hostileKdfParametersAreRejectedFast() throws Exception {
         Path vault = tmp.resolve("vault");
@@ -553,7 +621,7 @@ class WorkerEndToEndIT {
                     assertEquals(importId, id);
                     assertEquals(false, line.get("ok"), "import must not complete after cancel");
                     importResponse = new WorkerProcess.Response(id, false, null,
-                            (String) ((Map<?, ?>) line.get("error")).get("code"), null, List.of());
+                            (String) ((Map<?, ?>) line.get("error")).get("code"), null, null, List.of());
                 }
             }
             assertEquals("CANCELLED", importResponse.code());

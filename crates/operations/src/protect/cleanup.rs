@@ -20,8 +20,9 @@ use lockwell_core::error::is_network_error;
 use lockwell_core::{CancelToken, ErrorCode, ItemKind, LwError, LwResult, Progress, ProgressPhase, ProgressSink};
 use lockwell_storage::scan::RelPath;
 use lockwell_storage::{
-    EntryInfo, EntryType, Inventory, InventoryEntry, InventoryKind, ScanIssue, fsx, hash::hash_file,
-    remove::remove_tree_verified,
+    FileDigest, Inventory, InventoryEntry, InventoryKind, ScanIssue, fsx,
+    hash::hash_files,
+    remove::{remove_entry_verified, remove_tree_verified},
 };
 
 use super::{Original, is_retryable, scan_report};
@@ -81,6 +82,8 @@ fn says_changed(code: ErrorCode) -> bool {
 fn issue_paths(issue: &ScanIssue) -> Option<Vec<&str>> {
     Some(match issue {
         ScanIssue::ReadOnly { rel }
+        | ScanIssue::HiddenOrSystem { rel }
+        | ScanIssue::OwnPermissions { rel }
         | ScanIssue::Symlink { rel }
         | ScanIssue::ReparsePoint { rel }
         | ScanIssue::CloudPlaceholder { rel }
@@ -178,8 +181,34 @@ pub(super) fn plan(
         bytes_total: to_hash.iter().map(|entry| entry.size).sum(),
     };
     progress.report(done);
+    // The files still the size they were verified at are hashed first, several at once. The
+    // loop below then decides entry by entry, in the same order as before, and stops at the
+    // same entry: hashing stops after a file that can't be read right now.
+    let entries = &report.inventory.entries;
+    let to_compare: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.kind == InventoryKind::File
+                && !keep.contains(&entry.rel.to_slash_string())
+                && matches!(expected.get(&entry.rel.nfc_key()), Some(Expected::File(digest)) if digest.size == entry.size)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let results = hash_files(
+        to_compare.len(),
+        |i| entries[to_compare[i]].rel.to_native(&report.inventory.root),
+        |_, result| matches!(result, Err(error) if is_retryable(error)),
+        &mut |i, _| {
+            done.files_done += 1;
+            done.bytes_done = done.bytes_done.saturating_add(entries[to_compare[i]].size);
+            progress.report(done);
+        },
+        cancel,
+    );
+    let mut hashes: BTreeMap<usize, Option<LwResult<FileDigest>>> = to_compare.into_iter().zip(results).collect();
     let mut matched = BTreeSet::new();
-    for entry in &report.inventory.entries {
+    for (index, entry) in entries.iter().enumerate() {
         let rel = entry.rel.to_slash_string();
         if keep.contains(&rel) {
             continue;
@@ -187,19 +216,18 @@ pub(super) fn plan(
         let same = match (expected.get(&entry.rel.nfc_key()), entry.kind) {
             (Some(Expected::Dir), InventoryKind::Dir) => Same::Yes,
             (Some(Expected::File(digest)), InventoryKind::File) if digest.size == entry.size => {
-                let hashed = hash_file(&entry.rel.to_native(&report.inventory.root), cancel);
-                done.files_done += 1;
-                done.bytes_done = done.bytes_done.saturating_add(entry.size);
-                progress.report(done);
-                match hashed {
-                    Ok(found) if found == *digest => Same::Yes,
-                    Ok(_) => Same::No,
-                    Err(error) if is_retryable(&error) => return Err(error),
-                    Err(error) if says_changed(error.code) => Same::No,
-                    Err(error) => {
+                match hashes.remove(&index).flatten() {
+                    Some(Ok(found)) if found == *digest => Same::Yes,
+                    Some(Ok(_)) => Same::No,
+                    Some(Err(error)) if is_retryable(&error) => return Err(error),
+                    Some(Err(error)) if says_changed(error.code) => Same::No,
+                    Some(Err(error)) => {
                         tracing::warn!(code = %error.code, "a file of a retired original couldn't be read for its cleanup");
                         Same::Unreadable
                     }
+                    // Only a file after one that couldn't be read right now is skipped, and the
+                    // loop has returned at that one.
+                    None => return Err(LwError::new(ErrorCode::Internal, "a file before a failed one wasn't hashed")),
                 }
             }
             _ => Same::No,
@@ -312,18 +340,15 @@ impl Part {
                         Err(error) => return Err(stopped(error, removed)),
                     }
                 }
-                InventoryKind::File => match fsx::lstat(&path) {
-                    Ok(info) if same_file(entry, &info) => match fsx::remove_file_nofollow(&path) {
-                        Ok(()) => removed += 1,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_network_error(&error) => {}
-                        Err(error) if fsx::is_unsafe_path_error(&error) || fsx::is_changed_error(&error) => {
-                            kept.changed.push(rel);
-                        }
-                        Err(error) => return Err(failed_at(&rel, &error, removed)),
-                    },
-                    Ok(_) => kept.changed.push(rel),
+                // Checked on the handle that deletes it: still the file that was hashed, and no
+                // program can write to it any more.
+                InventoryKind::File => match remove_entry_verified(&path, entry) {
+                    Ok(()) => removed += 1,
                     // Gone already: macOS deletes `._x` with `x` where it keeps attributes in it.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_network_error(&error) => {}
+                    Err(error) if fsx::is_unsafe_path_error(&error) || fsx::is_changed_error(&error) => {
+                        kept.changed.push(rel);
+                    }
                     Err(error) => return Err(failed_at(&rel, &error, removed)),
                 },
             }
@@ -354,21 +379,6 @@ fn subtree(scan: &Inventory, dir: &InventoryEntry, path: &Path) -> Inventory {
         entries,
         warnings: Vec::new(),
     }
-}
-
-/// True when `info`, read just now, is still the file `entry` describes: its size and
-/// modification time, and its file ID, change time and creation time where both are known.
-/// The same check the storage crate makes before each deletion.
-fn same_file(entry: &InventoryEntry, info: &EntryInfo) -> bool {
-    fn agree<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
-        a.is_none() || b.is_none() || a == b
-    }
-    info.entry_type == EntryType::File
-        && info.len == entry.size
-        && info.modified == entry.modified
-        && agree(info.file_id, entry.file_id)
-        && agree(info.changed, entry.changed)
-        && agree(info.created, entry.created)
 }
 
 /// A deletion that failed at `rel`, in the storage crate's words, so
@@ -460,7 +470,10 @@ impl Kept {
                 ". Lockwell couldn't read {unreadable} to compare it with the protected copy, so it kept that too"
             ));
         }
-        text.push_str(". The protected copy holds the original as Lockwell copied it");
+        text.push_str(
+            ". The protected copy holds the original as Lockwell copied it, so what was kept may be the only copy of \
+             your newest changes. Compare it with the protected item before you delete anything",
+        );
         text
     }
 }

@@ -135,6 +135,7 @@ impl Fx {
                 destination_name: destination.map(str::to_string),
                 delete_package: delete,
                 acknowledged_plaintext: true,
+                skip_damaged: false,
             },
             &mut NoProgress,
             &CancelToken::new(),
@@ -269,7 +270,7 @@ fn extensionless_names_with_spaces_and_the_keep_policy() {
     let source = fx.file("Tax return 2024", b"synthetic return");
     let outcome = fx.protect_with(&source, None, OriginalPolicy::Keep, password()).unwrap();
     assert_eq!(outcome.launcher, fx.share.join("Tax return 2024.lwfile"));
-    let OriginalDisposition::Retained { path } = &outcome.original else { panic!("kept") };
+    let OriginalDisposition::Retained { path, changed: None } = &outcome.original else { panic!("kept") };
     assert!(path.file_name().unwrap().to_str().unwrap().starts_with("Tax return 2024.lockwell-retired-"));
     assert_eq!(fs::read(path).unwrap(), b"synthetic return");
     assert!(!source.exists());
@@ -318,8 +319,9 @@ fn a_bad_copy_or_a_changed_source_is_refused_and_the_file_kept() {
 fn passwords_and_display_names_are_checked_first() {
     let fx = Fx::new();
     let source = fx.file("Passport.pdf", PASSPORT);
-    let short = fx.protect_with(&source, None, OriginalPolicy::Delete, Secret::from_string("short".into()));
-    assert_eq!(short.unwrap_err().code, ErrorCode::InvalidSelection);
+    // A password's strength is the user's choice, but an empty one is no password.
+    let empty = fx.protect_with(&source, None, OriginalPolicy::Delete, Secret::from_string(String::new()));
+    assert_eq!(empty.unwrap_err().code, ErrorCode::InvalidSelection);
     for stem in ["a:b", "con", "x.lockwell-tmp-1", ""] {
         let error = fx.protect_with(&source, Some(stem), OriginalPolicy::Delete, password()).unwrap_err();
         assert!(matches!(error.code, ErrorCode::InvalidSelection | ErrorCode::InvalidDescriptor), "{stem}: {error}");
@@ -599,6 +601,7 @@ fn change_password_works_for_a_file() {
             destination_name: None,
             delete_package: true,
             acknowledged_plaintext: true,
+            skip_damaged: false,
         },
         &mut NoProgress,
         &CancelToken::new(),

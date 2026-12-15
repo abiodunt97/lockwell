@@ -1,0 +1,636 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T10:18:35.157Z",
+  "title": "Design System: Lockwell",
+  "extensions": {
+    "colorMeta": {
+      "ink": {
+        "role": "neutral",
+        "displayName": "Cut Ink",
+        "canonical": "#0b1621",
+        "oklch": "oklch(19.6% 0.028 249.4)",
+        "tonalRamp": [
+          "#030c16",
+          "#1c2833",
+          "#3a4653",
+          "#5a6876",
+          "#7d8b9a",
+          "#a1b0bf",
+          "#c4d3e3",
+          "#e2f0ff"
+        ]
+      },
+      "ink-soft": {
+        "role": "neutral",
+        "displayName": "Soft Ink",
+        "canonical": "#1c2a37",
+        "oklch": "oklch(27.8% 0.031 247.1)",
+        "tonalRamp": [
+          "#020c17",
+          "#1a2835",
+          "#384755",
+          "#586877",
+          "#7b8b9b",
+          "#9fb0c1",
+          "#c2d3e5",
+          "#e2f1ff"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Stamped Muted",
+        "canonical": "#25303b",
+        "oklch": "oklch(30.4% 0.025 248.7)",
+        "tonalRamp": [
+          "#040c15",
+          "#1d2832",
+          "#3b4652",
+          "#5b6874",
+          "#7e8b98",
+          "#a2b0bd",
+          "#c5d3e1",
+          "#e2f0ff"
+        ]
+      },
+      "heading-ink": {
+        "role": "neutral",
+        "displayName": "Heading Ink",
+        "canonical": "#18212a",
+        "oklch": "oklch(24.3% 0.022 248.7)",
+        "tonalRamp": [
+          "#050c14",
+          "#1e2731",
+          "#3c4650",
+          "#5d6772",
+          "#7f8b96",
+          "#a4afbb",
+          "#c6d3df",
+          "#e4f0fd"
+        ]
+      },
+      "placeholder": {
+        "role": "neutral",
+        "displayName": "Placeholder Ink",
+        "canonical": "#45525f",
+        "oklch": "oklch(43.2% 0.027 248.5)",
+        "tonalRamp": [
+          "#030c16",
+          "#1c2833",
+          "#3a4753",
+          "#5a6875",
+          "#7d8b99",
+          "#a1b0bf",
+          "#c4d3e2",
+          "#e2f0ff"
+        ]
+      },
+      "outline": {
+        "role": "neutral",
+        "displayName": "Padlock Outline",
+        "canonical": "rgb(38 46 54 / 50%)",
+        "oklch": "oklch(29.7% 0.018 248.4 / 50%)",
+        "tonalRamp": [
+          "#070c11",
+          "#21272e",
+          "#3f464d",
+          "#60676f",
+          "#828a92",
+          "#a7afb7",
+          "#cad2db",
+          "#e7f0f8"
+        ],
+        "note": "A translucent hairline, 1px on screen. The ramp is the opaque hue."
+      },
+      "ground-fallback": {
+        "role": "neutral",
+        "displayName": "Ground Fallback",
+        "canonical": "#d6dce2",
+        "oklch": "oklch(89.2% 0.010 247.9)",
+        "tonalRamp": [
+          "#080c0f",
+          "#22272b",
+          "#41464a",
+          "#61676c",
+          "#848a8f",
+          "#a9afb4",
+          "#ccd2d8",
+          "#e9eff5"
+        ]
+      },
+      "black-key-ink": {
+        "role": "neutral",
+        "displayName": "Black Key Ink",
+        "canonical": "#ffffff",
+        "oklch": "oklch(100.0% 0.000 89.9)",
+        "tonalRamp": [
+          "#0b0b0b",
+          "#262626",
+          "#454545",
+          "#666666",
+          "#898989",
+          "#aeaeae",
+          "#d1d1d1",
+          "#eeeeee"
+        ]
+      },
+      "focus-blue": {
+        "role": "primary",
+        "displayName": "Keyboard Blue",
+        "canonical": "#0a5fb8",
+        "oklch": "oklch(49.3% 0.158 255.3)",
+        "tonalRamp": [
+          "#000927",
+          "#002552",
+          "#024387",
+          "#1364be",
+          "#3e89e6",
+          "#75b1fe",
+          "#b4d4fe",
+          "#e4f0ff"
+        ]
+      },
+      "led-locked": {
+        "role": "secondary",
+        "displayName": "Locked Lamp Blue",
+        "canonical": "#0aa2e6",
+        "oklch": "oklch(67.6% 0.147 237.7)",
+        "tonalRamp": [
+          "#000d1a",
+          "#022a3f",
+          "#004b6e",
+          "#106e9c",
+          "#1993cf",
+          "#4db9f7",
+          "#a0d9ff",
+          "#def2ff"
+        ]
+      },
+      "led-unlocked": {
+        "role": "secondary",
+        "displayName": "Unlocked Lamp Amber",
+        "canonical": "#f29b00",
+        "oklch": "oklch(75.9% 0.165 69.9)",
+        "tonalRamp": [
+          "#170700",
+          "#382101",
+          "#5f3c0a",
+          "#8d5907",
+          "#bc780d",
+          "#e99b2e",
+          "#ffc581",
+          "#feebd7"
+        ]
+      },
+      "led-attention": {
+        "role": "secondary",
+        "displayName": "Attention Lamp Red",
+        "canonical": "#e2342b",
+        "oklch": "oklch(59.8% 0.211 28.5)",
+        "tonalRamp": [
+          "#220000",
+          "#500001",
+          "#840808",
+          "#ba1f1a",
+          "#ee4136",
+          "#f9897b",
+          "#febfb6",
+          "#fee9e6"
+        ]
+      },
+      "led-elsewhere": {
+        "role": "secondary",
+        "displayName": "Elsewhere Lamp Steel",
+        "canonical": "#8aa0b5",
+        "oklch": "oklch(69.6% 0.040 247.2)",
+        "tonalRamp": [
+          "#000c1b",
+          "#162839",
+          "#344759",
+          "#54697c",
+          "#768ca0",
+          "#9ab1c6",
+          "#bdd4ea",
+          "#e3f0fe"
+        ]
+      },
+      "led-off": {
+        "role": "secondary",
+        "displayName": "Unlit Glass",
+        "canonical": "#29323a",
+        "oklch": "oklch(31.2% 0.019 245.3)",
+        "tonalRamp": [
+          "#050c13",
+          "#1f282f",
+          "#3d464f",
+          "#5d6771",
+          "#808b94",
+          "#a4afb9",
+          "#c7d3dd",
+          "#e4f0fb"
+        ]
+      },
+      "alert-ink": {
+        "role": "neutral",
+        "displayName": "Alert Ink",
+        "canonical": "#7a1d14",
+        "oklch": "oklch(38.5% 0.129 29.7)",
+        "tonalRamp": [
+          "#230000",
+          "#4e0402",
+          "#7c1f15",
+          "#a34437",
+          "#cb6859",
+          "#f58d7d",
+          "#fbc1b7",
+          "#fee9e5"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "The main window's workspace title, cut into the title bar."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Each dialog's title, cut into its title bar."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "An item's name in the list."
+      },
+      "title-section": {
+        "displayName": "Title Section",
+        "purpose": "Other second-level headings, such as \"What Lockwell uses\" and \"About Lockwell\"."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Running text, hints and outcome plates. Long notes cap at 70ch."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Field labels and key words."
+      },
+      "label-rail": {
+        "displayName": "Label Rail",
+        "purpose": "Keys in an item's action rail."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Words on a state plate."
+      }
+    },
+    "shadows": [
+      {
+        "name": "key-lift",
+        "value": "drop-shadow(0 1px 1px rgb(16 24 32 / 24%)) drop-shadow(0 3px 3px rgb(16 24 32 / 12%))",
+        "purpose": "The --lift token: a close contact shadow and a wider ambient one, applied as a filter to raised keys and drop-downs. Pressed keys, nav keys and cut rail keys don't have it."
+      },
+      {
+        "name": "title-bar-cast",
+        "value": "0 1px 2px rgb(16 24 32 / 22%), 0 5px 12px -4px rgb(16 24 32 / 20%)",
+        "purpose": "Workspace and dialog title bars."
+      },
+      {
+        "name": "base-bar-cast",
+        "value": "0 -1px 2px rgb(16 24 32 / 18%), 0 -5px 12px -4px rgb(16 24 32 / 18%)",
+        "purpose": "Dialog base bar, casting upward."
+      },
+      {
+        "name": "pillar-cast",
+        "value": "6px 0 14px -9px rgb(16 24 32 / 50%)",
+        "purpose": "Navigation pillar onto the workspace, with a 1px outline along its right edge."
+      },
+      {
+        "name": "narrow-bar-cast",
+        "value": "0 4px 10px -6px rgb(16 24 32 / 35%)",
+        "purpose": "The nav bar across the top below 660px."
+      },
+      {
+        "name": "window-frame",
+        "value": "inset 0 0 0 1px var(--outline), inset 0 0 0 2px rgb(255 255 255 / 55%)",
+        "purpose": "A hairline around the whole window with a lit edge inside it."
+      },
+      {
+        "name": "groove",
+        "value": "1px solid rgb(30 40 52 / 30%) + 0 1px 0 rgb(255 255 255 / 90%)",
+        "purpose": "Engraved row and section dividers."
+      },
+      {
+        "name": "stamp",
+        "value": "0 1px 0 rgb(255 255 255 / 60%)",
+        "purpose": "Text shadow for words stamped into chrome."
+      },
+      {
+        "name": "cut",
+        "value": "0 1px 0 rgb(255 255 255 / 70%)",
+        "purpose": "Text shadow for display and headline titles: a lit lip only, no dark upper wall."
+      },
+      {
+        "name": "black-key-words",
+        "value": "0 -1px 0 rgb(0 0 0 / 45%)",
+        "purpose": "Text shadow for words on black chrome."
+      },
+      {
+        "name": "lamp-glow",
+        "value": "0 0 7px 0 <lamp colour>",
+        "purpose": "Soft glow of a lit lamp in its own colour."
+      },
+      {
+        "name": "radio-focus",
+        "value": "0 0 0 2px #0a5fb8, 0 0 6px 2px rgb(10 95 184 / 28%)",
+        "purpose": "Focus ring on a round radio slot."
+      }
+    ],
+    "motion": [
+      {
+        "name": "key-glint",
+        "value": "transform .75s cubic-bezier(.16, 1, .3, 1), band linear-gradient(105deg, transparent 30%, rgb(255 255 255 / 55%) 50%, transparent 70%)",
+        "purpose": "The 1 authored motion: a soft band of light runs across a key on hover or focus, at 40% on black chrome. Off under prefers-reduced-motion."
+      },
+      {
+        "name": "key-press",
+        "value": "transform .08s ease-out",
+        "purpose": "A pressed key moves down 1px."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow",
+        "value": "660px",
+        "purpose": "Below this the pillar becomes a top bar and the logo drops to 40px."
+      }
+    ],
+    "plates": [
+      {
+        "name": "key-silver",
+        "file": "apps/desktop/src/assets/chrome/key-silver.png",
+        "slice": "14 fill / 7px stretch",
+        "states": [
+          "key-silver-hover.png",
+          "key-silver-pressed.png",
+          "key-silver-focus.png"
+        ],
+        "sampledFace": "#cdd6df",
+        "purpose": "Default raised key and drop-down: a polished silver face with a soft horizon reflection below the middle, a hairline outline and a lit inner top edge.",
+        "chamfer": "8px at 2x",
+        "outline": "rgb(52 61 70) at 80%, 2px at 2x"
+      },
+      {
+        "name": "key-black",
+        "file": "apps/desktop/src/assets/chrome/key-black.png",
+        "slice": "14 fill / 7px stretch",
+        "states": [
+          "key-black-hover.png",
+          "key-black-pressed.png",
+          "key-black-focus.png"
+        ],
+        "sampledFace": "#1a222c",
+        "purpose": "The 1 primary action per window: graphite with a soft reflection across its middle and a dimmer lit top edge.",
+        "chamfer": "8px at 2x",
+        "outline": "#0c0f12, 2px at 2x"
+      },
+      {
+        "name": "key-cut",
+        "file": "apps/desktop/src/assets/chrome/key-cut.png",
+        "slice": "12 fill / 6px stretch",
+        "states": [
+          "key-cut-focus.png"
+        ],
+        "sampledFace": "#ecf1f4",
+        "purpose": "Secondary actions cut into an item's rail: a shallower slot with a lighter outline and a lit floor.",
+        "chamfer": "7px at 2x",
+        "outline": "#919eab, 2px at 2x"
+      },
+      {
+        "name": "slot-field",
+        "file": "apps/desktop/src/assets/chrome/slot-field.png",
+        "slice": "12 fill / 6px stretch",
+        "states": [
+          "slot-field-focus.png"
+        ],
+        "sampledFace": "#fcfdfe",
+        "purpose": "Text fields and checkboxes (4px border). A soft shade under the top edge and a lit lip below. The outline stays at 3:1 or more against the white floor.",
+        "chamfer": "7px at 2x",
+        "outline": "#6f7983, 2px at 2x"
+      },
+      {
+        "name": "slot-plate",
+        "file": "apps/desktop/src/assets/chrome/slot-plate.png",
+        "slice": "12 fill / 6px stretch",
+        "sampledFace": "#dce4eb",
+        "purpose": "Outcomes, facts, alerts, state plates, the action rail, both Settings spec lists and the progress track.",
+        "chamfer": "7px at 2x",
+        "outline": "#808c99, 2px at 2x"
+      },
+      {
+        "name": "groove",
+        "file": "apps/desktop/src/assets/chrome/groove.png",
+        "slice": "10 / 5px stretch",
+        "purpose": "Fieldset frame: a fine dark cut (rgb(30 40 52) at 36%) with a lit lip under it.",
+        "chamfer": "6px at 2x"
+      },
+      {
+        "name": "radio",
+        "file": "apps/desktop/src/assets/chrome/radio.png",
+        "states": [
+          "radio-on.png"
+        ],
+        "purpose": "Round choice slot with a silver pip when chosen."
+      },
+      {
+        "name": "chrome-ground",
+        "file": "apps/desktop/src/assets/chrome/chrome-ground.webp",
+        "purpose": "Window ground, cover and fixed, over #d6dce2. Broad diagonal reflections with a lower luminance limit based on #c8cfd6."
+      },
+      {
+        "name": "chrome-pillar",
+        "file": "apps/desktop/src/assets/chrome/chrome-pillar.webp",
+        "purpose": "Navigation pillar, the shackle drawn out: a polished cylinder with a broad light on the left, a tapered reflection on the right and narrow, darker rims."
+      },
+      {
+        "name": "chrome-bar",
+        "file": "apps/desktop/src/assets/chrome/chrome-bar.webp",
+        "purpose": "Title bars, the dialog base bar and the narrow-window nav bar, with 4 feathered reflections that continue onto the bevel."
+      },
+      {
+        "name": "chrome-lip",
+        "file": "apps/desktop/src/assets/chrome/chrome-lip-bottom.png",
+        "states": [
+          "chrome-lip-top.png"
+        ],
+        "purpose": "The padlock's fine bevel along a bar's edge, 6px on screen for both the bottom and top lip (12px at 2x)."
+      },
+      {
+        "name": "lamp-bezel",
+        "file": "apps/desktop/src/assets/chrome/lamp-bezel.svg",
+        "purpose": "Keyhole-ring bezel around every lamp."
+      },
+      {
+        "name": "wordmark",
+        "file": "apps/desktop/src/assets/chrome/wordmark.png",
+        "purpose": "LOCKWELL cut from Chakra Petch, 96 by 21px in the pillar."
+      },
+      {
+        "name": "select-arrow",
+        "file": "apps/desktop/src/assets/chrome/select-arrow.svg",
+        "purpose": "Caret cut into a drop-down key."
+      },
+      {
+        "name": "file",
+        "file": "apps/desktop/src/assets/chrome/file.svg",
+        "purpose": "Silver file icon beside the item name. The state label also names the item type."
+      },
+      {
+        "name": "folder",
+        "file": "apps/desktop/src/assets/chrome/folder.svg",
+        "purpose": "Silver folder icon beside the item name. The state label also names the item type."
+      }
+    ],
+    "platesNote": "Chrome is raster plates from scripts/chrome-plates/Plates.cs (make.ps1), sampled off the user's padlock, with a polished silver finish: smoothstep between stops and feathered reflections. 9-slice corners are 14px for keys and 12px for slots and plates. sampledFace values are mid-face samples for reference and preview fallback only, never a substitute for the plate.",
+    "spacingExtra": {
+      "dialog-pad-x": "clamp(1rem, 6vw, 2.15rem)",
+      "workspace-pad-x": "clamp(1rem, 3.2vw, 2.4rem)",
+      "content-max": "74rem",
+      "settings-max": "36rem",
+      "note-max": "70ch"
+    },
+    "csp": "style-src, font-src and img-src are 'self' only. No hosted fonts, data URIs or inline styles in the app."
+  },
+  "components": [
+    {
+      "name": "Silver Key",
+      "kind": "button",
+      "refersTo": "key",
+      "description": "Default raised chrome key with a polished silver face, a hairline outline and a lit inner top edge. The plate needs the app's assets, so the preview falls back to a flat silver with a hairline.",
+      "html": "<button class=\"ds-key\">Lock file</button>",
+      "css": ".ds-key{position:relative;overflow:hidden;min-height:40px;padding:.12rem .55rem .32rem;background:#cdd6df;border:7px solid transparent;border-image:url('../apps/desktop/src/assets/chrome/key-silver.png') 14 fill / 7px stretch;outline:1px solid rgb(38 46 54/50%);outline-offset:-1px;box-shadow:inset 0 1px 0 #fff;font:600 15px/1.25 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;text-shadow:0 1px 0 rgb(255 255 255/60%);filter:drop-shadow(0 1px 1px rgb(16 24 32/24%)) drop-shadow(0 3px 3px rgb(16 24 32/12%));cursor:pointer;transition:transform .08s ease-out;}.ds-key::after{content:'';position:absolute;inset:0;background:linear-gradient(105deg,transparent 30%,rgb(255 255 255/55%) 50%,transparent 70%);transform:translateX(-110%);pointer-events:none;}.ds-key:is(:hover,:focus-visible)::after{transform:translateX(110%);transition:transform .75s cubic-bezier(.16,1,.3,1);}.ds-key:focus-visible{outline:2px solid #0a5fb8;outline-offset:-2px;}.ds-key:active{filter:none;transform:translateY(1px);}@media (prefers-reduced-motion:reduce){.ds-key::after{display:none;}}"
+    },
+    {
+      "name": "Black Chrome Key",
+      "kind": "button",
+      "refersTo": "key-primary",
+      "description": "The 1 action a window is for. Preview falls back to the black plate's sampled face.",
+      "html": "<button class=\"ds-key-primary\">Lock folder</button>",
+      "css": ".ds-key-primary{position:relative;overflow:hidden;min-height:40px;padding:.12rem .55rem .32rem;background:#1a222c;border:7px solid transparent;border-image:url('../apps/desktop/src/assets/chrome/key-black.png') 14 fill / 7px stretch;outline:1px solid #0c0f12;outline-offset:-1px;box-shadow:inset 0 1px 0 rgb(255 255 255/28%);font:600 15px/1.25 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#fff;text-shadow:0 -1px 0 rgb(0 0 0/45%);filter:drop-shadow(0 1px 1px rgb(16 24 32/24%)) drop-shadow(0 3px 3px rgb(16 24 32/12%));cursor:pointer;transition:transform .08s ease-out;}.ds-key-primary::after{content:'';position:absolute;inset:0;opacity:.4;background:linear-gradient(105deg,transparent 30%,rgb(255 255 255/55%) 50%,transparent 70%);transform:translateX(-110%);pointer-events:none;}.ds-key-primary:is(:hover,:focus-visible)::after{transform:translateX(110%);transition:transform .75s cubic-bezier(.16,1,.3,1);}.ds-key-primary:focus-visible{outline:2px solid #0a5fb8;outline-offset:-2px;}.ds-key-primary:active{filter:none;transform:translateY(1px);}@media (prefers-reduced-motion:reduce){.ds-key-primary::after{display:none;}}"
+    },
+    {
+      "name": "Item Action Rail",
+      "kind": "custom",
+      "refersTo": "key-rail",
+      "description": "An item's main key raised, the rest cut into a shared rail.",
+      "html": "<div class=\"ds-rail\"><button class=\"ds-rail-main\">Unlock</button><button class=\"ds-rail-cut\">Change password</button><button class=\"ds-rail-cut\">Remove protection</button></div>",
+      "css": ".ds-rail{display:inline-flex;gap:.3rem;padding:.05rem;border:6px solid transparent;background:#dce4eb;outline:1px solid #808c99;outline-offset:-1px;box-shadow:inset 0 3px 3px -2px rgb(20 26 32/18%),0 1px 0 rgb(255 255 255/80%);}.ds-rail button{min-height:35px;padding:.05rem .45rem .18rem;font:600 .88rem/1.25 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;text-shadow:0 1px 0 rgb(255 255 255/60%);cursor:pointer;}.ds-rail-main{background:#cdd6df;border:1px solid rgb(52 61 70/80%);box-shadow:inset 0 1px 0 #fff;filter:drop-shadow(0 1px 1px rgb(16 24 32/24%)) drop-shadow(0 3px 3px rgb(16 24 32/12%));}.ds-rail-cut{background:#ecf1f4;border:1px solid #919eab;}.ds-rail-cut:hover{background:#f4f6f8;border-color:rgb(52 61 70/80%);}.ds-rail button:focus-visible{outline:2px solid #0a5fb8;outline-offset:-2px;}"
+    },
+    {
+      "name": "Slot Field",
+      "kind": "input",
+      "refersTo": "slot-field",
+      "description": "A text field cut into the metal, with a soft shade under its top edge, lit blue along its chamfer on focus.",
+      "html": "<input class=\"ds-slot\" placeholder=\"Name or place\">",
+      "css": ".ds-slot{min-height:40px;width:18rem;padding:.22rem .45rem;background:#fcfdfe;border:6px solid transparent;border-image:url('../apps/desktop/src/assets/chrome/slot-field.png') 12 fill / 6px stretch;outline:1px solid #6f7983;outline-offset:-6px;box-shadow:inset 0 4px 4px -3px rgb(20 26 32/22%),0 1px 0 rgb(255 255 255/80%);font:15px/1.48 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;}.ds-slot::placeholder{color:#45525f;}.ds-slot:focus-visible{outline:2px solid #0a5fb8;}"
+    },
+    {
+      "name": "Nav Key",
+      "kind": "nav",
+      "refersTo": "nav-key",
+      "description": "Pillar navigation. The current page is a key held down with its lamp lit blue. The preview's flat silver only stands in for the shackle plate, which needs the app's assets.",
+      "html": "<nav class=\"ds-nav\"><button class=\"ds-nav-key\" aria-current=\"page\"><span class=\"ds-lamp\" style=\"--led:#0aa2e6;--glow:#0aa2e6\"></span>Protected items</button><button class=\"ds-nav-key\"><span class=\"ds-lamp\"></span>Recovery</button><button class=\"ds-nav-key\"><span class=\"ds-lamp\"></span>Settings</button></nav>",
+      "css": ".ds-nav{display:flex;flex-direction:column;gap:.3rem;width:12.5rem;padding:1rem .8rem;background:#eef1f3;border-right:1px solid rgb(38 46 54/50%);box-shadow:6px 0 14px -9px rgb(16 24 32/50%);}.ds-nav-key{display:flex;align-items:center;gap:.55rem;min-height:40px;padding:.12rem .55rem .32rem .2rem;background:transparent;border:1px solid transparent;font:600 15px/1.25 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;text-shadow:0 1px 0 rgb(255 255 255/60%);text-align:left;cursor:pointer;}.ds-nav-key:hover{background:#f4f6f8;border-color:rgb(52 61 70/80%);box-shadow:inset 0 1px 0 #fff;}.ds-nav-key[aria-current]{background:#e4e8eb;border-color:rgb(52 61 70/80%);box-shadow:inset 0 4px 4px -3px rgb(10 16 22/25%);}.ds-nav-key:focus-visible{outline:2px solid #0a5fb8;outline-offset:-2px;}.ds-lamp{display:inline-block;width:16px;height:16px;border-radius:50%;background:radial-gradient(circle 2.2px at 6.4px 6px,rgb(255 255 255/92%),transparent),radial-gradient(circle closest-side,var(--led,#29323a) 0 55%,transparent 57%);box-shadow:0 0 0 1px rgb(38 46 54/50%),0 0 7px 0 var(--glow,transparent);}"
+    },
+    {
+      "name": "Lamp State Plate",
+      "kind": "custom",
+      "refersTo": "state-plate",
+      "description": "The signature: each item's state as a lit lamp in a keyhole-ring bezel, with its words beside it.",
+      "html": "<div class=\"ds-states\"><span class=\"ds-state\" style=\"--led:#0aa2e6;--glow:#0aa2e6\"><span class=\"ds-lamp\"></span>Folder · Locked</span><span class=\"ds-state\" style=\"--led:#f29b00;--glow:#f29b00\"><span class=\"ds-lamp\"></span>Folder · Unlocked</span><span class=\"ds-state ds-attn\" style=\"--led:#e2342b;--glow:#e2342b\"><span class=\"ds-lamp\"></span>Folder · Needs recovery</span><span class=\"ds-state\" style=\"--led:#8aa0b5;--glow:#8aa0b5\"><span class=\"ds-lamp\"></span>File · Unlocked on another device</span><span class=\"ds-state\"><span class=\"ds-lamp\"></span>Folder · Checking…</span></div>",
+      "css": ".ds-states{display:grid;gap:.5rem;justify-items:start;}.ds-state{display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .8rem .3rem .5rem;background:#dce4eb;border:1px solid #808c99;box-shadow:inset 0 3px 3px -2px rgb(20 26 32/18%),0 1px 0 rgb(255 255 255/80%);font:600 .86rem/1.48 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#1c2a37;text-shadow:0 1px 0 rgb(255 255 255/60%);}.ds-attn{color:#7a1d14;}.ds-lamp{display:inline-block;width:16px;height:16px;border-radius:50%;background:radial-gradient(circle 2.2px at 6.4px 6px,rgb(255 255 255/92%),transparent),radial-gradient(circle closest-side,var(--led,#29323a) 0 55%,transparent 57%);box-shadow:0 0 0 1px rgb(38 46 54/50%),0 0 7px 0 var(--glow,transparent);}"
+    },
+    {
+      "name": "About Section",
+      "kind": "custom",
+      "refersTo": "about-section",
+      "description": "The last section in Settings, built like \"What Lockwell uses\": a groove on top, a heading, a spec plate, the copyright and no-warranty lines, and 2 silver link keys.",
+      "html": "<section class=\"ds-about\"><h2>About Lockwell</h2><dl><dt>Version</dt><dd>1.3.0</dd><dt>Licence</dt><dd>GNU AGPL, version 3 or later</dd><dt>Source code</dt><dd>github.com/abiodunt97/lockwell</dd></dl><p>Copyright 2026 the Lockwell contributors.</p><p class=\"ds-about-muted\">Lockwell is free software. You can share it and change it under the terms of the GNU Affero General Public License, version 3 or any later version. It comes with no warranty.</p><div class=\"ds-about-links\"><button class=\"ds-about-key\">Read the licence</button><button class=\"ds-about-key\">Get the source code</button></div></section>",
+      "css": ".ds-about{display:grid;gap:.7rem;max-width:44rem;padding-top:1.1rem;border-top:1px solid rgb(30 40 52/30%);box-shadow:inset 0 1px 0 rgb(255 255 255/90%);font:15px/1.48 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;}.ds-about h2{margin:0;font-size:1.04rem;line-height:1.35;font-weight:650;text-shadow:0 1px 0 rgb(255 255 255/60%);}.ds-about p{margin:0;max-width:70ch;}.ds-about-muted{color:#25303b;text-shadow:0 1px 0 rgb(255 255 255/60%);}.ds-about dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.5rem 1.2rem;margin:0;padding:.45rem .65rem;background:#dce4eb;border:1px solid #808c99;box-shadow:inset 0 3px 3px -2px rgb(20 26 32/18%),0 1px 0 rgb(255 255 255/80%);font-variant-numeric:tabular-nums;text-shadow:0 1px 0 rgb(255 255 255/60%);}.ds-about dt{font-weight:600;color:#25303b;}.ds-about dd{margin:0;overflow-wrap:anywhere;}.ds-about-links{display:flex;flex-wrap:wrap;gap:.55rem;}.ds-about-key{min-height:40px;padding:.12rem .55rem .32rem;background:#cdd6df;border:1px solid rgb(52 61 70/80%);box-shadow:inset 0 1px 0 #fff;font:600 15px/1.25 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;text-shadow:0 1px 0 rgb(255 255 255/60%);filter:drop-shadow(0 1px 1px rgb(16 24 32/24%)) drop-shadow(0 3px 3px rgb(16 24 32/12%));cursor:pointer;transition:transform .08s ease-out;}.ds-about-key:hover{background:#f4f6f8;}.ds-about-key:focus-visible{outline:2px solid #0a5fb8;outline-offset:-2px;}.ds-about-key:active{filter:none;transform:translateY(1px);}"
+    },
+    {
+      "name": "Radio Choice",
+      "kind": "input",
+      "refersTo": "radio",
+      "description": "A round slot with a raised silver pip when chosen. Never blue, so it can't be mistaken for a lamp.",
+      "html": "<label class=\"ds-choice\"><input type=\"radio\" name=\"ds-r\" checked> Keep the original</label><label class=\"ds-choice\"><input type=\"radio\" name=\"ds-r\"> Delete the original</label>",
+      "css": ".ds-choice{display:flex;gap:.6rem;align-items:center;font:15px/1.48 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;color:#0b1621;}.ds-choice input{appearance:none;width:20px;height:20px;margin:0;border-radius:50%;background:radial-gradient(circle,#f4f6f8,#c4cad0);box-shadow:inset 0 2px 2px rgb(0 0 0/35%),0 0 0 1px #5f6973;cursor:pointer;}.ds-choice input:checked{background:radial-gradient(circle at 40% 35%,#ffffff 0 18%,#cdd1d5 40%,#8d969e 46%,#e4e6e9 52%);}.ds-choice input:focus-visible{outline:none;box-shadow:0 0 0 2px #0a5fb8,0 0 6px 2px rgb(10 95 184/28%);}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Made of the Lock's Own Metal",
+    "overview": "Every surface of every Lockwell window is polished silver chrome, made from the user's own padlock (`lockwellimg2.png`) and lit like a studio product shot. The ground is the padlock's face, with broad diagonal reflections that bow slightly across the surface. Its darkest end is held at #c8cfd6 so every word stays crisp on it. The navigation pillar is the shackle drawn out, a polished cylinder with a broad light on the left, a tapered reflection on the right and narrow, darker rims. The title bars and the dialog base bars are the body's face, finished with a fine 6px bevel. Keys and slots carry the padlock's chamfered corners with a hairline outline, and keys have a lit inner top edge. Words are stamped or cut into the metal, never printed on top of it.\n\nThe chrome isn't drawn with CSS gradients. It's a set of raster plates generated by `scripts/chrome-plates/Plates.cs` (run by `make.ps1`) from tonal profiles sampled off the padlock. Tones meet through a smoothstep, so no stop shows as a crease. Keys, slots and plates use the plates as 9-slice `border-image` fills, so the chamfer and outline stay crisp at any width. The window is always bright chrome, whatever the system's light or dark mode, and it has no dark theme.\n\nColour is reserved for meaning. State shows as a lamp: lit glass in a chrome ring like the padlock's keyhole, always with its words beside it. Blue otherwise appears only where the keyboard is, in ticks and in progress. The rejected earlier look (a navy ground with a grid and only a few chrome details) isn't part of this world.",
+    "keyCharacteristics": [
+      "Polished silver chrome on every surface: ground, pillar, title bars, base bars, keys, slots and plates.",
+      "Long smooth falloffs and feathered softbox reflections, never sharp-edged bands.",
+      "Raster plates with chamfered corners and a hairline outline, never CSS gradient chrome.",
+      "Silver keys by default, 1 black chrome key for the action a window is for.",
+      "Lamps in a keyhole-ring bezel carry state, and the words always sit beside them.",
+      "Always bright, with no dark mode."
+    ],
+    "rules": [
+      {
+        "name": "The Lamp Rule",
+        "body": "A lit colour means a state, and the state's words are always beside it. Blue lamp is locked, amber is unlocked here, red is attention, steel is elsewhere or busy, unlit is checking.",
+        "section": "colors"
+      },
+      {
+        "name": "The Keyboard Blue Rule",
+        "body": "Keyboard Blue appears only for focus, ticks and progress. A choice, a heading or a decoration never turns blue.",
+        "section": "colors"
+      },
+      {
+        "name": "The Always Bright Rule",
+        "body": "The chrome stays bright whatever the system mode. Don't add a dark theme or a `prefers-color-scheme` branch (`color-scheme: only light`).",
+        "section": "colors"
+      },
+      {
+        "name": "The Stamped Words Rule",
+        "body": "Words on chrome are dark letters with a soft lit lip under them (`0 1px 0` white at 60%). Display and headline titles get a brighter lip (`0 1px 0` white at 70%) and no dark upper wall. Words on black chrome get a dark lip above instead (`0 -1px 0` black at 45%).",
+        "section": "typography"
+      },
+      {
+        "name": "The Wordmark Rule",
+        "body": "The LOCKWELL wordmark is a raster cut from Chakra Petch (`wordmark.png`), set in the pillar beside the 64px padlock logo. The word stays in the DOM as text for screen readers and high contrast.",
+        "section": "typography"
+      },
+      {
+        "name": "The Plate Rule",
+        "body": "Chrome surfaces are raster plates from the padlock's tonal profiles, applied through `border-image` (9-slice for keys and slots). Don't fake chrome with CSS gradients.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Reflection Rule",
+        "body": "Use broad, feathered studio lights on the ground and narrower reflections along the pillar, keys and bevels. Blend tones with smoothstep. Edges are fine: a 1px hairline outline and a 1px lit inner edge. Don't add a sharp-edged reflection band, a hard dark line across a key's face or a heavy outline.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** build every new surface from the chrome plates in `assets/chrome`, generated by `scripts/chrome-plates/make.ps1`, and give every new raster its provenance.",
+      "**Do** use broad reflections on large surfaces and tighter highlights along curved rims. Keep a hairline outline and a lit inner edge.",
+      "**Do** use exactly 1 black chrome key per window, for the action the window is for.",
+      "**Do** show state as a lamp with its words beside it, using the 5 tones of the `Tone` type.",
+      "**Do** put an item's other actions in its shared rail as cut keys.",
+      "**Do** build a new Settings section like \"What Lockwell uses\" and \"About Lockwell\": a groove on top, a Title Section heading, a spec plate and silver keys.",
+      "**Do** show keyboard focus by swapping to the focus plate, so the blue lit edge follows the chamfer.",
+      "**Do** keep a forced-colors fallback for every new plate, lamp and key.",
+      "**Do** load styles, fonts and images from the app only, as the CSP requires. No hosted fonts, data URIs or inline styles."
+    ],
+    "donts": [
+      "**Don't** draw chrome with CSS gradients or add a flat app with a few metallic buttons.",
+      "**Don't** bring back sharp-edged reflection bands, a hard dark horizon line on a key or a heavy dark outline.",
+      "**Don't** add a dark mode or follow the system's dark setting.",
+      "**Don't** use blue for anything but focus, ticks, progress and the locked lamp.",
+      "**Don't** show a lamp without its words, or let a lamp's colour carry the meaning alone.",
+      "**Don't** make a radio blue or lamp-like.",
+      "**Don't** add motion beyond the key glint, and never run the glint under reduced motion.",
+      "**Don't** bring back the navy ground with a grid, gunmetal or cyan of the rejected design."
+    ]
+  }
+}

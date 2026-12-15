@@ -8,8 +8,10 @@
 # Every Maven artifact the build resolves (dependencies, plugins and their POMs) must
 # match its SHA-256 in engine/cryptomator-worker/.mvn/checksums/checksums.sha256, or
 # the build fails. Maven's resolver checks it ("trusted checksums"), also for files
-# already in ~/.m2. After a version change, --update-pins runs "verify" with all tests
-# and then the SBOM goal, and adds what they resolve to the file (see
+# already in ~/.m2. The options are in .mvn/maven.config next to it, which every mvn in
+# that folder reads (Maven 3.9.2 or later), so this script, build-worker.ps1 and mvn on
+# its own check the same. After a version change, --update-pins runs "verify" with all
+# tests and then the SBOM goal, and adds what they resolve to the file (see
 # docs/dev-setup.md, section 2b).
 #
 # --sbom builds nothing: it writes the worker's CycloneDX SBOM to target/bom.json with
@@ -30,7 +32,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -115,27 +117,19 @@ if [ "$sbom" = 1 ] && { [ "$update_pins" = 1 ] || [ "$skip_tests" = 1 ]; }; then
   die "--sbom builds nothing, so it takes neither --update-pins nor --skip-tests"
 fi
 
-# Trusted checksums of Maven Resolver 1.9 and later (Maven 3.9 and later).
+# The options that make Maven check the pins. Without this file nothing is checked.
+[ -f "$worker_dir/.mvn/maven.config" ] || die "no $worker_dir/.mvn/maven.config, so nothing would be checked"
 pins_dir="$worker_dir/.mvn/checksums"
 pins_file="$pins_dir/checksums.sha256"
-pins_dir_arg=$pins_dir
-if command -v cygpath >/dev/null 2>&1; then
-  pins_dir_arg=$(cygpath -w "$pins_dir")
-fi
-mvn_args=(-B -ntp
-  -Daether.trustedChecksumsSource.summaryFile=true
-  "-Daether.trustedChecksumsSource.summaryFile.basedir=$pins_dir_arg"
-  -Daether.trustedChecksumsSource.summaryFile.originAware=false
-  -Daether.artifactResolver.postProcessor.trustedChecksums=true
-  -Daether.artifactResolver.postProcessor.trustedChecksums.checksumAlgorithms=SHA-256)
+# Classes of its own, never the ones an editor compiled into target/classes (see pom.xml).
+mvn_args=(-B -ntp -Dworker.classes=script-classes)
 if [ "$update_pins" = 1 ]; then
-  # Record mode adds to the file. Maven 3.9 and 3.10 resolve a few different plugin POMs,
-  # so the file holds what both need.
+  # Record mode adds to the file instead of checking. Maven 3.9 and 3.10 resolve a few
+  # different plugin POMs, so the file holds what both need.
   mkdir -p "$pins_dir"
   mvn_args+=(-Daether.artifactResolver.postProcessor.trustedChecksums.record=true)
 else
   [ -f "$pins_file" ] || die "no pinned checksums in $pins_file (see --update-pins)"
-  mvn_args+=(-Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true)
 fi
 if [ "$offline" = 1 ]; then mvn_args+=(-o); fi
 # The version comes from pluginManagement in pom.xml. The plugin also asks the resolver for the
@@ -146,6 +140,9 @@ if [ "$sbom" = 1 ]; then
   build_goal=("${sbom_goal[@]}")
 elif [ "$skip_tests" = 1 ]; then
   build_goal=(package -DskipTests)
+elif [ "$update_pins" = 1 ]; then
+  # "clean" is only there to be recorded, for a developer's "mvn clean verify". It deletes nothing.
+  build_goal=(clean verify -Dmaven.clean.skip=true)
 else
   build_goal=(verify)
 fi
@@ -175,10 +172,10 @@ if [ "$update_pins" = 1 ]; then
   [ -s "$pins_file" ] || die "Maven recorded no checksums in $pins_file"
   # Record mode takes the worker's own POM from the project when the SBOM plugin asks for it.
   # Its hash changes with every edit of pom.xml, so it's never pinned.
-  grep -v ' dev/lockwell/lockwell-worker/' "$pins_file" > "$pins_file.tmp" || true
+  # One line per artifact, sorted, so a change shows as a small diff. A checkout on Windows
+  # has CRLF line endings and Maven adds lines without, so all of them are dropped first.
+  tr -d '\r' < "$pins_file" | grep -v ' dev/lockwell/lockwell-worker/' | LC_ALL=C sort -u -k2 > "$pins_file.tmp" || true
   mv "$pins_file.tmp" "$pins_file"
-  # One line per artifact, sorted, so a change shows as a small diff.
-  LC_ALL=C sort -k2 -o "$pins_file" "$pins_file"
   echo "Pinned $(wc -l < "$pins_file" | tr -d ' ') artifacts in $pins_file"
 fi
 

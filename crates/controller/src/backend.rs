@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use lockwell_core::{CancelToken, ErrorCode, LwError, LwResult, OperationId, PackageId, ProgressSink, SessionId};
 
@@ -55,14 +54,11 @@ impl From<OpenOutcome> for Reply {
     }
 }
 
-/// What the idle supervisor needs to know about a session.
+/// What the controller's supervisor needs to know about a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionActivity {
     pub session_id: SessionId,
     pub package_id: PackageId,
-    /// Time since the last use the controller knows of (the unlock, an `openProtectedItem`,
-    /// file activity on the drive), time the computer slept included.
-    pub idle: Duration,
     /// A lock attempt is running.
     pub locking: bool,
 }
@@ -139,19 +135,6 @@ impl OperationRegistry {
     }
 }
 
-/// What one [`Backend::auto_lock`] step did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoLock {
-    /// The item was locked.
-    Locked,
-    /// The item will lock at its announced time unless it's used or kept unlocked.
-    Warned,
-    /// Files on the drive were used recently, so the item isn't idle.
-    Active,
-    /// The session is busy with something else or gone. Nothing was done.
-    Skipped,
-}
-
 /// What a lock that worked has to tell the user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LockReport {
@@ -219,6 +202,10 @@ pub trait Backend: Send + Sync + 'static {
         self.lock_all()
     }
 
+    /// The controller has its endpoint now, so no other one runs for this user. Tells the user
+    /// about items an earlier controller left unlocked (a crash, a power cut).
+    fn started(&self) {}
+
     /// The controller stops because the OS asks it to (logout, shutdown, a termination
     /// signal), and its rounds of [`Backend::lock_all_unattended`] are over: `last` is the
     /// last one that ended, if one did. Nobody sees a reply, so a backend that can keeps a
@@ -267,22 +254,6 @@ pub trait Backend: Send + Sync + 'static {
 
     fn session_activity(&self) -> Vec<SessionActivity>;
 
-    /// One step of the inactivity lock for a session whose Lockwell activity is older than
-    /// `limit`. A backend that can see the drive counts file activity too, and warns before
-    /// it locks: the first idle step only warns and sets the lock time
-    /// ([`SessionView::auto_lock_at_unix`]), a later one locks. The default locks at once.
-    fn auto_lock(&self, session_id: SessionId, limit: Duration) -> LwResult<AutoLock> {
-        let _ = limit;
-        self.lock(session_id).map(|()| AutoLock::Locked)
-    }
-
-    /// Keep a session unlocked: its idle time starts again and a pending automatic lock is
-    /// called off.
-    fn keep_unlocked(&self, session_id: SessionId) -> LwResult<SessionView> {
-        let _ = session_id;
-        Err(LwError::new(ErrorCode::UnsupportedFormat, "this controller can't keep items unlocked"))
-    }
-
     /// The password reminder of the item at `path`, if it has one.
     fn show_reminder(&self, path: &Path) -> LwResult<Option<String>> {
         let _ = path;
@@ -304,8 +275,8 @@ pub trait Backend: Send + Sync + 'static {
         }
     }
 
-    /// Check 1 session, at every inactivity check and at once after the computer woke up: a
-    /// session whose engine stopped ends, a drive that went away ends its session, the claim
+    /// Check 1 session, every 30 seconds and at once after the computer woke up: a session
+    /// whose engine stopped ends, a drive that went away ends its session, the claim
     /// heartbeat is written, and a session whose claim was cleared or taken over on another
     /// device is switched to read-only, reported and locked (gracefully, retried while files
     /// are open). A session the user wanted locked after sleep is locked. The default does
@@ -314,19 +285,17 @@ pub trait Backend: Send + Sync + 'static {
         let _ = session_id;
     }
 
-    /// The check of a session ([`Backend::maintain_claim`] or [`Backend::auto_lock`]) has run
-    /// for longer than it should: its storage or its engine doesn't answer. A backend that can
-    /// tells the user once. The default does nothing.
+    /// The check of a session ([`Backend::maintain_claim`]) has run for longer than it
+    /// should: its storage or its engine doesn't answer. A backend that can tells the user
+    /// once. The default does nothing.
     fn supervision_stalled(&self, session_id: SessionId) {
         let _ = session_id;
     }
 
-    /// The computer woke from sleep. `asleep` is how much longer the wall clock ran than the
-    /// monotonic one since the last look, which on macOS and Linux is the time asleep: idle
-    /// times count it from now on. With `lock`, every session is locked at its next check
+    /// The computer woke from sleep. With `lock`, every session is locked at its next check
     /// (the setting to lock when the computer sleeps). The default does nothing.
-    fn woke_up(&self, asleep: Duration, lock: bool) {
-        let _ = (asleep, lock);
+    fn woke_up(&self, lock: bool) {
+        let _ = lock;
     }
 
     /// Plan 6.6: an item this controller has unlocked is locked first (graceful lock, never

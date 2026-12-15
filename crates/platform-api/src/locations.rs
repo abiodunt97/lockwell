@@ -20,8 +20,14 @@
 //! and items inside the home folder are allowed even when the home folder is under `/var`.
 //!
 //! An exact match refuses the folder itself, not its contents: `Documents\Personal` can be
-//! protected, `Documents` can't. Files inside OneDrive are cloud placeholders (reparse
-//! points), which the storage scanner refuses before anything changes.
+//! protected, `Documents` can't. On Windows it also refuses every folder that contains it:
+//! with Documents moved to `D:\Sam\Documents`, `D:\Sam` can't be protected. Files inside
+//! OneDrive are cloud placeholders (reparse points), which the storage scanner refuses before
+//! anything changes.
+//!
+//! Windows has many spellings of 1 folder (a `subst` drive, a junction, a share of this
+//! computer such as `\\localhost\data`), so there the rules also check where the path really
+//! leads, and compare folders by their identity (volume and file index), not only by name.
 //!
 //! Drive roots are checked separately by [`is_drive_root`]: Windows drive roots, UNC share
 //! roots (`\\server\share`) and volume GUID roots, Unix `/` and mount points.
@@ -163,9 +169,15 @@ pub fn is_system_location_with(path: &Path, app_dirs: Option<&AppDirs>) -> bool 
         return true;
     }
     if let Some(dirs) = app_dirs {
+        // On Windows also where the path really leads, so a `subst` drive doesn't hide them.
+        #[cfg(windows)]
+        let real = platform::real_key(&key);
+        #[cfg(not(windows))]
+        let real: Option<PathKey> = None;
+        let forms = || std::iter::once(&key).chain(&real);
         for loc in dirs.all_locations() {
             match PathKey::of(loc) {
-                Some(owned) if key.is_within(&owned) || owned.is_within(&key) => return true,
+                Some(owned) if forms().any(|key| key.is_within(&owned) || owned.is_within(key)) => return true,
                 Some(_) => {}
                 None => return true,
             }
@@ -318,7 +330,7 @@ mod platform {
     };
 
     use super::{PathKey, RootKind};
-    use crate::win::known_folder;
+    use crate::win::{folder_index, known_folder};
 
     /// Shell known folders that can't be protected themselves. Their contents can. Turning
     /// one into a launcher would move it away from where Windows, OneDrive backup and apps
@@ -358,12 +370,15 @@ mod platform {
         false
     }
 
-    struct Rules {
-        exact: Vec<PathKey>,
-        subtree: Vec<PathKey>,
+    #[derive(Default)]
+    pub(super) struct Rules {
+        /// Folders that can't be protected, and neither can a folder that contains them.
+        pub(super) exact: Vec<PathKey>,
+        /// The same, with everything inside them.
+        pub(super) subtree: Vec<PathKey>,
         /// Folders whose direct children are all refused: the profiles folder, so every
         /// profile root (other users, `Public`, `Default`) is refused, not only this user's.
-        children: Vec<PathKey>,
+        pub(super) children: Vec<PathKey>,
     }
 
     fn key(p: PathBuf) -> Option<PathKey> {
@@ -460,13 +475,81 @@ mod platform {
         if key.parts.first().is_some_and(|first| first == "$recycle.bin" || first == "system volume information") {
             return true;
         }
-        let rules = rules();
+        refused(&rules(), key)
+    }
+
+    /// Whether `rules` refuse the folder `key`, however its path is spelled: as it's written,
+    /// as the path it really leads to ([`real_key`]), or as a folder with the same identity
+    /// as 1 of the rules' folders ([`same_folder_as_a_rule`]).
+    pub(super) fn refused(rules: &Rules, key: &PathKey) -> bool {
+        // A drive root contains everything. `is_drive_root` refuses it with its own message.
+        if key.parts.is_empty() {
+            return false;
+        }
         let matches = |k: &PathKey| {
-            rules.exact.iter().any(|r| k == r)
+            rules.exact.iter().chain(&rules.subtree).any(|r| r.is_within(k))
                 || rules.subtree.iter().any(|r| k.is_within(r))
                 || rules.children.iter().any(|r| k.is_within(r) && k.parts.len() == r.parts.len() + 1)
         };
-        matches(key) || admin_share_as_disk(key).is_some_and(|disk| matches(&disk))
+        if matches(key) || admin_share_as_disk(key).is_some_and(|disk| matches(&disk)) {
+            return true;
+        }
+        let real = real_key(key);
+        real.as_ref().is_some_and(matches) || same_folder_as_a_rule(rules, real.as_ref().unwrap_or(key))
+    }
+
+    /// `key` as a path again. Windows ignores the case it lost.
+    fn path_of(key: &PathKey) -> PathBuf {
+        PathBuf::from(format!("{}\\{}", key.root, key.parts.join("\\")))
+    }
+
+    /// Where `key` really leads, when that's another path on a drive or a share: a `subst`
+    /// drive, a junction or a mapped network drive followed. `None` when it's the same path,
+    /// or can't be opened (a path that doesn't exist, for example).
+    pub(super) fn real_key(key: &PathKey) -> Option<PathKey> {
+        if !matches!(key.kind, RootKind::Disk | RootKind::Unc) {
+            return None;
+        }
+        let real = PathKey::from_absolute(&std::fs::canonicalize(path_of(key)).ok()?)?;
+        (matches!(real.kind, RootKind::Disk | RootKind::Unc) && real != *key).then_some(real)
+    }
+
+    /// Whether the folder `key` is a rule's folder or contains it, or is inside a `subtree`
+    /// folder, by identity. A share of this computer (`\\localhost\data`) keeps its own
+    /// spelling wherever it leads, so only this finds it.
+    ///
+    /// A rule's folder on a share is only opened when `key` is on a share too: a redirected
+    /// folder whose server doesn't answer mustn't hold up every other selection.
+    pub(super) fn same_folder_as_a_rule(rules: &Rules, key: &PathKey) -> bool {
+        let Some(chosen) = folder_index(&path_of(key)) else { return false };
+        let on_share = key.kind == RootKind::Unc;
+        let above = |key: &PathKey| {
+            let mut key = key.clone();
+            std::iter::from_fn(move || {
+                key.parts.pop()?;
+                (!key.parts.is_empty()).then(|| key.clone())
+            })
+            .collect::<Vec<_>>()
+        };
+        // The chosen folder may hold a rule's folder: 1 of the folders above that one is it.
+        let mut seen = std::collections::HashSet::new();
+        for rule in rules.exact.iter().chain(&rules.subtree) {
+            if rule.kind == RootKind::Unc && !on_share {
+                continue;
+            }
+            for folder in std::iter::once(rule.clone()).chain(above(rule)) {
+                let path = path_of(&folder);
+                if seen.insert(path.clone()) && folder_index(&path) == Some(chosen) {
+                    return true;
+                }
+            }
+        }
+        // Or it's inside a system folder, or right inside the profiles folder.
+        let holders: Vec<_> = above(key).iter().map(|folder| folder_index(&path_of(folder))).collect();
+        let is_one_of = |rules: &[PathKey], holders: &[Option<(u32, u64)>]| {
+            rules.iter().any(|rule| folder_index(&path_of(rule)).is_some_and(|id| holders.contains(&Some(id))))
+        };
+        is_one_of(&rules.subtree, &holders) || is_one_of(&rules.children, holders.get(..1).unwrap_or_default())
     }
 }
 
@@ -793,6 +876,101 @@ mod tests {
                     assert!(is_system_location_with(&root, None), "{var} root {} must be refused", root.display());
                 }
             }
+        }
+
+        /// Rules with 1 known folder, as on a computer whose Documents folder was moved there.
+        fn rules_with(documents: &Path) -> platform::Rules {
+            platform::Rules { exact: vec![PathKey::of(documents).unwrap()], ..platform::Rules::default() }
+        }
+
+        /// With Documents moved to `D:\Sam\Documents`, protecting `D:\Sam` would take it
+        /// along. The folders next to it and inside it stay selectable.
+        #[test]
+        fn a_folder_that_contains_a_redirected_known_folder_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sam = tmp.path().join("Sam");
+            let documents = sam.join("Documents");
+            std::fs::create_dir_all(documents.join("Personal")).unwrap();
+            std::fs::create_dir_all(tmp.path().join("Samples")).unwrap();
+            let rules = rules_with(&documents);
+            let refused = |path: &Path| platform::refused(&rules, &PathKey::of(path).unwrap());
+            assert!(refused(&documents));
+            assert!(refused(&sam), "it contains Documents");
+            assert!(refused(tmp.path()), "so does this one, further up");
+            assert!(!refused(&documents.join("Personal")));
+            assert!(!refused(&tmp.path().join("Samples")));
+            assert!(!refused(&sam.join("Other")), "a folder that isn't there yet");
+            // By name alone, for a folder on a disk that isn't here.
+            let away = rules_with(Path::new(r"Q:\Sam\Documents"));
+            assert!(platform::refused(&away, &PathKey::of(Path::new(r"q:\SAM")).unwrap()));
+            assert!(!platform::refused(&away, &PathKey::of(Path::new(r"Q:\Samuel")).unwrap()));
+        }
+
+        /// Another spelling of a known folder, or of a folder that contains it, is refused too.
+        /// A junction stands in for a `subst` drive: both lead to the folder by another path.
+        #[test]
+        fn another_path_to_a_known_folder_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sam = tmp.path().join("Sam");
+            let documents = sam.join("Documents");
+            std::fs::create_dir_all(documents.join("Personal")).unwrap();
+            let links = tempfile::tempdir().unwrap();
+            let to_sam = links.path().join("to-sam");
+            crate::test_support::create_junction(&to_sam, &sam);
+            let rules = rules_with(&documents);
+            let refused = |path: &Path| platform::refused(&rules, &PathKey::of(path).unwrap());
+            assert!(refused(&to_sam), "the folder that contains Documents");
+            assert!(refused(&to_sam.join("Documents")));
+            assert!(!refused(&to_sam.join("Documents").join("Personal")));
+            assert!(!refused(links.path()));
+            // The other way round: the known folder is the one named through the junction.
+            let through = rules_with(&to_sam.join("Documents"));
+            assert!(platform::refused(&through, &PathKey::of(&sam).unwrap()));
+            assert!(platform::refused(&through, &PathKey::of(&documents).unwrap()));
+            // A system folder and everything in it.
+            let system = platform::Rules { subtree: vec![PathKey::of(&sam).unwrap()], ..platform::Rules::default() };
+            assert!(platform::refused(&system, &PathKey::of(&to_sam.join("Documents").join("Personal")).unwrap()));
+        }
+
+        /// A share of this computer keeps its own spelling wherever it leads, so its folders are
+        /// recognised by identity. The drive's own share stands in for one made by hand.
+        #[test]
+        fn a_share_of_this_computer_doesnt_hide_a_known_folder() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sam = std::fs::canonicalize(tmp.path()).unwrap().join("Sam");
+            let documents = sam.join("Documents");
+            std::fs::create_dir_all(documents.join("Personal")).unwrap();
+            let shared = |path: &Path| {
+                let text = path.to_string_lossy().replacen(r"\\?\", "", 1);
+                PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]))
+            };
+            if !shared(&sam).is_dir() {
+                println!("SKIPPED: this account can't open {}", shared(&sam).display());
+                return;
+            }
+            let rules = rules_with(&documents);
+            let same = |path: &Path| platform::same_folder_as_a_rule(&rules, &PathKey::of(path).unwrap());
+            assert!(same(&shared(&documents)));
+            assert!(same(&shared(&sam)), "it contains Documents");
+            assert!(!same(&shared(&documents.join("Personal"))));
+            let system = platform::Rules { subtree: vec![PathKey::of(&sam).unwrap()], ..platform::Rules::default() };
+            let inside = PathKey::of(&shared(&documents.join("Personal"))).unwrap();
+            assert!(platform::same_folder_as_a_rule(&system, &inside), "inside a system folder");
+        }
+
+        /// Lockwell's own folders are found behind another path too.
+        #[test]
+        fn another_path_to_lockwells_own_folders_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().join("lw").join("home");
+            std::fs::create_dir_all(&base).unwrap();
+            let dirs = AppDirs::under_base(&base).unwrap();
+            let links = tempfile::tempdir().unwrap();
+            let link = links.path().join("to-lw");
+            crate::test_support::create_junction(&link, &tmp.path().join("lw"));
+            assert!(is_system_location_with(&link, Some(&dirs)), "it contains them");
+            assert!(is_system_location_with(&link.join("home"), Some(&dirs)));
+            assert!(!is_system_location_with(links.path(), Some(&dirs)));
         }
 
         /// The short alias of a launcher or reserved folder can't dodge the name checks:

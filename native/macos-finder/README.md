@@ -2,14 +2,15 @@
 
 A Finder Sync extension that adds Lockwell's entries to Finder's right-click menu (plan
 section 9.2). It stays thin: it offers the entries and hands the choice to the Lockwell app as
-`lockwell://<verb>?path=<percent-encoded path>`. It runs sandboxed, reads no files and never
+`lockwell://<verb>?path=<percent-encoded path>`. It runs sandboxed, reads only the app's
+list of unlocked items (so a locked item offers Unlock and an unlocked one Lock) and never
 sees a password.
 
 | File | What it is |
 | --- | --- |
 | `LockwellMenu.swift` | Which entries a selection gets and the URL each sends. No Finder or AppKit, so it's checked on its own |
 | `FinderSync.swift` | The extension class (`LockwellFinderSync`): monitors `/`, builds the menu, opens the URL |
-| `LockwellFinder.entitlements` | The App Sandbox, which Finder Sync extensions need |
+| `LockwellFinder.entitlements` | The App Sandbox, which Finder Sync extensions need, and read access to the list of unlocked items |
 | `tests/main.swift` | Checks for `LockwellMenu` |
 
 Build: `scripts/bundle-macos.sh` runs the checks, compiles the extension into

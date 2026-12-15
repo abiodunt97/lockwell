@@ -7,20 +7,28 @@
 #   Contents/PlugIns/LockwellFinder.appex  the Finder right-click entries (native/macos-finder)
 #   Contents/Resources/runtime/            a Java runtime made with jlink
 #   Contents/Resources/engine/lockwell-worker.jar
+#   Contents/Resources/LICENSE.txt, NOTICE.md
 #   Contents/Info.plist                    with the .lwfolder and .lwfile document types
 #
 # The runtime and the worker go in Resources because code signing reserves Contents/MacOS
-# for signed code (WorkerConfig::discover looks there in a bundle). The bundle gets an
-# ad-hoc signature, enough to run on this Mac. Distribution needs a Developer ID signature
-# with the hardened runtime and notarisation (ADR-008), which this script doesn't do.
+# for signed code (WorkerConfig::discover looks there in a bundle).
+#
+# Signing: with LOCKWELL_MACOS_APP_IDENTITY set to a "Developer ID Application" identity (its
+# name or SHA-1), every program is signed for distribution, with the hardened runtime and a
+# secure timestamp (ADR-008). LOCKWELL_MACOS_KEYCHAIN optionally names the keychain that holds
+# it. Without an identity the bundle gets an ad-hoc signature, enough to run on this Mac.
+# scripts/build-installer.sh signs and notarises the package around it.
 #
 # Usage:
-#   bash scripts/bundle-macos.sh [--out DIR] [--skip-build]
+#   bash scripts/bundle-macos.sh [--out DIR] [--skip-build | --sign-only]
 #
-# --skip-build reuses target/release and the worker jar as they are. Needs a JDK 25 (from
-# ~/.jdks or JAVA_HOME, as scripts/build-worker.sh finds it), Rust, and Node.js for the
-# desktop frontend, and the Xcode command line tools (swiftc) for the Finder extension. Writes
-# DIR/Lockwell.app, default target/bundle/macos.
+# --skip-build reuses target/release and the worker jar as they are. It still makes the Java
+# runtime and runs the worker once for its startup cache. --sign-only signs the DIR/Lockwell.app
+# an earlier run made, and does nothing else: it builds nothing and starts nothing from the
+# app, so it's the only mode to use where signing secrets are loaded (the release workflow).
+# Needs a JDK 25 (from ~/.jdks or JAVA_HOME, as scripts/build-worker.sh finds it), Rust, and
+# Node.js for the desktop frontend, and the Xcode command line tools (swiftc) for the Finder
+# extension. Writes DIR/Lockwell.app, default target/bundle/macos.
 
 set -euo pipefail
 
@@ -34,6 +42,7 @@ die() {
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out="$repo/target/bundle/macos"
 build=1
+sign_only=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out)
@@ -42,14 +51,63 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --skip-build) build=0 ;;
+    --sign-only) sign_only=1 ;;
     -h | --help)
-      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) die "unknown option: $1 (try --help)" ;;
   esac
   shift
 done
+
+app="$out/Lockwell.app"
+finder="$repo/native/macos-finder"
+appex="$app/Contents/PlugIns/LockwellFinder.appex"
+
+# Signs $app with the identity in the environment, or ad hoc without one. Only Apple's own
+# tools run here, and nothing from the app.
+sign_app() {
+  identity=${LOCKWELL_MACOS_APP_IDENTITY:-}
+  if [ -n "$identity" ]; then
+    # Developer ID, inside out: each program before the bundle that holds it, because --deep
+    # would give every program the same entitlements, or none.
+    sign=(codesign --force --options runtime --timestamp --sign "$identity")
+    if [ -n "${LOCKWELL_MACOS_KEYCHAIN:-}" ]; then sign+=(--keychain "$LOCKWELL_MACOS_KEYCHAIN"); fi
+    # Every Mach-O file in the Java runtime. Its programs (java, jspawnhelper, keytool) get the
+    # JVM's entitlements, its libraries none. The worker jar holds no native code.
+    signed=0
+    while IFS= read -r -d '' file; do
+      kind=$(file -b "$file")
+      case "$kind" in
+        *Mach-O*executable*) "${sign[@]}" --entitlements "$repo/packaging/macos/java.entitlements" "$file" ;;
+        *Mach-O*) "${sign[@]}" "$file" ;;
+        *) continue ;;
+      esac
+      signed=$((signed + 1))
+    done < <(find "$app/Contents/Resources/runtime" -type f -print0)
+    [ "$signed" -gt 0 ] || die "found no programs to sign in the Java runtime"
+    "${sign[@]}" "$app/Contents/MacOS/lockwell" "$app/Contents/MacOS/lockwell-touchid"
+    "${sign[@]}" --entitlements "$finder/LockwellFinder.entitlements" "$appex"
+    "${sign[@]}" "$app"
+    codesign --verify --deep --strict --verbose=2 "$app"
+    echo "Signed with $identity ($signed files in the Java runtime)"
+  else
+    # Ad hoc: everything first, then the extension again with its sandbox entitlement (--deep
+    # alone would drop it), then the app again to seal the signed extension.
+    codesign --force --deep --sign - "$app" 2>/dev/null
+    codesign --force --sign - --entitlements "$finder/LockwellFinder.entitlements" "$appex"
+    codesign --force --sign - "$app"
+    codesign --verify --deep --strict "$app"
+  fi
+}
+
+if [ "$sign_only" = 1 ]; then
+  [ -d "$app" ] || die "$app is missing. Make it first, without --sign-only."
+  sign_app
+  echo "Signed $app"
+  exit 0
+fi
 
 # The same JDK choice as scripts/build-worker.sh: the newest ~/.jdks/jdk-25*, else JAVA_HOME.
 jdk=""
@@ -82,17 +140,29 @@ for f in "$repo/target/release/lockwell" "$repo/target/release/lockwell-desktop"
   [ -f "$f" ] || die "$f is missing. Run without --skip-build."
 done
 
-app="$out/Lockwell.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/engine"
 cp "$repo/target/release/lockwell-desktop" "$repo/target/release/lockwell" "$app/Contents/MacOS/"
 cp "$jar" "$app/Contents/Resources/engine/"
+# The licence and the third-party notices go with every copy (docs/licensing-gate.md).
+cp "$repo/LICENSE" "$app/Contents/Resources/LICENSE.txt"
+cp "$repo/NOTICE.md" "$app/Contents/Resources/NOTICE.md"
 
 # Only the modules the worker uses, without headers, man pages or debug data.
 modules=$("$jdk/bin/jdeps" --multi-release 25 --ignore-missing-deps --print-module-deps "$jar")
 [ -n "$modules" ] || die "jdeps found no modules in $jar"
 "$jdk/bin/jlink" --add-modules "$modules" --strip-debug --no-header-files --no-man-pages \
   --output "$app/Contents/Resources/runtime"
+# The worker's startup cache, made from the bundled runtime and jar themselves, before the app
+# is signed: Java only uses it with the exact files it was made from (scripts/worker_aot.py).
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I "$repo/scripts/worker_aot.py" "$app/Contents/Resources/runtime/bin/java" \
+    "$app/Contents/Resources/engine/lockwell-worker.jar" "$app/Contents/Resources/engine/lockwell-worker.aot" ||
+    die "making the worker startup cache failed"
+else
+  echo "warning: python3 isn't on PATH, so the app has no worker startup cache." \
+    "Lockwell works without it, but each lock and unlock starts about half a second slower." >&2
+fi
 
 # Icons. The document types reuse the app icon until there are icons of their own.
 iconset=$(mktemp -d)/Lockwell.iconset
@@ -109,8 +179,6 @@ cp "$app/Contents/Resources/Lockwell.icns" "$app/Contents/Resources/ProtectedFil
 rm -rf "$(dirname "$iconset")"
 
 # Finder right-click entries: a Finder Sync extension. Its menu logic is checked first.
-finder="$repo/native/macos-finder"
-appex="$app/Contents/PlugIns/LockwellFinder.appex"
 work=$(mktemp -d)
 swiftc "$finder/LockwellMenu.swift" "$finder/tests/main.swift" -o "$work/menu-checks"
 "$work/menu-checks" || die "the Finder menu checks failed"
@@ -119,6 +187,9 @@ swiftc -O -parse-as-library -application-extension -module-name LockwellFinder \
   -target "$(uname -m)-apple-macos13.0" -Xlinker -e -Xlinker _NSExtensionMain \
   "$finder/FinderSync.swift" "$finder/LockwellMenu.swift" -o "$appex/Contents/MacOS/LockwellFinder"
 rm -rf "$work"
+# The app's icon beside each entry: 32 pixels, shown at 16 points.
+mkdir -p "$appex/Contents/Resources"
+sips -z 32 32 "$png" --out "$appex/Contents/Resources/MenuIcon.png" >/dev/null
 cat >"$appex/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -206,12 +277,7 @@ EOF
 /usr/libexec/PlistBuddy -c "Merge $repo/packaging/macos/Info.plist.fragment.xml" "$plist" >/dev/null
 plutil -lint "$plist" >/dev/null
 
-# Everything first, then the extension again with its sandbox entitlement (--deep alone would
-# drop it), then the app again to seal the signed extension.
-codesign --force --deep --sign - "$app" 2>/dev/null
-codesign --force --sign - --entitlements "$finder/LockwellFinder.entitlements" "$appex"
-codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app"
+sign_app
 
 echo "Built $app (Lockwell $version)"
 echo "Move it to /Applications and run: /Applications/Lockwell.app/Contents/MacOS/lockwell register-shell"

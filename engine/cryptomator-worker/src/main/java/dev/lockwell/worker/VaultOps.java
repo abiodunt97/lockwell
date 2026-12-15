@@ -11,6 +11,8 @@ import org.cryptomator.cryptolib.api.CryptorProvider;
 import org.cryptomator.cryptolib.api.Masterkey;
 import org.cryptomator.cryptolib.api.MasterkeyLoader;
 import org.cryptomator.cryptolib.api.MasterkeyLoadingFailedException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URI;
@@ -34,8 +36,21 @@ import java.util.regex.Pattern;
  * 4.3 and 4.8 to 4.10). No encrypted format is parsed or written here: cryptolib reads and
  * writes key files, cryptofs writes the vault config and the encrypted tree. This class only
  * checks KDF bounds first and moves whole key files around with no-replace semantics.
+ *
+ * <p>The key file has a spare copy next to it ({@link #SPARE_FILE}, protocol section 4.3), because
+ * without a key file the right password opens nothing. 2 rules keep it from doing harm:
+ *
+ * <ul>
+ * <li>The spare is only ever written as a copy of the live key file, right after a password opened
+ * that file and its key was checked against the vault config.</li>
+ * <li>It's deleted before the live key file is replaced by one with another password, so it never
+ * opens the vault with a password that was changed. Until the change is finished, the staged file
+ * and the backup are the copies that a crash is recovered from.</li>
+ * </ul>
  */
 final class VaultOps {
+
+    private static final Logger LOG = LoggerFactory.getLogger(VaultOps.class);
 
     static final String VAULT_CONFIG_FILE = "vault.cryptomator";
     static final int VAULT_FORMAT = 8;
@@ -44,6 +59,10 @@ final class VaultOps {
     static final URI KEY_ID = URI.create("masterkeyfile:" + MasterkeyFiles.FILE_NAME);
     static final String NEW_SUFFIX = ".lockwell-new-";
     static final String OLD_SUFFIX = ".lockwell-old-";
+    /** The spare copy of the key file. Upstream's own {@code .bkup} names aren't used: Cryptomator writes those. */
+    static final String SPARE_FILE = MasterkeyFiles.FILE_NAME + ".lockwell-spare";
+    /** A live key file that couldn't be read, kept when the spare took its place. */
+    static final String DAMAGED_FILE = MasterkeyFiles.FILE_NAME + ".lockwell-damaged";
 
     private static final Pattern CANONICAL_UUID =
             Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
@@ -54,8 +73,12 @@ final class VaultOps {
         this.keys = keys;
     }
 
-    /** An opened, authenticated vault. The caller owns the filesystem and must close it. */
-    record Opened(CryptoFileSystem fs, String vaultId) {
+    /**
+     * An opened, authenticated vault. The caller owns the filesystem and must close it.
+     * {@code keyFile} is the live key file that the password opened. {@code keyFileRestored} says
+     * that it was missing or damaged and its spare copy was put back.
+     */
+    record Opened(CryptoFileSystem fs, String vaultId, StoredSizes sizes, byte[] keyFile, boolean keyFileRestored) {
     }
 
     // ---------------------------------------------------------------- initialize (4.2)
@@ -103,27 +126,46 @@ final class VaultOps {
             Fs.forceDirectoryBestEffort(vaultDir);
             String token = readConfig(vaultDir);
             VaultConfig config = verifyConfig(token, key);
-            return canonicalVaultId(config.getId());
+            String vaultId = canonicalVaultId(config.getId());
+            writeSpare(vaultDir, stored);
+            return vaultId;
         }
     }
 
     // ---------------------------------------------------------------- authenticate (4.3)
 
+    /**
+     * Opens the vault. A live key file that is missing, empty or can't be parsed is replaced by its
+     * spare copy first, if that one opens the vault with {@code password}. One that can be parsed
+     * is never replaced: when it refuses the password and the spare accepts it, nothing changes and
+     * the error says so, because another program may have changed the password.
+     */
     Opened authenticate(Path vaultDir, char[] password) throws WorkerException {
         requireVaultDirectory(vaultDir);
-        byte[] keyFile = readKeyFile(vaultDir);
-        MasterkeyFiles.check(keyFile);
+        byte[] keyFile;
+        boolean restored = false;
+        try {
+            keyFile = readKeyFile(vaultDir);
+            MasterkeyFiles.check(keyFile);
+        } catch (WorkerException e) {
+            if (e.code() != ErrorCode.PAYLOAD_MISSING && e.code() != ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID) {
+                throw e;
+            }
+            keyFile = restoreFromSpare(vaultDir, password, e);
+            restored = true;
+        }
         String token = readConfig(vaultDir);
         VaultConfig.UnverifiedVaultConfig unverified = decodeConfig(token);
-        try (Masterkey key = keys.load(keyFile, password)) {
+        try (Masterkey key = loadVaultKey(vaultDir, keyFile, unverified, password)) {
             VaultConfig config = verifyConfig(unverified, key);
             String vaultId = canonicalVaultId(config.getId());
+            StoredSizes sizes = StoredSizes.of(config.getCipherCombo(), key, keys.csprng());
             CryptoFileSystemProperties props = CryptoFileSystemProperties.cryptoFileSystemProperties()
                     .withKeyLoader(copyingLoader(key))
                     .build();
             try {
                 CryptoFileSystem fs = CryptoFileSystemProvider.newFileSystem(vaultDir, props);
-                return new Opened(fs, vaultId);
+                return new Opened(fs, vaultId, sizes, keyFile, restored);
             } catch (FileSystemAlreadyExistsException e) {
                 throw new WorkerException(ErrorCode.ITEM_BUSY, "vault is already open in this worker");
             } catch (MasterkeyLoadingFailedException e) {
@@ -131,6 +173,164 @@ final class VaultOps {
             } catch (IOException e) {
                 throw Errors.io(e, Errors.Step.READ_VAULT, vaultDir, "opening the vault");
             }
+        }
+    }
+
+    /**
+     * The key of the vault from {@code keyFile}, checked against the vault config. When the key
+     * file refuses the password, or holds another vault's key, and the spare copy opens the vault,
+     * the error says that. Trying the spare costs a second key derivation, so it's only tried when
+     * it differs from the live file.
+     */
+    private Masterkey loadVaultKey(Path vaultDir, byte[] keyFile, VaultConfig.UnverifiedVaultConfig config, char[] password)
+            throws WorkerException {
+        try {
+            return loadKeyOf(config, keyFile, password);
+        } catch (WorkerException e) {
+            if (e.code() != ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID) {
+                throw e;
+            }
+            if (!spareOpens(vaultDir, keyFile, config, password)) {
+                throw e;
+            }
+            throw new WorkerException(ErrorCode.AUTH_FAILED_OR_KEY_METADATA_INVALID,
+                    "the key file doesn't accept this password, but its spare copy does, so the key file is damaged or "
+                            + "another program changed it. Nothing was changed. The recovery runbook says how to use the "
+                            + "spare copy");
+        }
+    }
+
+    /** True when the spare copy differs from {@code keyFile} and opens the vault. A spare that can't be read doesn't. */
+    private boolean spareOpens(Path vaultDir, byte[] keyFile, VaultConfig.UnverifiedVaultConfig config, char[] password) {
+        try {
+            Optional<byte[]> spare = readSpare(vaultDir);
+            if (spare.isEmpty() || MasterkeyFiles.sameBytes(spare.get(), keyFile)) {
+                return false;
+            }
+            loadKeyOf(config, spare.get(), password).destroy();
+            return true;
+        } catch (WorkerException e) {
+            return false;
+        }
+    }
+
+    /** The key in {@code keyFile}, which must open with {@code password} and be the key of the vault with {@code config}. */
+    private Masterkey loadKeyOf(VaultConfig.UnverifiedVaultConfig config, byte[] keyFile, char[] password) throws WorkerException {
+        Masterkey key = keys.load(keyFile, password);
+        try {
+            verifyConfig(config, key);
+            return key;
+        } catch (WorkerException | RuntimeException e) {
+            key.destroy();
+            throw e;
+        }
+    }
+
+    // ---------------------------------------------------------------- spare key file (4.3)
+
+    static Path spareFile(Path vaultDir) {
+        return vaultDir.resolve(SPARE_FILE);
+    }
+
+    private static Path damagedFile(Path vaultDir) {
+        return vaultDir.resolve(DAMAGED_FILE);
+    }
+
+    /**
+     * Puts the spare copy back as the live key file, which is missing or damaged ({@code why}), if
+     * it opens the vault with {@code password}. Without a spare that can be read: {@code why}. A
+     * spare that refuses the password: {@link ErrorCode#AUTH_FAILED_OR_KEY_METADATA_INVALID}, as
+     * for any wrong password. Nothing changes in either case.
+     *
+     * <p>A damaged live key file is kept as {@link #DAMAGED_FILE}. The spare stays, so a stop
+     * at any point leaves it for the next try.
+     */
+    private byte[] restoreFromSpare(Path vaultDir, char[] password, WorkerException why) throws WorkerException {
+        Optional<byte[]> spare;
+        try {
+            spare = readSpare(vaultDir);
+            if (spare.isPresent()) {
+                MasterkeyFiles.check(spare.get());
+            }
+        } catch (WorkerException e) {
+            throw why;
+        }
+        if (spare.isEmpty()) {
+            throw why;
+        }
+        loadKeyOf(decodeConfig(readConfig(vaultDir)), spare.get(), password).destroy();
+        Path live = vaultDir.resolve(MasterkeyFiles.FILE_NAME);
+        try {
+            Optional<BasicFileAttributes> attrs = Fs.attributes(live);
+            if (attrs.isPresent() && attrs.get().size() == 0) {
+                Files.delete(live);
+            } else if (attrs.isPresent()) {
+                // An older damaged copy is replaced: the vault has opened with a good key file since.
+                Files.move(live, damagedFile(vaultDir), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.WRITE, vaultDir, "putting the damaged key file aside");
+        }
+        byte[] restored = restoreLiveKeyFile(vaultDir, spare.get());
+        LOG.warn("The key file was missing or damaged. Its spare copy was put back");
+        return restored;
+    }
+
+    /** The spare copy's bytes, or empty when there's none that could be a key file. */
+    private static Optional<byte[]> readSpare(Path vaultDir) throws WorkerException {
+        try {
+            return Fs.readSmallFile(spareFile(vaultDir), MasterkeyFiles.MAX_FILE_BYTES);
+        } catch (Fs.TooLargeException | Fs.NotRegularFileException e) {
+            return Optional.empty();
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.READ_VAULT, vaultDir, "reading the spare key file");
+        }
+    }
+
+    /**
+     * Makes the spare a copy of {@code live}, the bytes of the live key file, which the caller has
+     * just opened with its password and checked against the vault config. An older spare is
+     * deleted first. Written as every key file is ({@link Fs#writeNewAtomic}) and read back.
+     */
+    private static void writeSpare(Path vaultDir, byte[] live) throws WorkerException {
+        Optional<byte[]> present = readSpare(vaultDir);
+        if (present.isPresent() && MasterkeyFiles.sameBytes(present.get(), live)) {
+            return;
+        }
+        deleteSpare(vaultDir);
+        try {
+            Fs.writeNewAtomic(spareFile(vaultDir), live);
+        } catch (IOException e) {
+            throw Errors.io(e, Errors.Step.WRITE, vaultDir, "writing the spare key file");
+        }
+        Fs.forceDirectoryBestEffort(vaultDir);
+        Optional<byte[]> back = readSpare(vaultDir);
+        if (back.isEmpty() || !MasterkeyFiles.sameBytes(back.get(), live)) {
+            throw new WorkerException(ErrorCode.VERIFICATION_FAILED, "the spare key file doesn't read back the same");
+        }
+    }
+
+    /** Deletes the spare and what a stopped write of it left. Each would open the vault with its password. */
+    private static void deleteSpare(Path vaultDir) throws WorkerException {
+        Path spare = spareFile(vaultDir);
+        deleteIfExists(spare.resolveSibling(SPARE_FILE + Fs.TEMP_SUFFIX), vaultDir, "deleting a temporary key file");
+        deleteIfExists(spare, vaultDir, "deleting the spare key file");
+        Fs.forceDirectoryBestEffort(vaultDir);
+    }
+
+    /**
+     * Writes the spare when it's missing or differs from the live key file, for a vault made before
+     * there was one, or whose password another program changed. Only when the live key file still
+     * is the one this session's password opened. Best effort: the vault works without it, so
+     * nothing here fails the request.
+     */
+    static void refreshSpareBestEffort(Session s) {
+        try {
+            if (s.checkedKeyFile != null && MasterkeyFiles.sameBytes(readKeyFile(s.vaultDir), s.checkedKeyFile)) {
+                writeSpare(s.vaultDir, s.checkedKeyFile);
+            }
+        } catch (WorkerException e) {
+            LOG.warn("The spare key file couldn't be written ({})", e.code());
         }
     }
 
@@ -202,6 +402,10 @@ final class VaultOps {
             }
             Fs.forceDirectoryBestEffort(vaultDir);
         }
+        // The spare opens the vault with the password that is about to be replaced, so it goes
+        // first. From here to the end of the finish there's none: the staged file and the backup
+        // are the copies a stop is recovered from.
+        deleteSpare(vaultDir);
         try {
             // ATOMIC_MOVE makes Files.move ignore every other option. Replacing an existing
             // target is the platform's rename semantics (MoveFileEx with replace on Windows,
@@ -261,8 +465,12 @@ final class VaultOps {
      * the other way round.
      *
      * <p>With no live key file, only a staged file without a backup can take its place (the
-     * replace consumed nothing else): a copy of it is written to the live name first. A backup
-     * means the replace never finished, so the change is aborted instead ({@link #rewrapAbort}).
+     * replace consumed nothing else): a copy of it is written to the live name first, once it has
+     * opened the vault with the new password. A backup means the replace never finished, so the
+     * change is aborted instead ({@link #rewrapAbort}).
+     *
+     * <p>At the end the spare copy is written for the new password. A finish that stops before
+     * that can be run again.
      */
     boolean rewrapFinish(Path vaultDir, String operationId, char[] newPassword, char[] oldPassword) throws WorkerException {
         requireVaultDirectory(vaultDir);
@@ -274,6 +482,9 @@ final class VaultOps {
                 throw new WorkerException(ErrorCode.RECOVERY_REQUIRED,
                         "the live key file is missing and the password change wasn't committed");
             }
+            loadKeyOf(decodeConfig(readConfig(vaultDir)), stagedBytes.get(), newPassword).destroy();
+            // A spare that is still there has the old password. The staged file was just checked.
+            deleteSpare(vaultDir);
             liveBytes = Optional.of(restoreLiveKeyFile(vaultDir, stagedBytes.get()));
         }
         byte[] live = liveBytes.get();
@@ -293,6 +504,7 @@ final class VaultOps {
         deleteIfExists(stagedFile(vaultDir, operationId), vaultDir, "deleting the staged key file");
         deleteLeftoverKeyFiles(vaultDir);
         Fs.forceDirectoryBestEffort(vaultDir);
+        writeSpare(vaultDir, live);
         return true;
     }
 
@@ -301,15 +513,17 @@ final class VaultOps {
      * staged files of other operations, and temporary files of interrupted writes. Run once the
      * live key file is verified with the new password. They all hold the same key as the live
      * file, wrapped with an older password, so they're never needed to read the vault, and each
-     * one would still open it with that older password. Only regular files with those exact
-     * names are touched. A link is never followed.
+     * one would still open it with that older password. A damaged key file that the spare once
+     * replaced goes too: repaired by hand, it would do the same. Only regular files with those
+     * exact names are touched. A link is never followed.
      */
     private static void deleteLeftoverKeyFiles(Path vaultDir) throws WorkerException {
         String prefix = MasterkeyFiles.FILE_NAME;
         try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(vaultDir)) {
             for (Path entry : entries) {
                 Path fileName = entry.getFileName();
-                if (fileName == null || !isLeftoverKeyFile(fileName.toString(), prefix)) {
+                if (fileName == null
+                        || !(isLeftoverKeyFile(fileName.toString(), prefix) || fileName.toString().equals(DAMAGED_FILE))) {
                     continue;
                 }
                 Optional<BasicFileAttributes> attrs = Fs.attributes(entry);
@@ -357,6 +571,11 @@ final class VaultOps {
      * to the live name first, and the abort goes on from there. Without a backup the staged
      * file may be the only key file left: nothing is deleted. A staged file with the live
      * file's bytes is the committed one, left behind by such a replace: also refused.
+     *
+     * <p>A live key file that can't be parsed opens nothing, so the staged file or the spare may be
+     * the only one that does: also refused. A spare that differs from a live key file that can is
+     * deleted. No step of a change leaves one, so another program changed the live file, and the
+     * client has just opened the vault with it. The next read-write mount writes a new spare.
      */
     void rewrapAbort(Path vaultDir, String operationId) throws WorkerException {
         requireVaultDirectory(vaultDir);
@@ -382,12 +601,21 @@ final class VaultOps {
             throw new WorkerException(ErrorCode.RECOVERY_REQUIRED,
                     "the staged key file is already the live one: the password change was committed");
         }
+        try {
+            MasterkeyFiles.check(live);
+        } catch (WorkerException e) {
+            throw new WorkerException(ErrorCode.RECOVERY_REQUIRED, "the live key file is damaged, so every other key file was kept");
+        }
         deleteIfExists(staged, vaultDir, "deleting the staged key file");
         deleteIfExists(backupPath, vaultDir, "deleting the key file backup");
         deleteIfExists(staged.resolveSibling(staged.getFileName() + Fs.TEMP_SUFFIX), vaultDir,
                 "deleting a temporary key file");
         deleteIfExists(backupPath.resolveSibling(backupPath.getFileName() + Fs.TEMP_SUFFIX), vaultDir,
                 "deleting a temporary key file");
+        Optional<byte[]> spare = readSpare(vaultDir);
+        if (spare.isPresent() && !MasterkeyFiles.sameBytes(spare.get(), live)) {
+            deleteSpare(vaultDir);
+        }
         Fs.forceDirectoryBestEffort(vaultDir);
     }
 
@@ -417,10 +645,10 @@ final class VaultOps {
     }
 
     /**
-     * Writes a copy of {@code bytes} (a staged or backup key file of this change) as the live key
-     * file, which is missing, and reads it back. Written as every key file is: temporary file,
-     * forced, renamed without replacing anything. The source file stays until the change is
-     * finished or aborted, so there's never a moment with no key file.
+     * Writes a copy of {@code bytes} (a staged or backup key file of a change, or the spare) as the
+     * live key file, which is missing, and reads it back. Written as every key file is: temporary
+     * file, forced, renamed without replacing anything. The source file stays until the change is
+     * finished or aborted, and the spare stays anyway, so there's never a moment with no key file.
      */
     private static byte[] restoreLiveKeyFile(Path vaultDir, byte[] bytes) throws WorkerException {
         MasterkeyFiles.check(bytes);

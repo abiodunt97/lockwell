@@ -211,7 +211,7 @@ mod unix_tests {
             let received = Arc::clone(&received);
             tokio::spawn(serve(listener, move |launch| received.lock().unwrap().push(launch)))
         };
-        let later = launch(&["auto-lock", "/Users/sam/Tax 2026 & receipts.lwfolder"]);
+        let later = launch(&["lock-warning", "/Users/sam/Tax 2026 & receipts.lwfolder"]);
         assert!(matches!(start(&endpoint, &later).await, Start::HandedOver));
         let other = Launch { cwd: PathBuf::from("/"), args: None };
         assert!(matches!(start(&endpoint, &other).await, Start::HandedOver));

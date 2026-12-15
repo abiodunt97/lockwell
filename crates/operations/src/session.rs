@@ -30,6 +30,11 @@ pub struct ItemStatus {
     pub claim: ClaimStatus,
     /// An incomplete operation from any client (shared marker).
     pub pending_operation: Option<TxnMarker>,
+    /// This computer's journal has no record of `pending_operation`: it can't be recovered here,
+    /// only cleared ([`crate::stale_claim`]).
+    pub pending_elsewhere: bool,
+    /// This computer made the claim: its device label is this one's.
+    pub claim_is_ours: bool,
     /// The item has a password reminder ([`crate::reminder`]).
     pub has_reminder: bool,
     /// The sync service that copies the item's folder to other devices, if one was found
@@ -40,27 +45,42 @@ pub struct ItemStatus {
 /// Load and check a launcher without a password: descriptor, payload presence, claim and
 /// shared marker. Errors use the plan's codes (`INVALID_DESCRIPTOR`, `PAYLOAD_MISSING`,
 /// `PATH_UNSAFE`, `NETWORK_UNAVAILABLE`, ...).
-pub fn inspect_item(_ctx: &OpContext, launcher: &Path) -> LwResult<ItemStatus> {
+pub fn inspect_item(ctx: &OpContext, launcher: &Path) -> LwResult<ItemStatus> {
     let item = resolve_item(launcher)?;
     let clear = recover_claim_command(&item.launcher.path);
+    let claim = coordination::inspect(&item.layout.coordination_dir)?;
+    let pending_operation = coordination::read_txn_marker(&item.layout.coordination_dir).map_err(|mut error| {
+        if error.code == ErrorCode::RecoveryRequired {
+            error
+                .message
+                .push_str(&format!(". If no device is changing this item, clear the damaged marker with {clear}"));
+        }
+        error
+    })?;
+    let pending_elsewhere = match &pending_operation {
+        Some(marker) => !crate::stale_claim::known_here(ctx, marker.operation_id, item.descriptor.package_id)?,
+        None => false,
+    };
     Ok(ItemStatus {
         launcher: item.launcher.path,
         display_name: item.launcher.display_name,
         kind: item.descriptor.kind,
         package_id: item.descriptor.package_id,
         engine_vault_id: item.descriptor.engine_vault_id,
-        claim: coordination::inspect(&item.layout.coordination_dir)?,
-        pending_operation: coordination::read_txn_marker(&item.layout.coordination_dir).map_err(|mut error| {
-            if error.code == ErrorCode::RecoveryRequired {
-                error
-                    .message
-                    .push_str(&format!(". If no device is changing this item, clear the damaged marker with {clear}"));
-            }
-            error
-        })?,
+        claim_is_ours: made_here(ctx, &claim),
+        claim,
+        pending_operation,
+        pending_elsewhere,
         has_reminder: crate::reminder::read_reminder(&item.layout.package_dir).is_some(),
         sync_service: lockwell_platform::sync_service(&item.launcher.parent),
     })
+}
+
+/// True when this computer made `claim`: it carries this computer's device label. A label is
+/// the computer's name, so 2 computers with the same name can't be told apart. It only
+/// changes what the user is told, never what is allowed.
+pub fn made_here(ctx: &OpContext, claim: &ClaimStatus) -> bool {
+    matches!(claim, ClaimStatus::Held(info) if info.device_label.is_some() && info.device_label == ctx.device_label)
 }
 
 /// Plan 6.3 step 2: check that a local mount provider is available before anyone is asked
@@ -89,7 +109,33 @@ fn no_mount_provider() -> LwError {
 pub(crate) fn resolve_item(launcher: &Path) -> LwResult<ResolvedPackage> {
     let classified = lockwell_descriptor::classify(launcher)?;
     check_directory_chain(&classified.parent)?;
-    lockwell_descriptor::load(&classified.path)
+    lockwell_descriptor::load(&classified.path).map_err(|error| {
+        if error.code != ErrorCode::PayloadMissing {
+            return error;
+        }
+        // A remove protection that stopped may have moved the package aside. It's still whole.
+        match aside_of(&classified.path) {
+            Some((place, marker)) => LwError::new(
+                ErrorCode::RecoveryRequired,
+                format!(
+                    "a remove protection of this item didn't finish (operation {}) and had moved its encrypted copy \
+                     to {}. Finish it on the computer that started it, with lockwell pending and lockwell recover. If \
+                     that computer is gone, put the copy back with {}",
+                    marker.operation_id,
+                    place.display(),
+                    recover_claim_command(&classified.path)
+                ),
+            ),
+            None => error,
+        }
+    })
+}
+
+fn aside_of(launcher: &Path) -> Option<(PathBuf, TxnMarker)> {
+    let (launcher, descriptor) = lockwell_descriptor::read_launcher(launcher).ok()?;
+    let layout = lockwell_core::PackageLayout::new(&launcher.parent, descriptor.package_id);
+    let (aside, marker) = crate::stale_claim::find_aside(&layout, descriptor.package_id).ok()??;
+    Some((aside.package_dir, marker))
 }
 
 pub struct UnlockRequest {
@@ -258,6 +304,7 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
         let primary_file = primary.flatten().map(|name| expected.join(name));
         Ok((handle, expected, primary_file))
     })();
+    let key_file_restored = matches!(&result, Ok((handle, _, _)) if handle.key_file_restored());
     let (handle, mount_point, primary_file) = match result {
         Ok(mounted) => mounted,
         Err(error) => {
@@ -302,6 +349,12 @@ pub fn unlock(ctx: &OpContext, request: UnlockRequest) -> LwResult<UnlockedSessi
         }
     };
     let mut notice = open_item(ctx, kind, &mount_point, primary_file.as_deref(), request.open_file_manager);
+    if key_file_restored {
+        notice = Some(match notice {
+            Some(first) => format!("{first} {KEY_FILE_RESTORED}"),
+            None => KEY_FILE_RESTORED.to_string(),
+        });
+    }
     // An item in a sync folder: claims can't keep another device out while one is offline.
     if let Some(service) = lockwell_platform::sync_service(&item.launcher.parent) {
         let note = if request.mode == AccessMode::ReadOnly {
@@ -362,6 +415,10 @@ fn find_primary(engine: &mut dyn VaultEngine, handle: &VaultHandle) -> LwResult<
     }
     Ok((primary == Some(TreeEntryKind::File)).then_some(item.primary_name))
 }
+
+/// What an unlock says when the engine put the spare key file back.
+const KEY_FILE_RESTORED: &str = "The item's key file was missing or damaged, so Lockwell restored it from its spare copy. Something may be \
+                                 wrong with the disk or with a sync: make a backup of the item soon.";
 
 /// What a protected file's notice says when the file itself isn't there.
 const PRIMARY_MISSING: &str = "The protected file isn't in its unlocked folder any more. It may have been renamed or \
@@ -577,8 +634,15 @@ fn lock_in_place(ctx: &OpContext, session: &mut UnlockedSession) -> LockStep {
     if let Some(engine) = session.engine.take()
         && let Err(error) = engine.shutdown()
     {
-        session.shutdown_uncertain = true;
-        return LockStep::NeedsAttention(error);
+        if error.code == ErrorCode::OpenHandles {
+            // It says a drive is still there after all.
+            session.shutdown_uncertain = true;
+            return LockStep::NeedsAttention(error);
+        }
+        // The drive is gone cleanly and the vault is closed, so nothing of the item depends on
+        // how the engine's process ends. Keeping the session for it would leave an item that
+        // every later lock refuses and that no recovery can clear.
+        tracing::warn!(code = %error.code, "the engine didn't stop cleanly after a clean lock");
     }
     if let Err(error) = ctx.platform.release_mount(session.session_id, &session.target) {
         return LockStep::NeedsAttention(error);
@@ -605,9 +669,9 @@ fn lock_in_place(ctx: &OpContext, session: &mut UnlockedSession) -> LockStep {
     LockStep::Locked { failed_writes, claim_taken_over: false }
 }
 
-/// `lockwell recover-claim "<launcher>"`, the command that clears the claim of `session`.
+/// How to clear the claim of the item of `launcher`: "clear its claim with ...".
 fn recover_claim_command(launcher: &Path) -> String {
-    format!("lockwell recover-claim \"{}\"", launcher.display())
+    format!("the Lockwell app (unlock the item there), or with lockwell recover-claim \"{}\"", launcher.display())
 }
 
 /// The claim release at the end of a lock failed. The drive is gone and the engine stopped,
@@ -1565,6 +1629,7 @@ mod tests {
                 destination_name: None,
                 delete_package: true,
                 acknowledged_plaintext: true,
+                skip_damaged: false,
             },
             &mut NoProgress,
             &CancelToken::new(),

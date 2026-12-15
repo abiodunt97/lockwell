@@ -167,6 +167,23 @@ pub(crate) fn check_claim(item: &ResolvedPackage, record: &JournalRecord) -> LwR
     Err(recovery("the maintenance claim cannot be matched to the journal"))
 }
 
+/// What recovery says about an operation that the guided recovery on another computer cleared.
+pub(crate) const CLEARED_ELSEWHERE: &str = "This operation was cleared on another computer, so there's nothing left to \
+                                            finish here. Lockwell changed nothing and only removed its own record";
+
+/// True when the operation's marker and claim are gone from the item although the journal says
+/// they're there: the guided recovery on another computer cleared them, because it has no
+/// record of the operation ([`crate::stale_claim`]). The item may be in use there since. From
+/// the phase `claimed` on both are always there until the operation finishes, and a stop in
+/// between leaves at least the claim.
+pub(crate) fn cleared_elsewhere(item: &ResolvedPackage, record: &JournalRecord) -> LwResult<bool> {
+    if matches!(record.phase.as_str(), "validated" | "complete" | "aborted") {
+        return Ok(false);
+    }
+    let dir = &item.layout.coordination_dir;
+    Ok(coordination::read_txn_marker(dir)?.is_none() && !owns(&coordination::inspect(dir)?, record))
+}
+
 pub(crate) fn finish(ctx: &OpContext, item: &ResolvedPackage, record: &JournalRecord) -> LwResult<()> {
     if check_claim(item, record)? {
         let dir = &item.layout.coordination_dir;

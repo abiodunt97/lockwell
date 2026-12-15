@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+  <!-- Lockwell folder. The inset back and the folded front share a silver rim. -->
+  <defs>
+    <linearGradient id="back" x2="0" y2="1">
+      <stop stop-color="#fcfdff"/>
+      <stop offset=".15" stop-color="#aab7c4"/>
+      <stop offset=".32" stop-color="#53616f"/>
+      <stop offset="1" stop-color="#8795a2"/>
+    </linearGradient>
+    <linearGradient id="face" x1=".08" y1=".15" x2=".93" y2=".74">
+      <stop stop-color="#aab6c2"/>
+      <stop offset=".24" stop-color="#fff"/>
+      <stop offset=".51" stop-color="#d6dfe7"/>
+      <stop offset=".76" stop-color="#a1aeba"/>
+      <stop offset="1" stop-color="#edf4fa"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#back)" stroke="#515e6b" d="M2.5 31V8L5 5.5h10l4 4h15l2.5 2.5v19z"/>
+  <path fill="none" stroke="#fff" d="M3.5 17V8.5l2-2h9l4 4h15l2 2V16"/>
+  <path fill="url(#face)" stroke="#485562" d="M2.5 15.5 5 13h31l2.5 2.5L36 32l-2.5 2.5H5L2.5 32z"/>
+  <path fill="none" stroke="#fff" stroke-opacity=".92" d="M3.5 31.5V16l2-2h30l2 2L35 31.5"/>
+  <path fill="none" stroke="#6f7d8b" d="m3.5 31 2.5 2.5h27l2.5-2.5"/>
+</svg>
